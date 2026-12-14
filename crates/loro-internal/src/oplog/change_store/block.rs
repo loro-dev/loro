@@ -408,16 +408,30 @@ impl ChangesBlock {
         true
     }
 
-    /// Borrow mutable parsed changes of an exclusively owned `FlushedParsed`
-    /// cold block (for replay window extraction) while invalidating cached stats.
-    pub(super) fn take_unique_flushed_changes_mut(
-        self: &mut Arc<Self>,
-    ) -> Option<&mut Vec<Change>> {
-        let block = Arc::get_mut(self)?;
-        let BlockStorage::FlushedParsed { changes, .. } = block.storage_mut() else {
-            return None;
-        };
-        Arc::get_mut(changes)
+    /// Consume an exclusively owned `FlushedParsed` cold block and extract its
+    /// parsed changes (for replay window extraction). Returning `Err(self)` on
+    /// shared or non-`FlushedParsed` blocks guarantees by type that a gutted
+    /// `ChangesBlock` can never survive.
+    pub(super) fn into_unique_flushed_changes(self: Arc<Self>) -> Result<Vec<Change>, Arc<Self>> {
+        match Arc::try_unwrap(self) {
+            Ok(mut block) => {
+                let is_unique_flushed = matches!(
+                    block.storage(),
+                    BlockStorage::FlushedParsed { changes, .. } if Arc::strong_count(changes) == 1
+                );
+                if !is_unique_flushed {
+                    return Err(Arc::new(block));
+                }
+                let BlockStorage::FlushedParsed { changes, .. } = std::mem::replace(
+                    block.storage_mut(),
+                    BlockStorage::Dirty(Arc::new(Vec::new())),
+                ) else {
+                    unreachable!()
+                };
+                Ok(Arc::try_unwrap(changes).expect("checked strong_count == 1"))
+            }
+            Err(shared) => Err(shared),
+        }
     }
 
     /// Use the same accounting for resident blocks and temporary replay blocks.

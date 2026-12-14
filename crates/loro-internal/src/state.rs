@@ -1820,10 +1820,34 @@ impl DocState {
         self.in_txn = false;
     }
 
-    /// Undo [`Self::abort_txn`] for a transaction that goes on
-    /// (`LoroDoc::rollback_apply_diff_scope`).
-    pub(crate) fn resume_txn(&mut self) {
-        self.in_txn = true;
+    /// Apply a rollback checkout diff while temporarily suspending `in_txn` and
+    /// detaching `event_recorder` under an RAII guard, so unwinding never leaves
+    /// `in_txn == false` or loses subscribers.
+    pub(crate) fn apply_rollback_checkout_diff(
+        &mut self,
+        diff: InternalDocDiff<'static>,
+        diff_mode: DiffMode,
+    ) -> LoroResult<()> {
+        struct TxnSuspendGuard<'a> {
+            state: &'a mut DocState,
+            recorder: Option<EventRecorder>,
+        }
+        impl Drop for TxnSuspendGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(recorder) = self.recorder.take() {
+                    self.state.restore_event_recorder(recorder);
+                }
+                self.state.in_txn = true;
+            }
+        }
+        debug_assert!(self.in_txn);
+        self.in_txn = false;
+        let recorder = Some(self.take_event_recorder());
+        let guard = TxnSuspendGuard {
+            state: self,
+            recorder,
+        };
+        guard.state.apply_diff(diff, diff_mode)
     }
 
     pub fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {

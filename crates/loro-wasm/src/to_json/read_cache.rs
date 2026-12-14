@@ -46,6 +46,7 @@ export function hiddenIndex(target, index, value) {
 // children. Primitive strings may be shared. Never share mutable values
 // with a caller. Both traversals are iterative for arbitrarily deep data.
 export function setLink(link, value) {
+  if (value instanceof Link) throw new Error('nested Link passed to setLink');
   let pending, depth = 0;
   link.value = value;
   for (;;) {
@@ -293,25 +294,45 @@ impl<V> Links<V> {
         }
     }
 
-    fn insert(&mut self, id: &ContainerID, link: V) {
-        debug_assert!(!self.contains(id));
+    fn get_or_insert_with(&mut self, id: &ContainerID, make: impl FnOnce() -> V) -> (&V, bool) {
         match id {
             ContainerID::Normal {
                 peer,
                 counter,
                 container_type,
             } => {
-                self.normal
-                    .entry((*peer, *container_type))
-                    .or_default()
-                    .recent
-                    .insert(*counter, link);
+                let group = self.normal.entry((*peer, *container_type)).or_default();
+                if let Ok(pos) = group.frozen.binary_search_by_key(counter, |p| p.0) {
+                    return (&group.frozen[pos].1, false);
+                }
+                let mut inserted = false;
+                let value = group.recent.entry(*counter).or_insert_with(|| {
+                    inserted = true;
+                    make()
+                });
+                if inserted {
+                    self.len += 1;
+                }
+                (value, inserted)
             }
             ContainerID::Root { .. } => {
-                self.roots.insert(id.clone(), link);
+                let mut inserted = false;
+                let value = self.roots.entry(id.clone()).or_insert_with(|| {
+                    inserted = true;
+                    make()
+                });
+                if inserted {
+                    self.len += 1;
+                }
+                (value, inserted)
             }
         }
-        self.len += 1;
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, id: &ContainerID, link: V) {
+        let (_, inserted) = self.get_or_insert_with(id, || link);
+        debug_assert!(inserted);
     }
 
     fn compact_with(&mut self, marked: bool, mut is_live: impl FnMut(&V) -> bool) {
@@ -358,7 +379,7 @@ struct Cache {
     epoch: ReadCursor,
     links: Links<PrivateLink>,
     overrides: FxHashMap<ContainerID, Arc<()>>,
-    last_size: usize,
+    last_compacted_size: Option<usize>,
     reads: u8,
 }
 
@@ -483,7 +504,7 @@ impl ReadCache {
                     epoch: cursor,
                     links: Links::default(),
                     overrides: FxHashMap::default(),
-                    last_size: 0,
+                    last_compacted_size: None,
                     reads: 0,
                 }),
                 vec![],
@@ -519,14 +540,11 @@ impl<'a> CellWalk<'a> {
             self.step = WalkStep::LinkChild;
             return super::js_fallback::read_snapshot(self.reader, id, self.deep, sink);
         }
-        let link = if let Some(link) = self.slots.get(&id) {
-            link.clone()
-        } else {
-            let link = PrivateLink::new();
-            self.slots.insert(&id, link.clone());
+        let (link, inserted) = self.slots.get_or_insert_with(&id, PrivateLink::new);
+        let link = link.clone();
+        if inserted {
             self.pending.push((id, link.clone()));
-            link
-        };
+        }
         sink.attach(link.into_js())?;
         Ok(ContainerData::Emitted)
     }
@@ -589,15 +607,22 @@ impl Cache {
             walk_snapshot_container(&mut src, &mut sink, Cow::Borrowed(&id))?;
             setLink(link.as_js(), sink.take_root())?;
         }
+        self.materialize_and_sweep(&root)
+    }
+
+    /// Materialize the JS view and immediately sweep any marked links so the
+    /// two-phase `materialize(_, mark)` -> `links.compact(mark)` contract can
+    /// never be split or called out of order.
+    fn materialize_and_sweep(&mut self, root: &JsValue) -> JsResult<JsValue> {
         self.reads = self.reads.saturating_add(1);
         let mark = self.reads >= 64
-            || (self.last_size > 0
-                && self.links.len.saturating_sub(self.last_size)
-                    > (self.last_size / 4).clamp(512, 8192));
-        let result = materialize(&root, mark)?;
-        if self.last_size == 0 || mark {
+            || self.last_compacted_size.is_some_and(|last| {
+                self.links.len.saturating_sub(last) > (last / 4).clamp(512, 8192)
+            });
+        let result = materialize(root, mark)?;
+        if self.last_compacted_size.is_none() || mark {
             self.links.compact(mark);
-            self.last_size = self.links.len;
+            self.last_compacted_size = Some(self.links.len);
             self.reads = 0;
         }
         Ok(result)

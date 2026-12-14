@@ -71,10 +71,11 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         self.import_all(bytes.load_all())
     }
-    /// Like [`Self::import_all`], but for callers that already guarantee the
-    /// blob's integrity via an outer checksum, so per-block checksums may be
-    /// skipped. The default falls back to the checked [`Self::import_all`]; only
-    /// override it where the fast path is safe (e.g. SsTable-backed stores).
+    /// Like [`Self::import_all`], but skips per-block checksum and structural
+    /// validation. Only safe for trusted bytes produced by this crate (or after
+    /// inner blocks have already been validated); an outer envelope checksum
+    /// alone is insufficient because malformed inner blocks can panic on lazy
+    /// reads. The default falls back to the checked [`Self::import_all`].
     fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all(bytes)
     }
@@ -360,36 +361,47 @@ mod default_binary_format {
 
     pub fn import(store: &mut impl super::KvStore, bytes: bytes::Bytes) -> Result<(), String> {
         let mut bytes: &[u8] = &bytes;
-        let mut last_key = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
 
         while !bytes.is_empty() {
             // Read the key
             let mut key = Vec::new();
-            if last_key.is_empty() {
-                let key_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-                let key_len = key_len as usize;
-                key.extend_from_slice(&bytes[..key_len]);
-                bytes = &bytes[key_len..];
-            } else {
-                let common_prefix_len = bytes[0] as usize;
-                bytes = &bytes[1..];
-                key.extend_from_slice(&last_key[..common_prefix_len]);
-                let suffix_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-                let suffix_len = suffix_len as usize;
-                key.extend_from_slice(&bytes[..suffix_len]);
-                bytes = &bytes[suffix_len..];
+            match &last_key {
+                None => {
+                    let key_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
+                    let key_len = usize::try_from(key_len).map_err(|_| "invalid key length")?;
+                    let key_bytes = bytes.get(..key_len).ok_or("truncated key")?;
+                    key.extend_from_slice(key_bytes);
+                    bytes = &bytes[key_len..];
+                }
+                Some(prev) => {
+                    let common_prefix_len = bytes[0] as usize;
+                    bytes = &bytes[1..];
+                    let prefix = prev
+                        .get(..common_prefix_len)
+                        .ok_or("invalid common prefix length")?;
+                    key.extend_from_slice(prefix);
+                    let suffix_len =
+                        leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
+                    let suffix_len =
+                        usize::try_from(suffix_len).map_err(|_| "invalid key suffix length")?;
+                    let suffix = bytes.get(..suffix_len).ok_or("truncated key suffix")?;
+                    key.extend_from_slice(suffix);
+                    bytes = &bytes[suffix_len..];
+                }
             }
 
             // Read the value
             let value_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-            let value_len = value_len as usize;
-            let value = Bytes::copy_from_slice(&bytes[..value_len]);
+            let value_len = usize::try_from(value_len).map_err(|_| "invalid value length")?;
+            let value_bytes = bytes.get(..value_len).ok_or("truncated value")?;
+            let value = Bytes::copy_from_slice(value_bytes);
             bytes = &bytes[value_len..];
 
             // Store the key-value pair
             store.set(&key, value);
 
-            last_key = key;
+            last_key = Some(key);
         }
 
         Ok(())

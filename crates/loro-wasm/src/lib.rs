@@ -871,48 +871,64 @@ fn with_js_str_checked<R>(arg: JsStrArg, f: impl FnOnce(&str) -> R) -> JsResult<
     Ok(f(&text))
 }
 
-fn js_u8_byte_len(val: &JsValue) -> usize {
-    if let Some(u8_arr) = val.dyn_ref::<Uint8Array>() {
-        return u8_arr.byte_length() as usize;
-    }
-    if let Some(buf) = val.dyn_ref::<js_sys::ArrayBuffer>() {
-        return buf.byte_length() as usize;
-    }
-    Uint8Array::new(val).byte_length() as usize
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn normalize_u8_view(val: &JsValue) -> JsResult<(Uint8Array, usize)> {
+    paged_snapshot::normalize_u8_view(val)
 }
 
-fn js_u8_to_bytes_checked(
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn normalize_u8_view(val: &JsValue) -> JsResult<(Uint8Array, usize)> {
+    let view = match val.dyn_ref::<Uint8Array>() {
+        Some(u8_arr) => u8_arr.clone(),
+        None => Uint8Array::new(val),
+    };
+    let len = view.byte_length() as usize;
+    Ok((view, len))
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn read_u8_view(view: &Uint8Array, len: usize) -> Result<Vec<u8>, loro_internal::LoroError> {
+    paged_snapshot::read_u8_view(view, len)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn read_u8_view(view: &Uint8Array, _len: usize) -> Result<Vec<u8>, loro_internal::LoroError> {
+    Ok(view.to_vec())
+}
+
+fn u8_view_to_bytes_checked(
     doc: &LoroDocInner,
-    val: &JsValue,
+    view: &Uint8Array,
+    len: usize,
 ) -> Result<Bytes, loro_internal::LoroError> {
-    if let Some(u8_arr) = val.dyn_ref::<Uint8Array>() {
-        let len = u8_arr.byte_length() as usize;
-        doc.preflight_external_import_alloc(len)?;
-        return Ok(Bytes::from(u8_arr.to_vec()));
-    }
-    let u8_arr = Uint8Array::new(val);
-    let len = u8_arr.byte_length() as usize;
     doc.preflight_external_import_alloc(len)?;
-    Ok(Bytes::from(u8_arr.to_vec()))
+    Ok(Bytes::from(read_u8_view(view, len)?))
 }
 
-fn js_binary_array_info(data: JsBinaryArray) -> JsResult<(Array, usize, usize)> {
+/// Extract and normalize every element of `data` once up front (with zero Rust
+/// locks held) so streaming batch loaders never re-index the input array or
+/// invoke user JS getters/proxies under `txn` lock or `BatchImportGuard`.
+fn normalize_js_binary_array(data: JsBinaryArray) -> JsResult<(Vec<(Uint8Array, usize)>, usize)> {
     let array: Array = data.dyn_into()?;
     let len = array.length() as usize;
+    let mut views = Vec::with_capacity(len);
     let mut total_bytes = 0usize;
     for i in 0..len {
-        let item = array.get(i as u32);
-        let u8_len = js_u8_byte_len(&item);
-        total_bytes = total_bytes.saturating_add(u8_len);
+        let item = Reflect::get(&array, &JsValue::from(i as u32))?;
+        let (view, byte_len) = normalize_u8_view(&item)?;
+        total_bytes = total_bytes.saturating_add(byte_len);
+        views.push((view, byte_len));
     }
-    Ok((array, len, total_bytes))
+    Ok((views, total_bytes))
 }
 
-fn js_binary_array_to_bytes_checked(doc: &LoroDocInner, array: &Array) -> JsResult<Vec<Bytes>> {
-    let len = array.length();
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        out.push(js_u8_to_bytes_checked(doc, &array.get(i))?);
+fn normalized_views_to_bytes_checked(
+    doc: &LoroDocInner,
+    views: &[(Uint8Array, usize)],
+) -> JsResult<Vec<Bytes>> {
+    let mut out = Vec::with_capacity(views.len());
+    for (view, len) in views {
+        out.push(u8_view_to_bytes_checked(doc, view, *len)?);
     }
     Ok(out)
 }
@@ -976,18 +992,14 @@ fn parse_style_config(value: &JsValue) -> JsResult<StyleConfig> {
 #[allow(clippy::type_complexity)]
 fn make_streaming_batch_loaders<'a, M>(
     doc: &'a LoroDocInner,
-    array: &'a Array,
-    len: usize,
+    views: Vec<(Uint8Array, usize)>,
     mut on_key: impl FnMut(LoroResult<BatchBlobSortKey>) -> JsResult<M>,
 ) -> JsResult<Vec<(M, impl FnOnce() -> LoroResult<Bytes> + 'a)>> {
     let mut decode = BatchBlobSortKey::decoder();
-    let mut blobs = Vec::with_capacity(len);
-    for i in 0..len {
-        let item = array.get(i as u32);
-        let key = on_key(js_u8_to_bytes_checked(doc, &item).and_then(&mut decode))?;
-        blobs.push((key, move || {
-            js_u8_to_bytes_checked(doc, &array.get(i as u32))
-        }));
+    let mut blobs = Vec::with_capacity(views.len());
+    for (view, byte_len) in views {
+        let key = on_key(u8_view_to_bytes_checked(doc, &view, byte_len).and_then(&mut decode))?;
+        blobs.push((key, move || u8_view_to_bytes_checked(doc, &view, byte_len)));
     }
     Ok(blobs)
 }
@@ -1952,7 +1964,8 @@ impl LoroDoc {
 
     /// Import snapshot or updates into current doc.
     pub fn import(&self, update_or_snapshot: JsUint8Array) -> JsResult<JsImportStatus> {
-        let bytes = js_u8_to_bytes_checked(&self.doc, &update_or_snapshot.into())?;
+        let (view, len) = normalize_u8_view(&update_or_snapshot.into())?;
+        let bytes = u8_view_to_bytes_checked(&self.doc, &view, len)?;
         let status = self.doc.import_bytes(bytes)?;
         Ok(import_status_to_js_value(status)?.into())
     }
@@ -1960,14 +1973,13 @@ impl LoroDoc {
     /// Import a batch of updates or snapshots.
     #[wasm_bindgen(js_name = "importBatch")]
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
-        let (array, len, total_bytes) = js_binary_array_info(data)?;
-        let status = if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |key| {
-                key.map_err(Into::into)
-            })?;
+        let (views, total_bytes) = normalize_js_binary_array(data)?;
+        let status = if views.len() > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
+            let blobs =
+                make_streaming_batch_loaders(&self.doc, views, |key| key.map_err(Into::into))?;
             self.doc.import_batch_with_loaders(blobs, false)?
         } else {
-            let blobs = js_binary_array_to_bytes_checked(&self.doc, &array)?;
+            let blobs = normalized_views_to_bytes_checked(&self.doc, &views)?;
             self.doc.import_batch_bytes(blobs)?
         };
         Ok(import_status_to_js_value(status)?.into())
@@ -1976,15 +1988,16 @@ impl LoroDoc {
     /// Import a batch of updates or snapshots and report what happened to each of them.
     #[wasm_bindgen(js_name = "importBatchDetailed")]
     pub fn import_batch_detailed(&self, data: JsBinaryArray) -> JsResult<JsImportBatchDetail> {
-        let (array, len, total_bytes) = js_binary_array_info(data)?;
-        let detail = if len == 0 {
+        let (views, total_bytes) = normalize_js_binary_array(data)?;
+        let detail = if views.is_empty() {
             self.doc.import_batch_detailed_bytes(Vec::new())?
-        } else if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, Ok)?;
+        } else if views.len() > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
+            let blobs = make_streaming_batch_loaders(&self.doc, views, Ok)?;
             self.doc.import_batch_detailed_with_loaders(blobs, false)?
         } else {
-            let blobs: Vec<_> = (0..len)
-                .map(|i| js_u8_to_bytes_checked(&self.doc, &array.get(i as u32)))
+            let blobs: Vec<_> = views
+                .iter()
+                .map(|(view, len)| u8_view_to_bytes_checked(&self.doc, view, *len))
                 .collect();
             self.doc
                 .import_batch_detailed_with_blob_results(blobs, false)?

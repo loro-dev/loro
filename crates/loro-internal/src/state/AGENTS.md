@@ -31,8 +31,13 @@ before changing mergeable child behavior.
   uses `iter_pages_mut_preserve_stats` so read-only snapshotting never invalidates
   `StorePage::cached_state_bytes`. See [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
 - `container_store/`: persisted KV-backed container snapshots and
-  `ContainerWrapper` encoding. The decoded-value cache in `InnerStore` is
-  bounded and evicted wrappers must stay re-creatable from KV; read
+  `ContainerWrapper` encoding. `ContainerData::State` owns `(state, sync_state,
+  referenced)` and `LazyContainerData::{Encoded, ValueDecoded { cache, .. }}`
+  eliminates invalid half-decoded states; `LoadState::AllLoaded { complete }`
+  tracks post-eviction completeness; `InnerStore::flush()` skips containers in
+  `created_journal_stack` so active rollback journals stay out of `kv`. The
+  decoded-value cache in `InnerStore` is bounded and evicted wrappers must stay
+  re-creatable from KV; read
   [../../../../context/container-value-cache.md](../../../../context/container-value-cache.md)
   before changing read/caching paths there.
 - `map_state.rs`, `list_state.rs`, `richtext_state.rs`, `tree_state.rs`,

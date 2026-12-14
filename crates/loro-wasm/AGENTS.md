@@ -144,7 +144,12 @@ wasm-bindgen snippets to CommonJS during the build and keep the package test's
 ## Node document pool
 
 Keep pooled calls synchronous. Route calls that can run user code through
-`ResidentDoc._withRaw` or `Root._withHandle`. Never park or free the document
+`ResidentDoc._withRaw` or `Root._withHandle`. `ResidentDoc._state` is an
+explicit tagged FSM (`unopened | resident | parked | freed`); complete all JS
+state transitions (`_state`, `hot.delete`, `_releaseRecord`) **before** calling
+`raw.free()`, guard `free()` against busy re-entry, and re-check `_state` after
+`makeRoom()`/`trim()`. `disk.cjs` tracks released records in a `WeakSet` so
+double-release cannot alias recycled offsets. Never park or free the document
 inside a nested call. Publish a replacement record only after a complete write.
 See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
 
@@ -178,8 +183,12 @@ See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
   subtree.
 - **Paged snapshot reads (`paged_snapshot.rs`)**: In single-threaded WASM,
   reads/writes copy bytes under Rust locks using captured JS intrinsics only
-  (never user callbacks). `fromSnapshotPaged(input, true)` detaches the
-  caller's `ArrayBuffer` before decoding/validation.
+  (never user callbacks), with `#[wasm_bindgen(catch)]` on host FFI helpers and
+  bounds checks on `HostBytes::read_exact`. `importBatch` /
+  `importBatchDetailed` normalize and length-snapshot all JS byte views up front
+  **before** taking the document `txn` lock or opening `BatchImportGuard`.
+  `fromSnapshotPaged(input, true)` detaches the caller's `ArrayBuffer` before
+  decoding/validation.
 - **Key enumeration order**: Independent container `toJSON()` must match
   `DocState::deep_value_of` key order without duplicating map key strings
   (`map_needs_deep_rehash` / `ColdPostcard::scan_container` single-pass

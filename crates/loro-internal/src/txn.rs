@@ -855,10 +855,15 @@ impl Transaction {
         restores: Restores,
         write: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        struct RestoreGuard<'a>(&'a mut Transaction);
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_restores(None);
+            }
+        }
         self.set_restores(Some(restores));
-        let ans = write(self);
-        self.set_restores(None);
-        ans
+        let guard = RestoreGuard(self);
+        write(guard.0)
     }
 
     /// Record that `written`, an op this transaction already holds, restores
@@ -914,37 +919,45 @@ impl Transaction {
         std::mem::replace(&mut self.emit_on_commit, false)
     }
 
-    pub fn commit(mut self) -> Result<Option<CommitOptions>, LoroError> {
-        if !self.finished
-            && !self.local_ops.is_empty()
-            && (self.doc_budget_limit.is_some() || self.budget_base_scope.is_some())
+    fn enforce_budget_before_commit(&mut self) -> Result<(), LoroError> {
+        if self.finished
+            || self.local_ops.is_empty()
+            || (self.doc_budget_limit.is_none() && self.budget_base_scope.is_none())
         {
-            if let Some(doc_inner) = self.doc.upgrade() {
-                let doc = LoroDoc::borrow_from_inner(&doc_inner);
-                if self.doc_budget_limit.is_some()
-                    || (doc.has_max_doc_bytes() && self.budget_base_scope.is_some())
-                {
-                    let _txn_guard = doc.txn.lock();
-                    let uncommitted = self.estimated_uncommitted_bytes();
-                    doc.enforce_memory_watermarks_with_txn_bytes(uncommitted, false);
-                    if let Err(budget_err) =
-                        doc.check_transaction_budget(&self, Some(self.budget_scope_linear_bytes))
-                    {
-                        if let Some(scope) = self.budget_base_scope.take() {
-                            self.finished = true;
-                            doc.rollback_transaction_scope(&mut self, scope)?;
-                            let mut state = doc.state.lock();
-                            state.abort_txn();
-                            state.clear_local_rollback_stack();
-                            drop(state);
-                            doc.cleanup_rollback_transient_caches(&budget_err);
-                            doc.refresh_cached_doc_bytes_unlocked();
-                            return Err(budget_err);
-                        }
-                    }
-                }
+            return Ok(());
+        }
+        let Some(doc_inner) = self.doc.upgrade() else {
+            return Ok(());
+        };
+        let doc = LoroDoc::borrow_from_inner(&doc_inner);
+        if self.doc_budget_limit.is_none()
+            && !(doc.has_max_doc_bytes() && self.budget_base_scope.is_some())
+        {
+            return Ok(());
+        }
+        let _txn_guard = doc.txn.can_lock_in_this_thread().then(|| doc.txn.lock());
+        let uncommitted = self.estimated_uncommitted_bytes();
+        doc.enforce_memory_watermarks_with_txn_bytes(uncommitted, false);
+        if let Err(budget_err) =
+            doc.check_transaction_budget(self, Some(self.budget_scope_linear_bytes))
+        {
+            if let Some(scope) = self.budget_base_scope.take() {
+                self.finished = true;
+                doc.rollback_transaction_scope(self, scope)?;
+                let mut state = doc.state.lock();
+                state.abort_txn();
+                state.clear_local_rollback_stack();
+                drop(state);
+                doc.cleanup_rollback_transient_caches(&budget_err);
+                doc.refresh_cached_doc_bytes_unlocked();
+                return Err(budget_err);
             }
         }
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Result<Option<CommitOptions>, LoroError> {
+        self.enforce_budget_before_commit()?;
         let mut panic = DeferredPanic::default();
         let ans = self._commit(&mut panic, false).map(|(opts, _)| opts);
         panic.resume();
@@ -1050,6 +1063,7 @@ impl Transaction {
         self.budget_base_scope = None;
         let emit_here = std::mem::replace(&mut self.emit_on_commit, false);
         let doc_ref = LoroDoc::borrow_from_inner(&doc);
+        self.arena.finish_txn_storage();
         if self.local_ops.is_empty() {
             let mut state = doc.state.lock();
             state.abort_txn();
@@ -1060,7 +1074,6 @@ impl Transaction {
             return Ok((Some(self.take_options()), post_commit));
         }
 
-        self.arena.finish_txn_storage();
         let ops = std::mem::take(&mut self.local_ops);
         self.local_ops_payload_bytes = 0;
         let deps = take(&mut self.frontiers);
@@ -1624,8 +1637,12 @@ impl Drop for Transaction {
     )]
     fn drop(&mut self) {
         if !self.finished {
-            // TODO: should we abort here or commit here?
-            // what if commit fails?
+            // Respect configured memory budgets on drop too: an over-budget
+            // manual transaction rolls back cleanly instead of committing past
+            // the hard limit.
+            if self.enforce_budget_before_commit().is_err() {
+                return;
+            }
             let mut panic = DeferredPanic::default();
             let ans = self._commit(&mut panic, false);
             // Raising it while already unwinding would abort the process.

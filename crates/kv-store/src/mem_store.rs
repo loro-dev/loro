@@ -356,17 +356,21 @@ impl MemKvStore {
     }
 
     fn maybe_compact_sstables(&mut self) {
-        while self.ss_table.len() > 1 {
+        // Keep an external (paged) base table at index 0 out of memory compaction.
+        // Writable paged bases already checkpoint via `flush_paged()`; read-only
+        // paged bases only compact their in-memory delta tables above index 0.
+        let min_start = usize::from(self.ss_table.first().is_some_and(SsTable::is_external));
+        while self.ss_table.len() > min_start + 1 {
             let mut ratio_start = None;
             let mut suffix_bytes = 0usize;
-            for i in (0..self.ss_table.len() - 1).rev() {
+            for i in (min_start..self.ss_table.len() - 1).rev() {
                 suffix_bytes = suffix_bytes.saturating_add(self.ss_table[i + 1].data_size());
                 if suffix_bytes >= self.ss_table[i].data_size() / 2 {
                     ratio_start = Some(i);
                 }
             }
-            let count_start =
-                (self.ss_table.len() > Self::MAX_SS_TABLES).then_some(Self::MAX_SS_TABLES - 1);
+            let count_start = (self.ss_table.len() > Self::MAX_SS_TABLES)
+                .then_some((Self::MAX_SS_TABLES - 1).max(min_start));
             let start = match (ratio_start, count_start) {
                 (Some(r), Some(c)) => r.min(c),
                 (Some(r), None) => r,
@@ -744,6 +748,7 @@ impl MemKvStore {
             let table =
                 SsTable::from_snapshot_slice(bytes, self.block_cache.clone(), self.entry_check)
                     .map_err(|e| e.to_string())?;
+            self.flush_buffer();
             self.read_epoch.take();
             self.ss_table.push(table);
         }
@@ -762,6 +767,7 @@ impl MemKvStore {
         };
         let ss_table = SsTable::import_all_with(bytes, validation, self.block_cache.clone())
             .map_err(|e| e.to_string())?;
+        self.flush_buffer();
         self.read_epoch.take();
         self.ss_table.push(ss_table);
         Ok(())
@@ -843,14 +849,14 @@ impl MemKvStore {
 
         for (block_idx, meta) in table.meta.iter().enumerate() {
             while let Some((mem_k, _)) = mem_iter.peek() {
-                if mem_k.as_ref() >= meta.first_key.as_ref() {
+                if mem_k.as_ref() >= meta.first_key().as_ref() {
                     break;
                 }
                 let (key, value) = mem_iter.next().unwrap();
                 builder.add(key, value);
             }
 
-            let block_last = meta.last_key.as_ref().unwrap_or(&meta.first_key);
+            let block_last = meta.last_key();
             let overlaps_mem = mem_iter
                 .peek()
                 .is_some_and(|(mem_k, _)| mem_k.as_ref() <= block_last.as_ref());
@@ -863,9 +869,9 @@ impl MemKvStore {
             // A large block contains just its first key. An overlapping
             // write replaces it entirely, including a tombstone. Decoding
             // the old value here can briefly duplicate the whole document.
-            if meta.is_large {
+            if meta.is_large() {
                 let (key, value) = mem_iter.next().unwrap();
-                debug_assert_eq!(key, meta.first_key);
+                debug_assert_eq!(key, *meta.first_key());
                 builder.add(key, value);
                 continue;
             }
@@ -917,14 +923,61 @@ impl MemKvStore {
     }
 }
 
+/// Double-ended single-element peek buffer over a strictly sorted iterator.
+/// When the underlying iterator is exhausted, peeking from one end transfers
+/// any remaining element buffered at the opposite end, so `peek::<false>()` is
+/// always the minimum remaining item and `peek::<true>()` is always the maximum.
+#[derive(Debug)]
+struct PeekEnds<I, Item> {
+    iter: I,
+    front: Option<Item>,
+    back: Option<Item>,
+}
+
+impl<I, Item> PeekEnds<I, Item>
+where
+    I: DoubleEndedIterator<Item = Item>,
+{
+    fn new(iter: I) -> Self {
+        Self {
+            iter,
+            front: None,
+            back: None,
+        }
+    }
+
+    fn peek<const BACK: bool>(&mut self) -> Option<&Item> {
+        let (slot, other) = if BACK {
+            (&mut self.back, &mut self.front)
+        } else {
+            (&mut self.front, &mut self.back)
+        };
+        if slot.is_none() {
+            *slot = if BACK {
+                self.iter.next_back()
+            } else {
+                self.iter.next()
+            };
+            if slot.is_none() {
+                *slot = other.take();
+            }
+        }
+        slot.as_ref()
+    }
+
+    fn take<const BACK: bool>(&mut self) -> Option<Item> {
+        if BACK {
+            self.back.take()
+        } else {
+            self.front.take()
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MemStoreIterator<T, S> {
-    mem: T,
-    sst: S,
-    current_mem: Option<(Bytes, Bytes)>,
-    current_sstable: Option<(Bytes, Bytes)>,
-    back_mem: Option<(Bytes, Bytes)>,
-    back_sstable: Option<(Bytes, Bytes)>,
+    mem: PeekEnds<T, (Bytes, Bytes)>,
+    sst: PeekEnds<S, (Bytes, Bytes)>,
     filter_empty: bool,
 }
 
@@ -933,16 +986,10 @@ where
     T: DoubleEndedIterator<Item = (Bytes, Bytes)>,
     S: DoubleEndedIterator<Item = (Bytes, Bytes)>,
 {
-    fn new(mut mem: T, sst: S, filter_empty: bool) -> Self {
-        let current_mem = mem.next();
-        let back_mem = mem.next_back();
+    fn new(mem: T, sst: S, filter_empty: bool) -> Self {
         Self {
-            mem,
-            sst,
-            current_mem,
-            back_mem,
-            current_sstable: None,
-            back_sstable: None,
+            mem: PeekEnds::new(mem),
+            sst: PeekEnds::new(sst),
             filter_empty,
         }
     }
@@ -954,45 +1001,19 @@ where
             Ordering::Less
         };
         loop {
-            let (mem_slot, other_mem, sst_slot) = if BACK {
-                (
-                    &mut self.back_mem,
-                    &mut self.current_mem,
-                    &mut self.back_sstable,
-                )
-            } else {
-                (
-                    &mut self.current_mem,
-                    &mut self.back_mem,
-                    &mut self.current_sstable,
-                )
-            };
-            if sst_slot.is_none() {
-                *sst_slot = if BACK {
-                    self.sst.next_back()
-                } else {
-                    self.sst.next()
-                };
-            }
-            if mem_slot.is_none() && other_mem.is_some() {
-                std::mem::swap(mem_slot, other_mem);
-            }
-            let take_mem = |mem_slot: &mut Option<(Bytes, Bytes)>, mem: &mut T| {
-                mem_slot.take().inspect(|_| {
-                    *mem_slot = if BACK { mem.next_back() } else { mem.next() };
-                })
-            };
-            let ans = match (mem_slot.as_ref(), sst_slot.as_ref()) {
-                (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
-                    ord if ord == preferred => take_mem(mem_slot, &mut self.mem),
+            let mem_key = self.mem.peek::<BACK>().map(|(k, _)| k);
+            let sst_key = self.sst.peek::<BACK>().map(|(k, _)| k);
+            let ans = match (mem_key, sst_key) {
+                (Some(mk), Some(sk)) => match mk.cmp(sk) {
+                    ord if ord == preferred => self.mem.take::<BACK>(),
                     Ordering::Equal => {
-                        sst_slot.take();
-                        take_mem(mem_slot, &mut self.mem)
+                        self.sst.take::<BACK>();
+                        self.mem.take::<BACK>()
                     }
-                    _ => sst_slot.take(),
+                    _ => self.sst.take::<BACK>(),
                 },
-                (Some(_), None) => take_mem(mem_slot, &mut self.mem),
-                (None, Some(_)) => sst_slot.take(),
+                (Some(_), None) => self.mem.take::<BACK>(),
+                (None, Some(_)) => self.sst.take::<BACK>(),
                 (None, None) => None,
             };
 
@@ -1827,5 +1848,56 @@ mod tests {
             data.set(b"id", Bytes::from_static(b"replaced"));
         }
         assert!(data.read_epoch().changes_since(&later).is_none());
+    }
+
+    #[test]
+    fn scan_mixed_front_and_back_and_import_over_unflushed_memtable() {
+        // Mixed next()/next_back() must neither drop nor duplicate keys buffered in sst/mem.
+        let mut store = MemKvConfig::default().build();
+        store.set(b"b", Bytes::from_static(b"old_b"));
+        store.set(b"c", Bytes::from_static(b"c"));
+        store.flush();
+        store.set(b"a", Bytes::from_static(b"a"));
+        store.set(b"b", Bytes::from_static(b"new_b"));
+
+        let mut iter = store.scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+        assert_eq!(
+            iter.next(),
+            Some((Bytes::from_static(b"a"), Bytes::from_static(b"a")))
+        );
+        assert_eq!(
+            iter.next_back(),
+            Some((Bytes::from_static(b"c"), Bytes::from_static(b"c")))
+        );
+        assert_eq!(
+            iter.next_back(),
+            Some((Bytes::from_static(b"b"), Bytes::from_static(b"new_b")))
+        );
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next_back(), None);
+
+        // Single-key sst buffered on front must still be yielded by next_back().
+        let mut store2 = MemKvConfig::default().build();
+        store2.set(b"b", Bytes::from_static(b"sst_b"));
+        store2.flush();
+        store2.set(b"a", Bytes::from_static(b"mem_a"));
+        let mut iter2 = store2.scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+        assert_eq!(
+            iter2.next(),
+            Some((Bytes::from_static(b"a"), Bytes::from_static(b"mem_a")))
+        );
+        assert_eq!(
+            iter2.next_back(),
+            Some((Bytes::from_static(b"b"), Bytes::from_static(b"sst_b")))
+        );
+        assert_eq!(iter2.next(), None);
+
+        // Later import must override unflushed mem_table writes.
+        let mut target = MemKvConfig::default().build();
+        target.set(b"k", Bytes::from_static(b"local_old"));
+        let mut incoming = MemKvConfig::default().build();
+        incoming.set(b"k", Bytes::from_static(b"imported_new"));
+        target.import_all(incoming.export_all()).unwrap();
+        assert_eq!(target.get(b"k"), Some(Bytes::from_static(b"imported_new")));
     }
 }

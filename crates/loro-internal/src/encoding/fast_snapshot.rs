@@ -388,26 +388,42 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
     let checkout_origin = origin.clone();
 
     let arena_checkpoint = oplog.arena.checkpoint_for_rollback();
-    let decode_result = (|| -> LoroResult<()> {
-        if let Some(cache) = oplog_decode_cache {
-            oplog.set_block_cache(cache);
+    struct BlockCacheRestoreGuard<'a> {
+        oplog: &'a mut OpLog,
+        restore_cache: Option<crate::kv_store::SharedBlockCache>,
+    }
+    impl Drop for BlockCacheRestoreGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(cache) = self.restore_cache.take() {
+                self.oplog.set_block_cache(cache);
+            }
         }
-        oplog.decode_change_store(oplog_bytes)?;
+    }
+    let decode_result = (|| -> LoroResult<()> {
+        let mut cache_guard = BlockCacheRestoreGuard {
+            oplog: &mut oplog,
+            restore_cache: None,
+        };
+        if let Some(cache) = oplog_decode_cache {
+            cache_guard.oplog.set_block_cache(cache);
+            cache_guard.restore_cache = Some(doc.kv_block_cache.clone());
+        }
+        cache_guard.oplog.decode_change_store(oplog_bytes)?;
         #[cfg(feature = "counter")]
         let (counters, shallow_root_state_bytes) =
-            super::counter_snapshot::decode(&oplog, shallow_root_state_bytes)?;
+            super::counter_snapshot::decode(cache_guard.oplog, shallow_root_state_bytes)?;
         let state_frontiers;
         if shallow_root_state_bytes.is_empty() {
             ensure_cov::notify_cov("loro_internal::import::snapshot::normal");
             if let Some(bytes) = state_bytes {
                 state.store.decode(bytes)?;
             }
-            state_frontiers = oplog.frontiers().clone();
+            state_frontiers = cache_guard.oplog.frontiers().clone();
         } else {
             ensure_cov::notify_cov("loro_internal::import::snapshot::gc");
             let shallow_root_state_frontiers = state.store.decode_gc(
                 shallow_root_state_bytes.clone(),
-                oplog.dag().shallow_since_frontiers().clone(),
+                cache_guard.oplog.dag().shallow_since_frontiers().clone(),
                 doc.config.clone(),
             )?;
             state.store.decode_state_by_two_bytes(
@@ -418,7 +434,7 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
             )?;
 
             let shallow_root_store = state.shallow_root_store().cloned();
-            oplog.with_history_cache(|h| {
+            cache_guard.oplog.with_history_cache(|h| {
                 h.set_shallow_root_store(shallow_root_store);
             });
 
@@ -433,20 +449,29 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
                 })?;
             } else {
                 ensure_cov::notify_cov("shallow_snapshot::dont_need_calc");
-                state_frontiers = oplog.frontiers().clone();
+                state_frontiers = cache_guard.oplog.frontiers().clone();
             }
         }
 
         #[cfg(feature = "counter")]
         if !need_calc {
-            counters.restore(&oplog, &state.store)?;
+            counters.restore(cache_guard.oplog, &state.store)?;
         } else if matches!(counters, super::counter_snapshot::Counters::Current(ref records) if !records.is_empty())
         {
             // A root-only snapshot has no live wrappers to extend.
             return Err(LoroError::DecodeDataCorruptionError);
         }
-        state.init_with_states_and_version(state_frontiers, &oplog, vec![], false, origin)?;
-        oplog.set_block_cache(doc.kv_block_cache.clone());
+        state.init_with_states_and_version(
+            state_frontiers,
+            cache_guard.oplog,
+            vec![],
+            false,
+            origin,
+        )?;
+        cache_guard.restore_cache = None;
+        cache_guard
+            .oplog
+            .set_block_cache(doc.kv_block_cache.clone());
         state.set_block_cache(doc.kv_block_cache.clone());
         Ok(())
     })();
@@ -537,6 +562,23 @@ fn encode_sections<T: SnapshotOutput>(
     assert!(doc.drop_pending_events().is_empty());
     let old_state_frontiers = doc.state_frontiers();
     let was_detached = doc.is_detached();
+    // Declared before `oplog`/`state` locks so on unwind those guards drop first.
+    struct CheckoutRestoreGuard<'a> {
+        doc: &'a LoroDoc,
+        frontiers: Option<Frontiers>,
+    }
+    impl Drop for CheckoutRestoreGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(frontiers) = self.frontiers.take() {
+                let _ = self.doc._checkout_without_emitting(&frontiers, false, true);
+                self.doc.drop_pending_events();
+            }
+        }
+    }
+    let mut restore_guard = CheckoutRestoreGuard {
+        doc,
+        frontiers: None,
+    };
     let mut oplog = doc.oplog().lock();
     let mut state = doc.app_state().lock();
     let is_gc = state.store.shallow_root_store().is_some();
@@ -563,6 +605,7 @@ fn encode_sections<T: SnapshotOutput>(
         // The op log can hold history the state rejects, imported while detached.
         doc._checkout_without_emitting(&latest, false, true)
             .map_err(LoroEncodeError::from)?;
+        restore_guard.frontiers = Some(old_state_frontiers);
         oplog = doc.oplog().lock();
         state = doc.app_state().lock();
     }
@@ -586,10 +629,10 @@ fn encode_sections<T: SnapshotOutput>(
             shallow_root_state_bytes: Bytes::new(),
         })
     };
-    if was_detached {
-        drop(state);
-        drop(oplog);
-        doc._checkout_without_emitting(&old_state_frontiers, false, true)
+    drop(state);
+    drop(oplog);
+    if let Some(frontiers) = restore_guard.frontiers.take() {
+        doc._checkout_without_emitting(&frontiers, false, true)
             .unwrap();
         doc.drop_pending_events();
     }

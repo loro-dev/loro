@@ -115,16 +115,20 @@ impl ReplayCache {
             if self.under_pressure {
                 let share = self.budget / active_peers.next_power_of_two();
                 if bytes > share {
-                    if let BlockOwner::Store(ref mut store_block) = owner {
-                        if let Some(window) =
-                            extract_replay_window(store_block, change_index, share)
-                        {
-                            counter_range = window.counter_range;
-                            change_index = 0;
-                            bytes = window.bytes;
-                            owner = BlockOwner::Window(window.changes);
+                    owner = match owner {
+                        BlockOwner::Store(store_block) => {
+                            match extract_replay_window(store_block, change_index, share) {
+                                Ok(window) => {
+                                    counter_range = window.counter_range;
+                                    change_index = 0;
+                                    bytes = window.bytes;
+                                    BlockOwner::Window(window.changes)
+                                }
+                                Err(store_block) => BlockOwner::Store(store_block),
+                            }
                         }
-                    }
+                        other => other,
+                    };
                 }
             }
             self.insert_entry(peer, counter_range, owner.clone(), bytes);
@@ -177,6 +181,7 @@ impl ReplayCache {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct ReplayWindow {
     pub(super) counter_range: (Counter, Counter),
     pub(super) changes: Arc<Vec<Change>>,
@@ -192,27 +197,38 @@ pub(super) struct ReplayWindow {
 /// (rather than a mutated `ChangesBlock`) guarantees by type that a trimmed
 /// window can never re-enter the document store.
 pub(super) fn extract_replay_window(
-    block: &mut Arc<ChangesBlock>,
+    block: Arc<ChangesBlock>,
     start: usize,
     share: usize,
-) -> Option<ReplayWindow> {
-    let changes = block.take_unique_flushed_changes_mut()?;
+) -> Result<ReplayWindow, Arc<ChangesBlock>> {
+    // Check whether the window can fit at least one change before consuming `block`,
+    // so `Err(block)` always returns the original block intact.
     let overhead = std::mem::size_of::<Vec<Change>>() + 64;
-    let mut remaining = share.saturating_sub(overhead);
-    let mut end = start;
-    let mut payload_bytes = 0usize;
-    for change in &changes[start..] {
-        let bytes = ParsedBytesCache::change_bytes(change);
-        if bytes > remaining {
-            break;
+    let remaining = share.saturating_sub(overhead);
+    let end = {
+        let Some(changes) = block.storage().try_changes() else {
+            return Err(block);
+        };
+        let mut left = remaining;
+        let mut end = start;
+        for change in &changes[start..] {
+            let bytes = ParsedBytesCache::change_bytes(change);
+            if bytes > left {
+                break;
+            }
+            left -= bytes;
+            end += 1;
         }
-        remaining -= bytes;
-        payload_bytes = payload_bytes.saturating_add(bytes);
-        end += 1;
-    }
+        end
+    };
     if end == start {
-        return None;
+        return Err(block);
     }
+    let mut changes = block.into_unique_flushed_changes()?;
+    let payload_bytes: usize = changes[start..end]
+        .iter()
+        .map(ParsedBytesCache::change_bytes)
+        .fold(0usize, usize::saturating_add);
     let counter_range = (changes[start].id.counter, changes[end - 1].ctr_end());
     let mut window: Vec<_> = changes.drain(start..end).collect();
     // A tracker may hold a single insert past the end of the window.
@@ -231,7 +247,7 @@ pub(super) fn extract_replay_window(
             }
         }
     }
-    Some(ReplayWindow {
+    Ok(ReplayWindow {
         counter_range,
         changes: Arc::new(window),
         bytes: overhead.saturating_add(payload_bytes),

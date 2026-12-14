@@ -27,9 +27,12 @@ const REFAULT_COOLDOWN_EPOCHS: u64 = 16;
 const MAX_REFAULT_TRACKED: usize = 512;
 
 /// Bounded FIFO-evicting `ContainerIdx -> u64` epoch table.
+/// Each insert gets a monotonic `seq` so tombstones left by `remove()`/`retain()`
+/// can never alias a later re-insert of the same `idx` at the same `epoch`.
 struct BoundedEpochMap<const CAP: usize> {
-    map: FxHashMap<ContainerIdx, u64>,
+    map: FxHashMap<ContainerIdx, (u64, u64)>,
     order: VecDeque<(ContainerIdx, u64)>,
+    next_seq: u64,
 }
 
 impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
@@ -37,54 +40,57 @@ impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
+            next_seq: 1,
         }
     }
 }
 
 impl<const CAP: usize> BoundedEpochMap<CAP> {
     fn upsert(&mut self, idx: ContainerIdx, epoch: u64, keep_max: bool) {
-        let stored = if let Some(existing) = self.map.get_mut(&idx) {
+        let seq = self.next_seq;
+        if let Some((existing_epoch, existing_seq)) = self.map.get_mut(&idx) {
             let next = if keep_max {
-                (*existing).max(epoch)
+                (*existing_epoch).max(epoch)
             } else {
                 epoch
             };
-            if next == *existing {
+            if next == *existing_epoch {
                 return;
             }
-            *existing = next;
-            next
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *existing_epoch = next;
+            *existing_seq = seq;
         } else {
             while self.map.len() >= CAP {
-                let Some((old_idx, old_epoch)) = self.order.pop_front() else {
+                let Some((old_idx, old_seq)) = self.order.pop_front() else {
                     break;
                 };
-                if self.map.get(&old_idx).copied() == Some(old_epoch) {
+                if self.map.get(&old_idx).map(|&(_, s)| s) == Some(old_seq) {
                     self.map.remove(&old_idx);
                 }
             }
-            self.map.insert(idx, epoch);
-            epoch
-        };
-        self.order.push_back((idx, stored));
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.map.insert(idx, (epoch, seq));
+        }
+        self.order.push_back((idx, seq));
         if self.order.len() > CAP * 2 {
             self.order
-                .retain(|(i, e)| self.map.get(i).copied() == Some(*e));
+                .retain(|(i, s)| self.map.get(i).map(|&(_, cur)| cur) == Some(*s));
         }
     }
 
     #[inline]
     fn get(&self, idx: &ContainerIdx) -> Option<u64> {
-        self.map.get(idx).copied()
+        self.map.get(idx).map(|&(epoch, _)| epoch)
     }
 
     #[inline]
     fn remove(&mut self, idx: &ContainerIdx) -> Option<u64> {
-        self.map.remove(idx)
+        self.map.remove(idx).map(|(epoch, _)| epoch)
     }
 
-    fn retain(&mut self, f: impl FnMut(&ContainerIdx, &mut u64) -> bool) {
-        self.map.retain(f);
+    fn retain(&mut self, mut f: impl FnMut(&ContainerIdx, &mut u64) -> bool) {
+        self.map.retain(|idx, (epoch, _)| f(idx, epoch));
     }
 
     fn clear(&mut self) {
@@ -185,11 +191,6 @@ pub(crate) struct InnerStore {
     value_cache_queue: VecDeque<ContainerIdx>,
     /// Approximate heap bytes currently held by wrappers tracked in `value_cache_queue`.
     value_cache_bytes: usize,
-    /// True once the value cache or cold-state demotion has evicted at least one
-    /// wrapper since the last full KV scan. While this is set, `load_state == AllLoaded`
-    /// no longer implies `store` contains every entry in `kv`, so `load_all()`
-    /// must re-scan `kv` instead of short-circuiting.
-    evicted_since_full_load: bool,
     /// Clock hand for three-pass cold state demotion (`demote_cold_states`).
     demote_clock_hand: usize,
     /// Whether `self.arena` already has a KV parent resolver pointing at `self.kv`.
@@ -213,7 +214,21 @@ pub(crate) struct InnerStore {
 enum LoadState {
     Lazy,
     RootsLoaded,
-    AllLoaded,
+    /// `complete == true` means every KV entry is currently resident in `pages`;
+    /// once any wrapper is evicted, `complete` becomes `false` so `load_all()`
+    /// re-scans `kv`.
+    AllLoaded {
+        complete: bool,
+    },
+}
+
+impl LoadState {
+    #[inline]
+    fn mark_evicted(&mut self) {
+        if let Self::AllLoaded { complete } = self {
+            *complete = false;
+        }
+    }
 }
 
 impl std::fmt::Debug for InnerStore {
@@ -471,10 +486,7 @@ impl InnerStore {
         }
     }
 
-    fn load_entry_mut(
-        &mut self,
-        idx: ContainerIdx,
-    ) -> Option<(&mut ContainerWrapper, ContainerCreationContext<'_>)> {
+    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
         if !self.ensure_entry_loaded(idx) {
             return None;
         }
@@ -482,16 +494,21 @@ impl InnerStore {
         let ctx = Self::make_ctx(&self.config, &self.peer);
         let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
         entry.set_last_access_epoch(epoch);
-        Some((entry, ctx))
-    }
-
-    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
-        let (entry, ctx) = self.load_entry_mut(idx)?;
+        let dropped = entry.decode_state(idx, ctx).unwrap();
+        self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
         Some(entry.get_state_mut(idx, ctx))
     }
 
     pub(crate) fn get_container(&mut self, idx: ContainerIdx) -> Option<&State> {
-        let (entry, ctx) = self.load_entry_mut(idx)?;
+        if !self.ensure_entry_loaded(idx) {
+            return None;
+        }
+        let epoch = self.access_epoch;
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        entry.set_last_access_epoch(epoch);
+        let dropped = entry.decode_state(idx, ctx).unwrap();
+        self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
         Some(entry.get_state(idx, ctx))
     }
 
@@ -809,7 +826,7 @@ impl InnerStore {
                     }
                     // `pages` may no longer mirror `kv`: a full enumeration has
                     // to re-scan `kv` even in `AllLoaded` mode.
-                    self.evicted_since_full_load = true;
+                    self.load_state.mark_evicted();
                 }
             }
         }
@@ -1015,7 +1032,7 @@ impl InnerStore {
             |bytes, ctx| {
                 let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
                 let parent = container.parent().cloned();
-                container.decode_state(idx, ctx)?;
+                let _ = container.decode_state(idx, ctx)?;
                 let ids = container.try_get_state().unwrap().get_child_containers();
                 Ok((parent, ids))
             },
@@ -1106,6 +1123,9 @@ impl InnerStore {
 
     pub(crate) fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
         self.load_all();
+        // Every entry in `pages` transitions to `ContainerData::State` below.
+        self.value_cache_queue.clear();
+        self.value_cache_bytes = 0;
         let ctx = Self::make_ctx(&self.config, &self.peer);
         Self::iter_pages_mut(&mut self.pages).map(move |(slot, c)| {
             let idx = ContainerIdx::from_index_and_type(slot as u32, c.kind());
@@ -1141,6 +1161,15 @@ impl InnerStore {
     }
 
     pub(crate) fn flush(&mut self) {
+        // Containers created inside an active rollback journal must stay out of
+        // `self.kv` so `remove_created()` can drop them cleanly on rollback.
+        let journal_set: Option<FxHashSet<ContainerIdx>> = (!self.created_journal_stack.is_empty())
+            .then(|| {
+                self.created_journal_stack
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect()
+            });
         let deleted = self.config.deleted_root_containers.lock();
         let mut updates = Vec::new();
         let mut deleted_roots = Vec::new();
@@ -1157,6 +1186,9 @@ impl InnerStore {
                     continue;
                 };
                 let idx = ContainerIdx::from_index_and_type((base + offset) as u32, c.kind());
+                if journal_set.as_ref().is_some_and(|set| set.contains(&idx)) {
+                    continue;
+                }
                 let cid = arena.get_container_id(idx).unwrap();
                 if cid.is_root() && deleted.contains(&cid) && c.is_deleted_root_value_cleared() {
                     deleted_roots.push(cid.to_bytes());
@@ -1197,7 +1229,6 @@ impl InnerStore {
         self.live_pages = 0;
         self.value_cache_queue.clear();
         self.value_cache_bytes = 0;
-        self.evicted_since_full_load = false;
         self.demote_clock_hand = 0;
         self.demote_epoch = 0;
         self.access_epoch = 1;
@@ -1250,7 +1281,7 @@ impl InnerStore {
     }
 
     pub fn load_all(&mut self) {
-        if self.load_state == LoadState::AllLoaded && !self.evicted_since_full_load {
+        if self.load_state == (LoadState::AllLoaded { complete: true }) {
             return;
         }
 
@@ -1275,8 +1306,7 @@ impl InnerStore {
             }
         });
 
-        self.evicted_since_full_load = false;
-        self.load_state = LoadState::AllLoaded;
+        self.load_state = LoadState::AllLoaded { complete: true };
     }
 
     pub fn load_root_containers(&mut self) -> LoadAllFlag {
@@ -1366,12 +1396,11 @@ impl InnerStore {
             pages: Vec::new(),
             live_pages: 0,
             kv,
-            load_state: LoadState::AllLoaded,
+            load_state: LoadState::AllLoaded { complete: true },
             config,
             peer,
             value_cache_queue: VecDeque::new(),
             value_cache_bytes: 0,
-            evicted_since_full_load: false,
             demote_clock_hand: 0,
             parent_resolver_installed: false,
             created_journal_stack: Vec::new(),
@@ -1646,7 +1675,7 @@ impl InnerStore {
                     .map_or(0, StorePage::overhead_bytes);
                 let page_freed = page_overhead_before.saturating_sub(page_overhead_after);
                 let freed = entry_bytes.saturating_add(page_freed);
-                self.evicted_since_full_load = true;
+                self.load_state.mark_evicted();
                 reclaimed = reclaimed.saturating_add(freed);
                 cur_bytes = cur_bytes.saturating_sub(freed);
                 self.demote_clock_hand = (slot + 1) % total_slots;

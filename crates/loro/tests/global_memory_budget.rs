@@ -158,9 +158,12 @@ fn cross_doc_lru_reclamation_demotes_idle_docs_first_and_preserves_data() {
     assert_eq!(stats_before.global_block_cache_bytes, 0);
 
     let high = stats_before.docs_estimated_bytes + 512;
+    // Low enough that Stage 1 cache trimming alone cannot satisfy it (forcing
+    // Stage 2 demotion of idle docs), yet achievable by demoting `idle_oldest`
+    // and `idle_middle` without touching `hot_doc`'s materialized state.
     let target = stats_before
         .docs_estimated_bytes
-        .saturating_sub((idle0_state_before + idle1_state_before + 30_000) as u64);
+        .saturating_sub((idle0_state_before + idle1_state_before / 2) as u64);
     set_global_memory_budget(
         GlobalMemoryBudget::new()
             .with_max_heap_bytes(stats_before.docs_estimated_bytes.saturating_mul(4))

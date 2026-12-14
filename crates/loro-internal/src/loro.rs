@@ -2656,10 +2656,8 @@ impl LoroDoc {
                     None,
                 )?;
                 // `DocState::apply_diff` refuses to run inside a transaction, and records nothing
-                // without its event recorder.
-                state.abort_txn();
-                let recorder = state.take_event_recorder();
-                let applied = state.apply_diff(
+                // without its event recorder. RAII restores both even on panic.
+                state.apply_rollback_checkout_diff(
                     InternalDocDiff {
                         origin: Default::default(),
                         by: EventTriggerKind::Checkout,
@@ -2668,10 +2666,7 @@ impl LoroDoc {
                         local_inverse: None,
                     },
                     diff_mode,
-                );
-                state.restore_event_recorder(recorder);
-                state.resume_txn();
-                applied
+                )
             })();
             // The temporary change must not stay in the op log if the checkout cannot be read.
             oplog.rollback_import_keeping_arena(&state);
@@ -3900,45 +3895,62 @@ impl LoroDoc {
                 },
             );
         }
-        let (pre_batch_frontiers, has_created_journal) =
-            if was_attached && snapshot_checkpoint.is_none() && has_doc_budget {
-                let mut state = self.state.lock();
-                state.store.begin_created_journal();
-                (state.frontiers.clone(), true)
+        let mode = if was_attached {
+            if let Some(checkpoint) = snapshot_checkpoint {
+                self.set_detached(true);
+                self.oplog.lock().batch_importing = true;
+                BatchMode::AttachedSnapshotBootstrap {
+                    checkpoint,
+                    suffix_rollback_active: false,
+                }
             } else {
-                (Frontiers::default(), false)
+                let (pre_batch_frontiers, has_created_journal) = if has_doc_budget {
+                    let mut state = self.state.lock();
+                    state.store.begin_created_journal();
+                    (state.frontiers.clone(), true)
+                } else {
+                    (Frontiers::default(), false)
+                };
+                self.set_detached(true);
+                {
+                    let mut oplog = self.oplog.lock();
+                    oplog.batch_importing = true;
+                    // The history-only path touches just the `OpLog`, so a rollback
+                    // scope spanning the whole batch lets `BatchImportGuard::finish` restore
+                    // the pre-batch version if the closing reattach cannot apply the imported
+                    // changes to `DocState` or `MemoryBudget::max_doc_bytes` is exceeded.
+                    oplog.begin_import_rollback();
+                }
+                BatchMode::AttachedIncremental {
+                    pre_batch_frontiers,
+                    has_created_journal,
+                }
+            }
+        } else {
+            self.set_detached(true);
+            let has_import_rollback = {
+                let mut oplog = self.oplog.lock();
+                oplog.batch_importing = true;
+                let need_scope = has_doc_budget || oplog.has_max_pending_bytes();
+                if need_scope {
+                    oplog.begin_import_rollback();
+                    true
+                } else {
+                    false
+                }
             };
-        self.set_detached(true);
-        let has_import_rollback = {
-            let mut oplog = self.oplog.lock();
-            oplog.batch_importing = true;
-            // The history-only path touches just the `OpLog`, so a rollback
-            // scope spanning the whole batch lets `BatchImportGuard::finish` restore
-            // the pre-batch version if the closing reattach cannot apply the imported
-            // changes to `DocState` or `MemoryBudget::max_doc_bytes` is exceeded.
-            let need_scope = (was_attached && snapshot_checkpoint.is_none())
-                || (!was_attached && (has_doc_budget || oplog.has_max_pending_bytes()));
-            if need_scope {
-                oplog.begin_import_rollback();
-                true
-            } else {
-                false
+            BatchMode::Detached {
+                has_import_rollback,
             }
         };
 
         let mut guard = BatchImportGuard {
             doc: self,
-            was_attached,
+            mode,
             has_doc_budget,
-            has_import_rollback,
-            has_created_journal,
-            pre_batch_frontiers,
             txn: Some(txn),
             options,
-            snapshot_checkpoint,
             linear_before,
-            #[cfg(debug_assertions)]
-            finished: false,
         };
 
         // Catch here rather than in a `Drop`: releasing a mutex guard while a panic is
@@ -3952,16 +3964,19 @@ impl LoroDoc {
             while let Some((index, meta, source)) = queue.pop_front() {
                 // A failed candidate has a result but leaves the doc eligible
                 // for bootstrap. Only the suffix journal ends that phase.
-                let bootstrap = guard
-                    .snapshot_checkpoint
-                    .as_ref()
-                    .filter(|_| !guard.has_import_rollback && meta.mode.is_snapshot());
+                let is_bootstrap = matches!(
+                    guard.mode,
+                    BatchMode::AttachedSnapshotBootstrap {
+                        suffix_rollback_active: false,
+                        ..
+                    }
+                ) && meta.mode.is_snapshot();
                 // Defer before consuming a one-shot loader. After a full pass
                 // with no VV advance, run the remaining blobs normally so the
                 // actual bytes still get size, checksum and prefix validation.
                 if unchecked > 0 {
                     unchecked -= 1;
-                    if bootstrap.is_none()
+                    if !is_bootstrap
                         && meta
                             .shallow_prefix
                             .as_ref()
@@ -3977,7 +3992,14 @@ impl LoroDoc {
                     BatchBlobSource::Immediate(data) => Ok(data),
                     BatchBlobSource::Loader(load) => load().map(BlobBytes::Bytes),
                 };
-                let result = if let Some(checkpoint) = bootstrap {
+                let result = if is_bootstrap {
+                    let BatchMode::AttachedSnapshotBootstrap {
+                        checkpoint,
+                        suffix_rollback_active,
+                    } = &mut guard.mode
+                    else {
+                        unreachable!()
+                    };
                     // Do not emit the snapshot event until the closing checkout
                     // succeeds. Its state is part of the batch's rollback scope.
                     let result = loaded.and_then(|input| {
@@ -4006,7 +4028,7 @@ impl LoroDoc {
                             .is_some_and(|(_, next, _)| !next.mode.is_snapshot())
                     {
                         oplog.begin_import_rollback();
-                        guard.has_import_rollback = true;
+                        *suffix_rollback_active = true;
                     }
                     result
                 } else {
@@ -5288,26 +5310,29 @@ fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> LoroResult<O
 /// cannot run *while* unwinding (`MutexGuard::drop` poisons its mutex when a panic is
 /// in flight, and a second panic during unwind aborts the process). A `Drop` impl
 /// therefore cannot help; the debug-only one below only asserts the contract.
+enum BatchMode {
+    Detached {
+        has_import_rollback: bool,
+    },
+    AttachedIncremental {
+        pre_batch_frontiers: Frontiers,
+        has_created_journal: bool,
+    },
+    AttachedSnapshotBootstrap {
+        checkpoint: SnapshotRollbackBaseline,
+        suffix_rollback_active: bool,
+    },
+}
+
 struct BatchImportGuard<'a> {
     doc: &'a LoroDoc,
-    /// Whether the doc was attached before the batch and therefore owes a reattach.
-    /// It also decides whether we own the batch-wide import rollback scope.
-    was_attached: bool,
+    mode: BatchMode,
     has_doc_budget: bool,
-    has_import_rollback: bool,
-    has_created_journal: bool,
-    pre_batch_frontiers: Frontiers,
     /// Held for the whole batch so no other thread can renew the txn and edit while
     /// we are detached. `_checkout_to_latest_without_commit` requires it to be held.
     txn: Option<LoroMutexGuard<'a, Option<Transaction>>>,
     options: Option<CommitOptions>,
-    /// The empty document before any bootstrap attempt. On checkout
-    /// failure both its lazy state and its history must be reset, not just the
-    /// updates recorded in the suffix journal.
-    snapshot_checkpoint: Option<SnapshotRollbackBaseline>,
     linear_before: u64,
-    #[cfg(debug_assertions)]
-    finished: bool,
 }
 
 /// What [`LoroDoc::import_blobs_as_batch`] did.
@@ -5515,32 +5540,21 @@ fn recalc_in_checkout_mode_if_needed(
 }
 
 impl BatchImportGuard<'_> {
-    fn discard_or_remove_created_journal(&mut self, state: &mut DocState, remove: bool) {
-        if self.has_created_journal {
-            let created = state.store.take_created_journal();
-            if remove {
-                state.store.remove_created(&created);
-            }
-            self.has_created_journal = false;
-        }
-    }
-
     /// Leave batch-import mode, reattach if the doc was attached, and renew the txn.
     ///
-    /// If the accumulated changes cannot be applied to `DocState` (malformed remote ops
-    /// reach state validation only here, because the blobs were imported while
-    /// detached), the whole batch is rolled back out of the `OpLog` so the document
-    /// stays attached and unchanged, and the state-apply error is returned. The range
-    /// is what the doc still holds as pending afterwards: after a rollback, what was
-    /// parked before the batch.
-    fn finish(&mut self) -> (Option<LoroError>, VersionRange) {
-        #[cfg(debug_assertions)]
-        {
-            self.finished = true;
-        }
+    /// Consuming `self` ensures `finish` cannot be called twice.
+    fn finish(mut self) -> (Option<LoroError>, VersionRange) {
         let doc = self.doc;
-        let txn = self.txn.take().expect("finish called twice");
+        let txn = self.txn.take().expect("BatchImportGuard txn guard present");
         let options = self.options.take();
+        let has_doc_budget = self.has_doc_budget;
+        let linear_before = self.linear_before;
+        let mode = std::mem::replace(
+            &mut self.mode,
+            BatchMode::Detached {
+                has_import_rollback: false,
+            },
+        );
 
         doc.oplog.lock().batch_importing = false;
 
@@ -5549,127 +5563,160 @@ impl BatchImportGuard<'_> {
         // a caught panic, because releasing a `Mutex` guard while a panic is in
         // flight poisons the mutex.
         let mut checkout = Ok(());
-        if self.was_attached {
-            // The blobs were imported while detached inside this scope, so their
-            // op references (movable-list elements, style end anchors, tree parents
-            // and cycles) are validated here, once per batch. Without a snapshot
-            // bootstrap the state is still at the version the scope began at, so tree
-            // cycle checks can read it (`OpLog::validate_tree_edge`).
-            let validation = {
-                let mut oplog = doc.oplog.lock();
-                if self.snapshot_checkpoint.is_none()
-                    && oplog.has_tree_parent_refs_in_import_scope()
-                {
-                    let mut state = doc.state.lock();
-                    match oplog.dag.frontiers_to_vv(&state.frontiers) {
-                        Some(vv) => oplog
-                            .validate_op_refs_in_import_scope_with_state(Some((&mut *state, &vv))),
-                        None => oplog.validate_op_refs_in_import_scope(),
+        match mode {
+            BatchMode::AttachedIncremental {
+                pre_batch_frontiers,
+                mut has_created_journal,
+            } => {
+                let take_created_journal = |state: &mut DocState, remove: bool, flag: &mut bool| {
+                    if *flag {
+                        let created = state.store.take_created_journal();
+                        if remove {
+                            state.store.remove_created(&created);
+                        }
+                        *flag = false;
                     }
-                } else {
-                    oplog.validate_op_refs_in_import_scope()
-                }
-            };
-            // A quota may reject the batch after the checkout changed the state;
-            // record how to undo it (see `state/undo_log.rs`).
-            let record_undo = self.has_doc_budget && self.snapshot_checkpoint.is_none();
-            if record_undo {
-                doc.state.lock().begin_import_undo();
-            }
-            checkout = validation.and_then(|()| {
-                doc._checkout_to_latest_without_commit_with_event(
-                    "checkout".into(),
-                    // The batch is a remote import: reporting it as a checkout
-                    // would make the `UndoManager` clear its undo/redo stacks.
-                    EventTriggerKind::Import,
-                    !self.has_doc_budget,
-                )
-            });
-            let mut undo = if record_undo {
-                doc.state.lock().take_import_undo()
-            } else {
-                None
-            };
-            if checkout.is_ok() && self.has_doc_budget {
-                doc.enforce_memory_watermarks_with_txn_bytes(0, false);
-                if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
-                    doc.memory_stats_with_txn_bytes(0)
-                }) {
-                    if self.snapshot_checkpoint.is_some() {
-                        let _ = doc.state.lock().take_events();
-                        checkout = Err(budget_err);
+                };
+                let validation = {
+                    let mut oplog = doc.oplog.lock();
+                    if oplog.has_tree_parent_refs_in_import_scope() {
+                        let mut state = doc.state.lock();
+                        match oplog.dag.frontiers_to_vv(&state.frontiers) {
+                            Some(vv) => oplog.validate_op_refs_in_import_scope_with_state(Some((
+                                &mut *state,
+                                &vv,
+                            ))),
+                            None => oplog.validate_op_refs_in_import_scope(),
+                        }
                     } else {
+                        oplog.validate_op_refs_in_import_scope()
+                    }
+                };
+                if has_doc_budget {
+                    doc.state.lock().begin_import_undo();
+                }
+                checkout = validation.and_then(|()| {
+                    doc._checkout_to_latest_without_commit_with_event(
+                        "checkout".into(),
+                        EventTriggerKind::Import,
+                        !has_doc_budget,
+                    )
+                });
+                let mut undo = if has_doc_budget {
+                    doc.state.lock().take_import_undo()
+                } else {
+                    None
+                };
+                if checkout.is_ok() && has_doc_budget {
+                    doc.enforce_memory_watermarks_with_txn_bytes(0, false);
+                    if let Err(budget_err) = doc.check_doc_budget(Some(linear_before), || {
+                        doc.memory_stats_with_txn_bytes(0)
+                    }) {
                         let mut state = doc.state.lock();
                         let undo = undo.take().expect("a budgeted batch records its undo log");
-                        state.undo_import(undo, self.pre_batch_frontiers.clone());
-                        self.discard_or_remove_created_journal(&mut state, true);
+                        state.undo_import(undo, pre_batch_frontiers);
+                        take_created_journal(&mut state, true, &mut has_created_journal);
                         drop(state);
                         checkout = Err(budget_err);
                     }
                 }
-            }
-            if let Err(e) = &checkout {
-                // Validation precedes mutation: state is still at its pre-batch
-                // version, or at the bootstrapped snapshot. Restore the matching
-                // baseline in both state and history before leaving attached.
-                tracing::warn!("import_batch cannot reattach, rolling the batch back: {e}");
-                let mut oplog = doc.oplog.lock();
-                let mut state = doc.state.lock();
-                if let Some(checkpoint) = self.snapshot_checkpoint.take() {
-                    checkpoint.restore_locked(doc, &mut oplog, &mut state);
-                } else {
-                    self.discard_or_remove_created_journal(&mut state, true);
+                if let Err(e) = &checkout {
+                    tracing::warn!("import_batch cannot reattach, rolling the batch back: {e}");
+                    let mut oplog = doc.oplog.lock();
+                    let mut state = doc.state.lock();
+                    take_created_journal(&mut state, true, &mut has_created_journal);
                     oplog.rollback_import(&mut state);
-                }
-                drop(state);
-                drop(oplog);
-                // The shared diff calculator cached ranges against the rolled-back
-                // history; drop that cache instead of reusing stale entries.
-                *doc.diff_calculator.lock() = DiffCalculator::new(true);
-                doc.set_detached(false);
-            } else {
-                if self.has_created_journal {
-                    self.discard_or_remove_created_journal(&mut doc.state.lock(), false);
-                }
-                if self.has_import_rollback {
+                    drop(state);
+                    drop(oplog);
+                    *doc.diff_calculator.lock() = DiffCalculator::new(true);
+                    doc.set_detached(false);
+                } else {
+                    if has_created_journal {
+                        take_created_journal(
+                            &mut doc.state.lock(),
+                            false,
+                            &mut has_created_journal,
+                        );
+                    }
                     doc.oplog.lock().commit_import_rollback();
-                }
-                if self.has_doc_budget {
-                    doc.emit_events();
+                    if has_doc_budget {
+                        doc.emit_events();
+                    }
                 }
             }
-        } else if self.has_import_rollback {
-            // A detached doc with a memory budget opens this scope for the batch, so
-            // each blob skipped its own op reference checks (tree parents and cycles,
-            // movable-list elements, style end anchors): run them once here, before
-            // anything is committed.
-            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
-            if let Err(e) = validation {
-                let mut oplog = doc.oplog.lock();
-                let mut state = doc.state.lock();
-                oplog.rollback_import(&mut state);
-                drop(state);
-                drop(oplog);
-                *doc.diff_calculator.lock() = DiffCalculator::new(true);
-                checkout = Err(e);
-            } else if self.has_doc_budget {
-                doc.enforce_memory_watermarks_with_txn_bytes(0, false);
-                if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
-                    doc.memory_stats_with_txn_bytes(0)
-                }) {
+            BatchMode::AttachedSnapshotBootstrap {
+                checkpoint,
+                suffix_rollback_active,
+            } => {
+                let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+                checkout = validation.and_then(|()| {
+                    doc._checkout_to_latest_without_commit_with_event(
+                        "checkout".into(),
+                        EventTriggerKind::Import,
+                        !has_doc_budget,
+                    )
+                });
+                if checkout.is_ok() && has_doc_budget {
+                    doc.enforce_memory_watermarks_with_txn_bytes(0, false);
+                    if let Err(budget_err) = doc.check_doc_budget(Some(linear_before), || {
+                        doc.memory_stats_with_txn_bytes(0)
+                    }) {
+                        let _ = doc.state.lock().take_events();
+                        checkout = Err(budget_err);
+                    }
+                }
+                if let Err(e) = &checkout {
+                    tracing::warn!("import_batch cannot reattach, rolling the batch back: {e}");
+                    let mut oplog = doc.oplog.lock();
+                    let mut state = doc.state.lock();
+                    checkpoint.restore_locked(doc, &mut oplog, &mut state);
+                    drop(state);
+                    drop(oplog);
+                    *doc.diff_calculator.lock() = DiffCalculator::new(true);
+                    doc.set_detached(false);
+                } else {
+                    if suffix_rollback_active {
+                        doc.oplog.lock().commit_import_rollback();
+                    }
+                    if has_doc_budget {
+                        doc.emit_events();
+                    }
+                }
+            }
+            BatchMode::Detached {
+                has_import_rollback: true,
+            } => {
+                let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+                if let Err(e) = validation {
                     let mut oplog = doc.oplog.lock();
                     let mut state = doc.state.lock();
                     oplog.rollback_import(&mut state);
                     drop(state);
                     drop(oplog);
                     *doc.diff_calculator.lock() = DiffCalculator::new(true);
-                    checkout = Err(budget_err);
+                    checkout = Err(e);
+                } else if has_doc_budget {
+                    doc.enforce_memory_watermarks_with_txn_bytes(0, false);
+                    if let Err(budget_err) = doc.check_doc_budget(Some(linear_before), || {
+                        doc.memory_stats_with_txn_bytes(0)
+                    }) {
+                        let mut oplog = doc.oplog.lock();
+                        let mut state = doc.state.lock();
+                        oplog.rollback_import(&mut state);
+                        drop(state);
+                        drop(oplog);
+                        *doc.diff_calculator.lock() = DiffCalculator::new(true);
+                        checkout = Err(budget_err);
+                    } else {
+                        doc.oplog.lock().commit_import_rollback();
+                    }
                 } else {
                     doc.oplog.lock().commit_import_rollback();
                 }
-            } else {
-                doc.oplog.lock().commit_import_rollback();
             }
+            BatchMode::Detached {
+                has_import_rollback: false,
+            } => {}
         }
 
         doc.enforce_memory_watermarks_with_txn_bytes(0, false);
@@ -5689,7 +5736,7 @@ impl Drop for BatchImportGuard<'_> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             assert!(
-                self.finished,
+                self.txn.is_none(),
                 "BatchImportGuard dropped without calling finish()"
             );
         }
@@ -6727,28 +6774,29 @@ struct GlobalMemoryPool {
 
 /// Skips soft sweeps that recently failed to reach their target or triggered
 /// Stage 1 cache-rebuild thrashing between consecutive sweeps: one global
+#[derive(Debug, Default)]
+struct SoftBackoffState {
+    /// Usage left by the last sweep that could not reach its target (or the
+    /// rebuilt footprint after detecting cache-rebuild thrashing).
+    floor: Option<u64>,
+    /// Sweeps skipped since `floor` was set.
+    skips: u32,
+    /// `(pre_sweep_bytes, cleared_cache_bytes)` from the last soft sweep that
+    /// freed cache bytes.
+    last_cleared_cache: Option<(u64, u64)>,
+}
+
 /// (`GlobalMemoryPool::soft_backoff`) and one per document
 /// (`LoroDocInner::soft_backoff`, used by `enforce_watermarks_with_budget_locked`).
 #[derive(Debug)]
 pub(crate) struct SoftBackoff {
-    /// Usage left by the last sweep that could not reach its target (or the
-    /// rebuilt footprint after detecting cache-rebuild thrashing), or 0.
-    floor: std::sync::atomic::AtomicU64,
-    /// Sweeps skipped since `floor` was set.
-    skips: std::sync::atomic::AtomicU32,
-    /// Total bytes observed just before the last soft sweep, or 0.
-    last_pre_sweep_bytes: std::sync::atomic::AtomicU64,
-    /// Stage 1 cache bytes cleared by the last soft sweep, or 0.
-    last_cleared_cache_bytes: std::sync::atomic::AtomicU64,
+    state: crate::sync::Mutex<SoftBackoffState>,
 }
 
 impl SoftBackoff {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            floor: std::sync::atomic::AtomicU64::new(0),
-            skips: std::sync::atomic::AtomicU32::new(0),
-            last_pre_sweep_bytes: std::sync::atomic::AtomicU64::new(0),
-            last_cleared_cache_bytes: std::sync::atomic::AtomicU64::new(0),
+            state: crate::sync::Mutex::new(SoftBackoffState::default()),
         }
     }
 
@@ -6763,23 +6811,22 @@ impl SoftBackoff {
 
     /// Detects both stalled-floor backoff and Stage 1 cache-rebuild thrashing
     /// between consecutive soft sweeps: if the last soft sweep cleared
-    /// `last_cleared_cache_bytes` (e.g. `block_cache_bytes`) and the next
-    /// crossing above the high watermark has rebuilt at least half of those
-    /// cache bytes without genuine non-cache growth (regardless of how many
-    /// below-high checks occurred in between), arms `SoftBackoff` at the
-    /// rebuilt footprint so periodic reads do not clear and re-decompress
-    /// caches on every read.
+    /// `cleared_cache` bytes (e.g. `block_cache_bytes`) and the next crossing
+    /// above the high watermark has rebuilt at least half of those cache bytes
+    /// without genuine non-cache growth (regardless of how many below-high
+    /// checks occurred in between), arms `SoftBackoff` at the rebuilt footprint
+    /// so periodic reads do not clear and re-decompress caches on every read.
     fn backed_off_with_cache(&self, used: u64, cur_cache: u64) -> bool {
-        let floor = self.floor.load(Relaxed);
-        if floor != 0 {
+        let mut state = self.state.lock();
+        if let Some(floor) = state.floor {
             let growth = (floor / SOFT_BACKOFF_GROWTH_DIVISOR).max(SOFT_BACKOFF_MIN_GROWTH);
             if used <= floor.saturating_add(growth) {
-                return self.skips.fetch_add(1, Relaxed) < SOFT_BACKOFF_MAX_SKIPS;
+                let skips = state.skips;
+                state.skips = skips.saturating_add(1);
+                return skips < SOFT_BACKOFF_MAX_SKIPS;
             }
         }
-        let cleared_cache = self.last_cleared_cache_bytes.load(Relaxed);
-        if cleared_cache > 0 {
-            let pre_sweep = self.last_pre_sweep_bytes.load(Relaxed);
+        if let Some((pre_sweep, cleared_cache)) = state.last_cleared_cache {
             let pre_growth = (pre_sweep / SOFT_BACKOFF_GROWTH_DIVISOR).max(SOFT_BACKOFF_MIN_GROWTH);
             let pre_non_cache = pre_sweep.saturating_sub(cleared_cache);
             let cur_non_cache = used.saturating_sub(cur_cache);
@@ -6789,9 +6836,9 @@ impl SoftBackoff {
                 && used <= pre_sweep.saturating_add(pre_growth)
                 && cur_non_cache <= pre_non_cache.saturating_add(non_cache_growth)
             {
-                self.skips.store(1, Relaxed);
-                self.floor.store(used.max(pre_sweep).max(1), Relaxed);
-                self.last_cleared_cache_bytes.store(0, Relaxed);
+                state.skips = 1;
+                state.floor = Some(used.max(pre_sweep));
+                state.last_cleared_cache = None;
                 return true;
             }
         }
@@ -6799,8 +6846,9 @@ impl SoftBackoff {
     }
 
     fn note_check_below_high(&self, clear_floor: bool) {
-        if clear_floor && self.floor.load(Relaxed) != 0 {
-            self.floor.store(0, Relaxed);
+        if clear_floor {
+            let mut state = self.state.lock();
+            state.floor = None;
         }
     }
 
@@ -6815,15 +6863,13 @@ impl SoftBackoff {
         pre_sweep: u64,
         cleared_cache: u64,
     ) {
-        self.last_pre_sweep_bytes.store(pre_sweep, Relaxed);
-        self.last_cleared_cache_bytes.store(cleared_cache, Relaxed);
+        let mut state = self.state.lock();
+        state.last_cleared_cache = (cleared_cache > 0).then_some((pre_sweep, cleared_cache));
         if reached_target {
-            if self.floor.load(Relaxed) != 0 {
-                self.floor.store(0, Relaxed);
-            }
+            state.floor = None;
         } else {
-            self.skips.store(0, Relaxed);
-            self.floor.store(used.max(1), Relaxed);
+            state.skips = 0;
+            state.floor = Some(used);
         }
     }
 
@@ -6843,14 +6889,10 @@ impl SoftBackoff {
     }
 
     pub(crate) fn reset(&self) {
-        if self.floor.load(Relaxed) != 0 {
-            self.floor.store(0, Relaxed);
-        }
-        if self.last_cleared_cache_bytes.load(Relaxed) != 0 {
-            self.last_cleared_cache_bytes.store(0, Relaxed);
-            self.last_pre_sweep_bytes.store(0, Relaxed);
-        }
-        self.skips.store(0, Relaxed);
+        let mut state = self.state.lock();
+        state.floor = None;
+        state.last_cleared_cache = None;
+        state.skips = 0;
     }
 }
 
@@ -8128,6 +8170,7 @@ impl LoroDoc {
         }
         self.kv_block_cache
             .set_explicit_max_bytes(budget.max_kv_block_cache_bytes);
+        self.stats_dirty.mark();
         self.config.set_decoded_value_cache_bytes_limit(
             budget.max_decoded_value_cache_bytes.unwrap_or(usize::MAX),
         );

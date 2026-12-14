@@ -38,10 +38,17 @@ pending changes (`pending_changes.rs`), known-history validation
   fullness and mergeability **before** transitioning `Flushed*` into `Dirty` so
   a rejected append never strips wire bytes or falsely dirties a flushed block.
 - **`BlockOwner` separation**: Trimmed replay windows produced by
-  `extract_replay_window` are owned as `BlockOwner::Window(Arc<Vec<Change>>)`,
-  never as `ChangesBlock`, guaranteeing by type that a partial replay window can
-  never enter `mem_parsed_kv`. Retained text (`BytesSlice`) and multi-element
-  list (`ValueSlice`) payloads are detached from block-wide decode slabs.
+  `extract_replay_window` consume `Arc<ChangesBlock>` by value via
+  `ChangesBlock::into_unique_flushed_changes` and are owned as
+  `BlockOwner::Window(Arc<Vec<Change>>)`, never as `ChangesBlock`, guaranteeing
+  by type that a gutted block or partial replay window can never stay in
+  `mem_parsed_kv`. Retained text (`BytesSlice`) and multi-element list
+  (`ValueSlice`) payloads are detached from block-wide decode slabs.
+- **Rollback & retirement latch (`change_store/mod.rs`, `rollback.rs`, `../oplog.rs`)**:
+  `OpLog::begin_import_rollback_with_version` panics on nested scopes and arms
+  `ChangeStoreInner::active_rollback`, which `flush_dirty_inner` asserts is
+  false so rollback blocks cannot leak into `external_kv`. `retired` is checked
+  on flush, `contains_encoded_block`, and range loads.
 - **`SpanContainers` invalidation**: Stores a `ReadCursor` (not `ReadRevision`)
   and is invalidated on KV key overlap, revision gap, `rollback_arena`,
   `retire`, `flush_and_compact_cache`, and `evict_flushed_cached_blocks`.

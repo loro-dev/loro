@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
 use crate::sync::Mutex;
 use either::Either;
@@ -47,11 +47,6 @@ pub(crate) struct ContainerHistoryCache {
 pub(crate) struct ForCheckout {
     pub(crate) map: MapHistoryCache,
     pub(crate) movable_list: MovableListHistoryCache,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct HasImportingCacheMark {
-    _private: PhantomData<()>,
 }
 
 impl ForCheckout {
@@ -149,18 +144,14 @@ impl ContainerHistoryCache {
         self.for_importing.is_some()
     }
 
-    pub(crate) fn ensure_importing_caches_exist(&mut self) -> HasImportingCacheMark {
-        if self.for_importing.is_some() {
-            return HasImportingCacheMark {
-                _private: PhantomData,
-            };
+    pub(crate) fn ensure_importing_caches_exist(
+        &mut self,
+    ) -> &FxHashMap<ContainerIdx, TreeOpGroup> {
+        if self.for_importing.is_none() {
+            self.for_importing = Some(FxHashMap::default());
+            self.init_cache_by_visit_all_change_slow(false, true);
         }
-
-        self.for_importing = Some(FxHashMap::default());
-        self.init_cache_by_visit_all_change_slow(false, true);
-        HasImportingCacheMark {
-            _private: PhantomData,
-        }
+        self.for_importing.as_ref().unwrap()
     }
 
     fn init_cache_by_visit_all_change_slow(&mut self, for_checkout: bool, for_importing: bool) {
@@ -258,14 +249,6 @@ impl ContainerHistoryCache {
         }
     }
 
-    pub(crate) fn get_tree(
-        &self,
-        container_idx: &ContainerIdx,
-        _: HasImportingCacheMark,
-    ) -> Option<&TreeOpGroup> {
-        self.for_importing.as_ref().unwrap().get(container_idx)
-    }
-
     pub(crate) fn has_cache(&self) -> bool {
         self.for_checkout.is_some()
     }
@@ -320,7 +303,7 @@ impl ContainerHistoryCache {
 
     pub(crate) fn set_shallow_root_store(&mut self, shallow_root_store: Option<Arc<GcStore>>) {
         self.shallow_root_state = shallow_root_store;
-        self.shallow_maps_seeded.clear();
+        self.free_all();
     }
 
     fn with_shallow_root_state<R>(
@@ -344,7 +327,7 @@ impl ContainerHistoryCache {
     /// together. Loading the entire shallow root can be expensive.
     pub(crate) fn ensure_shallow_map_seeded(&mut self, idx: ContainerIdx) {
         self.ensure_all_caches_exist();
-        if !self.shallow_maps_seeded.insert(idx) {
+        if self.shallow_root_state.is_none() || !self.shallow_maps_seeded.insert(idx) {
             return;
         }
         let cache = self.for_checkout.as_mut().unwrap();

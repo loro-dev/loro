@@ -48,14 +48,74 @@ export function snapshotStore(memory, src, n) {
 export function snapshotRead(buffer, offset, length, memory, dest) {
   copy(new U8(linearBuffer(memory), dest, length), new U8(buffer, offset, length));
 }
+export function snapshotNormalizeView(input) {
+  const view = tag(input) === 'Uint8Array' ? input : U8.from(input);
+  const n = length(view);
+  if (n > 0xffffffff) throw new RangeError('input exceeds 32-bit offset range');
+  return view;
+}
+export function snapshotViewLen(view) {
+  return length(view);
+}
+export function snapshotReadView(view, len, memory, dest) {
+  copy(
+    new U8(linearBuffer(memory), dest, len),
+    new U8(buffer(view), offset(view), len),
+  );
+}
 ")]
 extern "C" {
     #[wasm_bindgen(catch)]
     fn snapshotAuto(input: &Uint8Array, min_paged: u32) -> JsResult<JsValue>;
     #[wasm_bindgen(catch)]
     fn snapshotCopy(input: &Uint8Array, transfer: bool) -> JsResult<js_sys::ArrayBuffer>;
-    fn snapshotStore(memory: &JsValue, src: u32, n: u32) -> js_sys::ArrayBuffer;
-    fn snapshotRead(buffer: &JsValue, offset: u32, length: u32, memory: &JsValue, dest: u32);
+    #[wasm_bindgen(catch)]
+    fn snapshotStore(memory: &JsValue, src: u32, n: u32) -> JsResult<js_sys::ArrayBuffer>;
+    #[wasm_bindgen(catch)]
+    fn snapshotRead(
+        buffer: &JsValue,
+        offset: u32,
+        length: u32,
+        memory: &JsValue,
+        dest: u32,
+    ) -> JsResult<()>;
+    #[wasm_bindgen(catch)]
+    fn snapshotNormalizeView(input: &JsValue) -> JsResult<Uint8Array>;
+    #[wasm_bindgen(catch)]
+    fn snapshotViewLen(view: &Uint8Array) -> JsResult<u32>;
+    #[wasm_bindgen(catch)]
+    fn snapshotReadView(view: &Uint8Array, len: u32, memory: &JsValue, dest: u32) -> JsResult<()>;
+}
+
+/// Normalize a JS binary element (`Uint8Array`, `Buffer`, `Array<number>`, etc.)
+/// into a validated `Uint8Array` and its captured `byteLength` **before** taking
+/// any document lock.
+pub(super) fn normalize_u8_view(val: &JsValue) -> JsResult<(Uint8Array, usize)> {
+    let view = snapshotNormalizeView(val)?;
+    let len = snapshotViewLen(&view)? as usize;
+    Ok((view, len))
+}
+
+/// Copy bytes out of an already-normalized `Uint8Array` using captured
+/// `Uint8Array` intrinsics (`#[wasm_bindgen(catch)]`), so no user JS getters,
+/// proxies, or overridden prototype methods can execute while Rust locks are held.
+pub(super) fn read_u8_view(view: &Uint8Array, len: usize) -> loro_internal::LoroResult<Vec<u8>> {
+    let cur_len = snapshotViewLen(view).map_err(|_| {
+        loro_internal::LoroError::DecodeError("failed to read Uint8Array length".into())
+    })? as usize;
+    if cur_len != len {
+        return Err(loro_internal::LoroError::DecodeError(
+            "Uint8Array length changed during import".into(),
+        ));
+    }
+    let mut out = vec![0u8; len];
+    if len > 0 {
+        let memory = wasm_bindgen::memory();
+        snapshotReadView(view, len as u32, &memory, out.as_mut_ptr() as u32).map_err(|_| {
+            loro_internal::LoroError::DecodeError("failed to copy Uint8Array bytes".into())
+        })?;
+    }
+    Ok(out)
 }
 
 struct HostBytes {
@@ -72,7 +132,8 @@ impl std::fmt::Debug for HostBytes {
 
 pub(super) fn store(data: &[u8]) -> Arc<dyn SnapshotSource> {
     let memory = wasm_bindgen::memory();
-    let buffer = snapshotStore(&memory, data.as_ptr() as u32, data.len() as u32);
+    let buffer = snapshotStore(&memory, data.as_ptr() as u32, data.len() as u32)
+        .expect("HostBytes::store failed to allocate host ArrayBuffer");
     Arc::new(HostBytes {
         buffer: SafeJsValue(buffer.into()),
         memory: SafeJsValue(memory),
@@ -89,6 +150,14 @@ impl SnapshotSource for HostBytes {
     }
 
     fn read_exact(&self, offset: usize, out: &mut [u8]) {
+        assert!(
+            offset
+                .checked_add(out.len())
+                .is_some_and(|end| end <= self.len),
+            "HostBytes::read_exact out of bounds: offset={offset}, len={}, total={}",
+            out.len(),
+            self.len
+        );
         // Passing &mut [u8] through the generated shim would dynamically
         // dispatch to TypedArray.prototype.subarray under a Rust lock.
         // Use the current linear buffer and the exact, exclusively borrowed
@@ -100,6 +169,7 @@ impl SnapshotSource for HostBytes {
             &self.memory.0,
             out.as_mut_ptr() as u32,
         )
+        .expect("HostBytes::read_exact failed");
     }
 }
 

@@ -345,8 +345,6 @@ enum WalkTask<'a> {
         id: Cow<'a, ContainerID>,
         cold: Cow<'a, ColdPostcard>,
         root: ColdRoot<'a>,
-        nested_offset: usize,
-        nested_frames: Vec<ColdFrame>,
     },
     Map {
         mode: MapMode<'a>,
@@ -478,13 +476,7 @@ fn open_cold<'a>(
             is_map,
         }
     };
-    stack.push(WalkTask::ColdPostcard {
-        id,
-        cold,
-        root,
-        nested_offset: 0,
-        nested_frames: Vec::new(),
-    });
+    stack.push(WalkTask::ColdPostcard { id, cold, root });
     Ok(())
 }
 
@@ -724,41 +716,14 @@ fn walk<'a>(
                 let data = source.fetch(cref, sink)?;
                 open_container_data(data, sink, stack)?;
             }
-            WalkTask::ColdPostcard {
-                id,
-                cold,
-                mut root,
-                mut nested_offset,
-                mut nested_frames,
-            } => {
+            WalkTask::ColdPostcard { id, cold, mut root } => {
                 let mut paused_child: Option<WalkRef<'a>> = None;
                 let is_root_map = matches!(
                     root,
                     ColdRoot::Reordered { .. } | ColdRoot::Sequential { is_map: true, .. }
                 );
+                let mut nested_frames: Vec<ColdFrame> = Vec::new();
                 loop {
-                    if !nested_frames.is_empty() {
-                        let mut cursor = cold.cursor_at(nested_offset);
-                        while let Some(top) = nested_frames.last_mut() {
-                            if top.left == 0 {
-                                let was_map = top.is_map;
-                                nested_frames.pop();
-                                sink.end(was_map)?;
-                                continue;
-                            }
-                            top.left -= 1;
-                            if top.is_map {
-                                sink.key(cursor.read_str()?)?;
-                            }
-                            let header = cursor.read_value_header()?;
-                            emit_cold_plain_header(header, sink, &mut nested_frames)?;
-                        }
-                        nested_offset = cold.offset_of(&cursor);
-                        if let ColdRoot::Sequential { offset, .. } = &mut root {
-                            *offset = nested_offset;
-                        }
-                    }
-
                     let (map_key, mut cursor) = match &mut root {
                         ColdRoot::Sequential {
                             offset,
@@ -816,7 +781,24 @@ fn walk<'a>(
                         }
                         other => {
                             if emit_cold_plain_header(other, sink, &mut nested_frames)? {
-                                nested_offset = after_header;
+                                let mut nested_cursor = cold.cursor_at(after_header);
+                                while let Some(top) = nested_frames.last_mut() {
+                                    if top.left == 0 {
+                                        let was_map = top.is_map;
+                                        nested_frames.pop();
+                                        sink.end(was_map)?;
+                                        continue;
+                                    }
+                                    top.left -= 1;
+                                    if top.is_map {
+                                        sink.key(nested_cursor.read_str()?)?;
+                                    }
+                                    let header = nested_cursor.read_value_header()?;
+                                    emit_cold_plain_header(header, sink, &mut nested_frames)?;
+                                }
+                                if let ColdRoot::Sequential { offset, .. } = &mut root {
+                                    *offset = cold.offset_of(&nested_cursor);
+                                }
                             }
                         }
                     }
@@ -827,13 +809,7 @@ fn walk<'a>(
                         ColdRoot::Reordered { entries, index } => *index < entries.len(),
                     };
                     stack.push(if has_remaining {
-                        WalkTask::ColdPostcard {
-                            id,
-                            cold,
-                            root,
-                            nested_offset,
-                            nested_frames,
-                        }
+                        WalkTask::ColdPostcard { id, cold, root }
                     } else {
                         WalkTask::End(is_root_map)
                     });

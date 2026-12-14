@@ -320,7 +320,8 @@ impl JsValueSink {
 
     #[inline]
     pub(super) fn take_root(&mut self) -> JsValue {
-        std::mem::take(&mut self.root)
+        debug_assert!(self.frames.is_empty(), "unclosed frames in JsValueSink");
+        std::mem::replace(&mut self.root, JsValue::NULL)
     }
 
     pub(super) fn attach(&mut self, val: JsValue) -> JsResult<()> {
@@ -374,8 +375,18 @@ impl JsValueSink {
     }
 
     #[inline]
-    pub(super) fn end(&mut self, _is_map: bool) -> JsResult<()> {
-        self.frames.pop();
+    pub(super) fn end(&mut self, is_map: bool) -> JsResult<()> {
+        let popped = self.frames.pop();
+        debug_assert!(matches!(
+            (is_map, &popped),
+            (
+                true,
+                Some(JsFrame::Object {
+                    pending_key: None,
+                    ..
+                })
+            ) | (false, Some(JsFrame::Array { .. }))
+        ));
         Ok(())
     }
 
@@ -384,6 +395,7 @@ impl JsValueSink {
         let key_js = self.keys.get_or_insert(key);
         match self.frames.last_mut() {
             Some(JsFrame::Object { pending_key, .. }) => {
+                debug_assert!(pending_key.is_none(), "duplicate key emitted without value");
                 *pending_key = Some(key_js);
                 Ok(())
             }

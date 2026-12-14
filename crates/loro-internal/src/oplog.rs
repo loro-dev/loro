@@ -923,8 +923,12 @@ impl OpLog {
         arena: SharedArenaRollback,
         old_vv: Arc<VersionVector>,
     ) {
-        debug_assert!(self.import_rollback.is_none());
+        assert!(
+            self.import_rollback.is_none(),
+            "nested OpLog import rollback scopes are not allowed"
+        );
         self.dag.begin_import_rollback(old_vv.clone());
+        self.change_store.begin_rollback();
         self.import_rollback = Some(ImportRollback {
             arena,
             start_vv: old_vv.clone(),
@@ -938,16 +942,17 @@ impl OpLog {
 
     /// Whether an import rollback scope is currently open.
     ///
-    /// Scopes cannot nest: [`Self::begin_import_rollback_with_arena`] overwrites the
-    /// journal, and the matching commit/rollback clears it. Callers that may run
-    /// inside another scope (e.g. a blob imported by `LoroDoc::import_batch`) must
-    /// check this first and leave the scope to its owner.
+    /// Scopes cannot nest: [`Self::begin_import_rollback_with_arena`] panics if a
+    /// scope is already open, and the matching commit/rollback clears it. Callers
+    /// that may run inside another scope (e.g. a blob imported by `LoroDoc::import_batch`)
+    /// must check this first and leave the scope to its owner.
     pub(crate) fn has_import_rollback(&self) -> bool {
         self.import_rollback.is_some()
     }
 
     pub(crate) fn commit_import_rollback(&mut self) {
         self.dag.commit_import_rollback();
+        self.change_store.commit_rollback();
         self.import_rollback = None;
     }
 
@@ -2406,10 +2411,10 @@ impl OpLog {
     ) -> Result<bool, LoroError> {
         let (container, op_id, child) = (r.container, r.op_id, r.target);
         self.with_history_cache(|h| -> Result<_, LoroError> {
-            let mark = h.ensure_importing_caches_exist();
+            let importing = h.ensure_importing_caches_exist();
             self.check_history_parsable()?;
-            let tree = h
-                .get_tree(&container, mark)
+            let tree = importing
+                .get(&container)
                 .ok_or_else(|| LoroError::DecodeError("Missing tree operation history".into()))?;
             let cache = tree.checkout(self, before, || {
                 node.lamport + (op_id.counter - node.cnt) as Lamport
@@ -2457,8 +2462,8 @@ impl OpLog {
     /// avoid scanning all tree ops for a matching target.
     fn is_visible_tree_parent_by_target(&self, r: &TreeParentRef) -> Result<bool, LoroError> {
         let candidates: Vec<ID> = self.with_history_cache(|h| {
-            let mark = h.ensure_importing_caches_exist();
-            h.get_tree(&r.container, mark)
+            h.ensure_importing_caches_exist()
+                .get(&r.container)
                 .map(|group| {
                     group
                         .ops()
@@ -2656,12 +2661,9 @@ impl OpLog {
 
     #[inline]
     pub fn compact_change_store(&mut self) {
-        if !self.has_import_rollback() {
+        if !self.has_import_rollback() && !self.dag.has_pending_txn() {
             self.change_store
                 .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), true);
-        } else {
-            self.change_store
-                .flush_dirty(self.dag.vv(), self.dag.frontiers());
         }
     }
 

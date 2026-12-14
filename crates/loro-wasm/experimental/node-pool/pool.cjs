@@ -143,24 +143,24 @@ function createDocPool(
   class ResidentDoc {
     constructor() {
       if (closed) throw new Error("Closed pool");
-      // Live native state (`{ raw, roots }`) is grouped so parked/freed docs
-      // always hold `null` rather than half-initialized fields.
-      this._live = null;
+      // Explicit lifecycle state machine:
+      // - `{ tag: "unopened" }`
+      // - `{ tag: "resident", raw, roots, snapshot: { record, size, clean } | null }`
+      // - `{ tag: "parked", record, size, peer }`
+      // - `{ tag: "freed" }`
+      this._state = { tag: "unopened" };
       this._subs = null;
       this._busy = 0;
       this._used = 0;
       this._epoch = 0;
-      this._record = null;
-      this._recordSize = 0;
-      this._dirty = true;
       this._writeVersion = 0;
-      this._peer = undefined;
-      this._freed = false;
       this._pinned = false;
       this._maybePending = false;
     }
     _markDirty() {
-      this._dirty = true;
+      if (this._state.tag === "resident" && this._state.snapshot) {
+        this._state.snapshot.clean = false;
+      }
       this._writeVersion++;
     }
     _pin() {
@@ -170,11 +170,13 @@ function createDocPool(
       return this._busy > 0;
     }
     _cleanRecordBytes() {
-      return this._dirty ? 0 : this._recordSize;
+      return this._state.tag === "resident" && this._state.snapshot?.clean
+        ? this._state.snapshot.size
+        : 0;
     }
     _getRootHandle(method, name) {
-      const names = (this._live.roots[method] ??= new Map());
-      if (!names.has(name)) names.set(name, this._live.raw[method](name));
+      const names = (this._state.roots[method] ??= new Map());
+      if (!names.has(name)) names.set(name, this._state.raw[method](name));
       return names.get(name);
     }
     getText(k) {
@@ -187,7 +189,8 @@ function createDocPool(
       return new List(this, "getList", k);
     }
     _check() {
-      if (this._freed || closed) throw new Error("Closed document");
+      if (this._state.tag === "freed" || closed)
+        throw new Error("Closed document");
     }
     // All calls that can reenter JS must keep the document resident.
     // Only the outermost synchronous return or throw permits eviction again.
@@ -206,18 +209,23 @@ function createDocPool(
     _acquire() {
       this._check();
       this._used = ++tick;
-      if (this._live) return this._live.raw;
+      if (this._state.tag === "resident") return this._state.raw;
       // Reopening an evicted document allocates the same contiguous input
       // as an explicit import. Make room before reading a large record.
-      if (this._record !== null && this._recordSize >= large)
-        makeRoom(this, this._recordSize);
+      // Evicting other docs calls `raw.free()`, which may synchronously fire
+      // pending event callbacks and mutate this doc's state; re-check below.
+      if (this._state.tag === "parked" && this._state.size >= large)
+        makeRoom(this, this._state.size);
       trim(null, capacity - 1);
+      this._check();
+      if (this._state.tag === "resident") return this._state.raw;
+      const prev = this._state;
       const raw = new loro.LoroDoc();
       try {
-        if (this._record !== null) {
-          const result = raw.import(storage.get(this._record));
+        if (prev.tag === "parked") {
+          const result = raw.import(storage.get(prev.record));
           if (result.pending) throw new Error("Incomplete snapshot on reload");
-          raw.setPeerId(this._peer);
+          raw.setPeerId(prev.peer);
           stats.reopens++;
         }
         if (this._subs)
@@ -232,41 +240,45 @@ function createDocPool(
         raw.free();
         throw err;
       }
-      this._live = { raw, roots: Object.create(null) };
+      this._state = {
+        tag: "resident",
+        raw,
+        roots: Object.create(null),
+        snapshot:
+          prev.tag === "parked"
+            ? { record: prev.record, size: prev.size, clean: true }
+            : null,
+      };
       hot.add(this);
       stats.opens++;
       stats.high = Math.max(stats.high, hot.size);
       return raw;
     }
-    _release() {
-      if (!this._live) return;
-      const { raw, roots } = this._live;
+    _detachHandles(roots) {
       if (this._subs)
         for (const sub of this._subs) {
-          sub.stop();
+          sub.stop?.();
           sub.stop = null;
         }
       for (const key in roots)
         for (const h of roots[key].values()) h.free();
-      this._live = null;
-      this._epoch++;
-      raw.free();
-      hot.delete(this);
     }
-    _dropRecord() {
-      if (this._record === null) return;
+    _releaseRecord(record) {
+      if (record === null) return;
       records.unregister(this);
-      storage.release(this._record);
-      this._record = null;
-      this._recordSize = 0;
+      storage.release(record);
     }
     _store(snapshot) {
       // Write a new slot before releasing the previous version. The caller
       // owns the exported array and can change it as soon as export returns.
       const next = storage.put(snapshot);
-      this._dropRecord();
-      this._record = next;
-      this._recordSize = snapshot.length;
+      const prevRecord = this._state.snapshot?.record ?? null;
+      this._releaseRecord(prevRecord);
+      this._state.snapshot = {
+        record: next,
+        size: snapshot.length,
+        clean: true,
+      };
       records.register(this, next, this);
     }
     _isSnapshotEligible(raw) {
@@ -275,12 +287,16 @@ function createDocPool(
       );
     }
     _canPark() {
-      if (!this._live || this._busy || !this._isSnapshotEligible(this._live.raw))
+      if (
+        this._state.tag !== "resident" ||
+        this._busy ||
+        !this._isSnapshotEligible(this._state.raw)
+      )
         return false;
       // Normal snapshots omit updates that lack a dependency. Keep the doc
       // live until they resolve. Errors on import may also leave such updates.
       if (this._maybePending) {
-        if (this._live.raw.exportPendingUpdates()) return false;
+        if (this._state.raw.exportPendingUpdates()) return false;
         this._maybePending = false;
       }
       return true;
@@ -289,31 +305,58 @@ function createDocPool(
       if (!this._canPark()) return false;
       // Guard `_busy` directly without calling `_acquire()` so a failed disk
       // write does not bump `_used` and promote the victim to MRU.
-      const { raw } = this._live;
       return this._guardBusy(() => {
-        this._peer = raw.peerIdStr;
-        if (this._dirty) {
+        const { raw, roots } = this._state;
+        const peer = raw.peerIdStr;
+        if (!this._state.snapshot?.clean) {
           // Never discard a live document until the new record is complete.
           this._store(raw.export({ mode: "snapshot" }));
-          this._dirty = false;
         }
-        this._release();
+        const { record, size } = this._state.snapshot;
+        // Complete all JS state transitions before `raw.free()`, which may
+        // synchronously flush pending events and reenter user JS callbacks.
+        this._detachHandles(roots);
+        this._state = { tag: "parked", record, size, peer };
+        this._epoch++;
+        hot.delete(this);
         stats.evictions++;
+        raw.free();
         return true;
       });
     }
     free() {
+      if (this._state.tag === "freed") return;
       if (this._busy)
         throw new Error("Cannot free a document during a callback");
-      this._release();
-      this._subs = null;
-      if (!closed) this._dropRecord();
-      this._freed = true;
+      this._guardBusy(() => {
+        const prev = this._state;
+        let rawToFree = null;
+        let recordToDrop = null;
+        if (prev.tag === "resident") {
+          this._detachHandles(prev.roots);
+          this._epoch++;
+          hot.delete(this);
+          rawToFree = prev.raw;
+          recordToDrop = prev.snapshot?.record ?? null;
+        } else if (prev.tag === "parked") {
+          recordToDrop = prev.record;
+        }
+        this._subs = null;
+        if (!closed) this._releaseRecord(recordToDrop);
+        this._state = { tag: "freed" };
+        if (rawToFree) rawToFree.free();
+      });
     }
     subscribeLocalUpdates(f) {
       this._check();
       if (typeof f !== "function") throw new TypeError("Expected a callback");
-      const sub = { f, stop: this._live?.raw.subscribeLocalUpdates(f) ?? null };
+      const sub = {
+        f,
+        stop:
+          this._state.tag === "resident"
+            ? this._state.raw.subscribeLocalUpdates(f)
+            : null,
+      };
       // Most documents have one listener. An array preserves registration
       // order on reload without allocating a Set for every cold document.
       if (!this._subs) this._subs = [sub];
@@ -336,7 +379,7 @@ function createDocPool(
         if (
           hot.size < capacity ||
           this._busy !== 1 ||
-          !this._dirty ||
+          this._state.snapshot?.clean ||
           this._maybePending ||
           !this._isSnapshotEligible(raw) ||
           !options ||
@@ -354,7 +397,6 @@ function createDocPool(
         if (bytes.length >= large && this._writeVersion === versionBefore) {
           try {
             this._store(bytes);
-            this._dirty = false;
           } catch {
             // A full disk must not prevent the caller from saving. Keep
             // the doc dirty so a later park will retry or report failure.
@@ -388,8 +430,9 @@ function createDocPool(
       return this._withRaw((raw) => raw.peerId);
     }
     unwrap() {
+      const raw = this._acquire();
       this._pinned = true;
-      return this._acquire();
+      return raw;
     }
   }
   for (const method of ["import", "importUpdateBatch", "importBatch"]) {
@@ -432,7 +475,7 @@ function createDocPool(
       for (const d of hot)
         if (d._isBusy()) throw new Error("Cannot close pool during a callback");
       closed = true;
-      for (const d of hot) d.free();
+      for (const d of [...hot]) d.free();
       storage.close();
     },
   };

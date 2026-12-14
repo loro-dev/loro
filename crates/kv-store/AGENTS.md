@@ -51,6 +51,19 @@ shared block caching, and LZ4 block compression.
   Full(Option<EntryCheck>)}` governs block verification during `import_all_with`.
 - **Sealing (`mem_store.rs`)**: Use `seal_buffer()` for in-memory SSTable
   sealing and `seal_to_paged(writer)` for paged snapshot sealing.
+- **Explicit block/iterator states (`block.rs`, `sstable.rs`, `mem_store.rs`)**:
+  `BlockBuilderState::{Empty, Normal, Large}` enforces single-key large blocks
+  and non-empty builds; `BlockKeyRange::{Large, Normal}` replaces `(is_large,
+  Option<last_key>)`; `SsTableIterState::{Exhausted, Single, Double}` handles
+  inverted ranges without panicking; `MemStoreIterator` uses `PeekEnds` so
+  mixed `next()`/`next_back()` calls never lose or duplicate keys.
+- **Single-lock `SharedBlockCache` & compaction safety**: `SharedBlockCache`
+  holds `parent`, `explicit_max_bytes`, `default_max_bytes`, and `local` under
+  one `RwLock<SharedCacheState>` so parent delegation cannot race and custom
+  defaults survive `set_explicit_max_bytes(None)`. `MemKvStore::import_all_inner`
+  and `import_snapshot_slice` flush `mem_table` before pushing a newer table,
+  and `maybe_compact_sstables` never compacts a read-only external base at
+  `ss_table[0]`.
 
 ## Validation
 

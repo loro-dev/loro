@@ -722,9 +722,9 @@ fn replay_window_detaches_insert_buffers_and_preserves_positions() {
     let original = block.storage().try_changes().unwrap()[i].clone();
     let limit = std::mem::size_of::<Vec<Change>>() + 64 + ParsedBytesCache::change_bytes(&original);
     let shared = block.clone();
-    assert!(extract_replay_window(&mut block, i, limit).is_none());
+    let block = extract_replay_window(block, i, limit).unwrap_err();
     drop(shared);
-    let window = extract_replay_window(&mut block, i, limit).unwrap();
+    let window = extract_replay_window(block, i, limit).unwrap();
     assert_eq!(window.counter_range, (4, 8));
     assert!(window.bytes <= limit);
     let kept = &window.changes[0];

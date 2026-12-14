@@ -126,35 +126,85 @@ pub(crate) struct ContainerWrapper {
     kind: ContainerType,
     parent: Option<ContainerID>,
     data: ContainerData,
-    sync_state: SyncState,
-    /// Whether this wrapper is currently enqueued in the store's bounded
-    /// decoded-value cache (`InnerStore::value_cache_queue`).
-    in_value_cache_queue: bool,
-    /// Second-chance bit for the value-cache eviction clock: set on every read
-    /// that uses the cached value, cleared when the eviction pass considers
-    /// this wrapper.
-    value_cache_referenced: bool,
-    /// Second-chance bit for cold state demotion (`InnerStore::demote_cold_states`).
-    state_referenced: bool,
-    /// Exact contribution currently included in `InnerStore::value_cache_bytes`.
-    accounted_value_cache_bytes: usize,
     /// Monotonic store operation epoch of the last real state access/mutation.
     last_access_epoch: u64,
 }
 
 #[derive(Debug)]
 enum ContainerData {
-    State(State),
+    State {
+        state: State,
+        sync_state: SyncState,
+        /// Second-chance bit for cold state demotion (`InnerStore::demote_cold_states`).
+        referenced: bool,
+    },
+    /// Always flushed (backed by `InnerStore::kv`).
     Lazy(Box<LazyContainerData>),
 }
 
+/// Value-cache bookkeeping for a `LazyContainerData::ValueDecoded` wrapper.
+#[derive(Debug, Default)]
+struct ValueCacheMeta {
+    /// Whether this wrapper is currently enqueued in `InnerStore::value_cache_queue`.
+    in_queue: bool,
+    /// Second-chance bit for the value-cache eviction clock.
+    referenced: bool,
+    /// Exact contribution currently included in `InnerStore::value_cache_bytes`.
+    accounted_bytes: usize,
+}
+
 #[derive(Debug)]
-struct LazyContainerData {
-    /// Lazily decoded snapshot bytes and optional decoded value.
-    bytes: Option<Bytes>,
-    value: Option<LazyDecodedValue>,
-    bytes_offset_for_value: Option<usize>,
-    bytes_offset_for_state: Option<usize>,
+enum LazyContainerData {
+    Encoded {
+        bytes: Bytes,
+        payload_offset: usize,
+    },
+    ValueDecoded {
+        bytes: Bytes,
+        value: LazyDecodedValue,
+        state_offset: usize,
+        cache: ValueCacheMeta,
+    },
+}
+
+impl LazyContainerData {
+    #[inline]
+    fn bytes(&self) -> &Bytes {
+        match self {
+            Self::Encoded { bytes, .. } | Self::ValueDecoded { bytes, .. } => bytes,
+        }
+    }
+
+    #[inline]
+    fn bytes_mut(&mut self) -> &mut Bytes {
+        match self {
+            Self::Encoded { bytes, .. } | Self::ValueDecoded { bytes, .. } => bytes,
+        }
+    }
+
+    #[inline]
+    fn value(&self) -> Option<&LazyDecodedValue> {
+        match self {
+            Self::Encoded { .. } => None,
+            Self::ValueDecoded { value, .. } => Some(value),
+        }
+    }
+
+    #[inline]
+    fn cache(&self) -> Option<&ValueCacheMeta> {
+        match self {
+            Self::Encoded { .. } => None,
+            Self::ValueDecoded { cache, .. } => Some(cache),
+        }
+    }
+
+    #[inline]
+    fn cache_mut(&mut self) -> Option<&mut ValueCacheMeta> {
+        match self {
+            Self::Encoded { .. } => None,
+            Self::ValueDecoded { cache, .. } => Some(cache),
+        }
+    }
 }
 
 struct DecodedHeader {
@@ -325,12 +375,11 @@ impl ContainerWrapper {
             depth,
             parent,
             kind: idx.get_type(),
-            data: ContainerData::State(state),
-            sync_state: SyncState::Dirty,
-            in_value_cache_queue: false,
-            value_cache_referenced: false,
-            state_referenced: true,
-            accounted_value_cache_bytes: 0,
+            data: ContainerData::State {
+                state,
+                sync_state: SyncState::Dirty,
+                referenced: true,
+            },
             last_access_epoch: 0,
         }
     }
@@ -347,34 +396,42 @@ impl ContainerWrapper {
     #[allow(unused)]
     pub fn try_get_state(&self) -> Option<&State> {
         match &self.data {
-            ContainerData::State(state) => Some(state),
+            ContainerData::State { state, .. } => Some(state),
             ContainerData::Lazy(_) => None,
         }
     }
 
-    /// It will decode the state if it is not decoded
+    /// It will decode the state if it is not decoded.
     pub fn get_state(&mut self, idx: ContainerIdx, ctx: ContainerCreationContext) -> &State {
-        self.decode_state(idx, ctx).unwrap();
-        self.state_referenced = true;
-        match &self.data {
-            ContainerData::State(state) => state,
-            ContainerData::Lazy(_) => unreachable!("ContainerWrapper state should be decoded"),
-        }
+        let _ = self.decode_state(idx, ctx).unwrap();
+        let ContainerData::State {
+            state, referenced, ..
+        } = &mut self.data
+        else {
+            unreachable!("ContainerWrapper state should be decoded");
+        };
+        *referenced = true;
+        state
     }
 
-    /// It will decode the state if it is not decoded
+    /// It will decode the state if it is not decoded.
     pub fn get_state_mut(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
     ) -> &mut State {
-        self.decode_state(idx, ctx).unwrap();
-        self.sync_state = SyncState::Dirty;
-        self.state_referenced = true;
-        match &mut self.data {
-            ContainerData::State(state) => state,
-            ContainerData::Lazy(_) => unreachable!("ContainerWrapper state should be decoded"),
-        }
+        let _ = self.decode_state(idx, ctx).unwrap();
+        let ContainerData::State {
+            state,
+            sync_state,
+            referenced,
+        } = &mut self.data
+        else {
+            unreachable!("ContainerWrapper state should be decoded");
+        };
+        *sync_state = SyncState::Dirty;
+        *referenced = true;
+        state
     }
 
     pub(crate) fn try_get_value(
@@ -383,21 +440,26 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
     ) -> LoroResult<LoroValue> {
         match &mut self.data {
-            ContainerData::State(state) => {
+            ContainerData::State {
+                state, referenced, ..
+            } => {
                 trace!("state");
-                self.state_referenced = true;
+                *referenced = true;
                 Ok(state.get_value())
             }
-            ContainerData::Lazy(lazy) if lazy.value.is_some() => {
-                trace!("value");
-                Ok(lazy.value.as_ref().unwrap().to_loro_value())
-            }
-            ContainerData::Lazy(_) => {
+            ContainerData::Lazy(lazy) => {
+                if let Some(value) = lazy.value() {
+                    trace!("value");
+                    return Ok(value.to_loro_value());
+                }
                 trace!("decode value");
                 self.decode_value(idx, ctx)?;
                 match &mut self.data {
-                    ContainerData::State(state) => Ok(state.get_value()),
-                    ContainerData::Lazy(lazy) => Ok(lazy.value.as_ref().unwrap().to_loro_value()),
+                    ContainerData::State { state, .. } => Ok(state.get_value()),
+                    ContainerData::Lazy(lazy) => Ok(lazy
+                        .value()
+                        .expect("decode_value populates lazy value")
+                        .to_loro_value()),
                 }
             }
         }
@@ -411,8 +473,11 @@ impl ContainerWrapper {
     /// initialize a lazy map's OnceCell just to ask whether its value is empty.
     pub(super) fn resident_map_is_empty(&self) -> Option<bool> {
         match &self.data {
-            ContainerData::State(State::MapState(map)) => Some(map.len() == 0),
-            ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map().map(OrderedMap::is_empty),
+            ContainerData::State {
+                state: State::MapState(map),
+                ..
+            } => Some(map.len() == 0),
+            ContainerData::Lazy(lazy) => lazy.value()?.as_map().map(OrderedMap::is_empty),
             _ => None,
         }
     }
@@ -427,17 +492,16 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
     ) -> LoroResult<LoroValue> {
         match &mut self.data {
-            ContainerData::State(state) => Ok(state.get_value()),
-            ContainerData::Lazy(lazy) if lazy.value.is_some() => {
-                Ok(lazy.value.as_ref().unwrap().to_loro_value_ephemeral())
-            }
-            ContainerData::Lazy(lazy) => {
-                let Some(bytes) = lazy.bytes.clone() else {
-                    return Ok(self.kind.default_value());
-                };
-                let mut temporary = Self::try_new_from_bytes(bytes)?;
-                temporary.try_get_value(idx, ctx)
-            }
+            ContainerData::State { state, .. } => Ok(state.get_value()),
+            ContainerData::Lazy(lazy) => match lazy.as_ref() {
+                LazyContainerData::ValueDecoded { value, .. } => {
+                    Ok(value.to_loro_value_ephemeral())
+                }
+                LazyContainerData::Encoded { bytes, .. } => {
+                    let mut temporary = Self::try_new_from_bytes(bytes.clone())?;
+                    temporary.try_get_value(idx, ctx)
+                }
+            },
         }
     }
 
@@ -525,12 +589,17 @@ impl ContainerWrapper {
     ) -> LoroResult<crate::state::ContainerShallowValue> {
         use crate::state::{ContainerShallowValue, State};
         match &mut self.data {
-            ContainerData::State(State::MapState(map_state)) => Ok(
-                ContainerShallowValue::SharedMap(Box::new(map_state.to_shared_map())),
-            ),
-            ContainerData::State(state) => Ok(ContainerShallowValue::Value(state.get_value())),
+            ContainerData::State {
+                state: State::MapState(map_state),
+                ..
+            } => Ok(ContainerShallowValue::SharedMap(Box::new(
+                map_state.to_shared_map(),
+            ))),
+            ContainerData::State { state, .. } => {
+                Ok(ContainerShallowValue::Value(state.get_value()))
+            }
             ContainerData::Lazy(lazy) => {
-                if let Some(cached) = lazy.value.as_ref() {
+                if let Some(cached) = lazy.value() {
                     if !matches!(
                         &cached.kind,
                         LazyDecodedValueKind::Map { value, .. } if value.get().is_none()
@@ -540,15 +609,7 @@ impl ContainerWrapper {
                         ));
                     }
                 }
-                let Some(bytes) = lazy.bytes.clone() else {
-                    if let Some(cached) = lazy.value.as_ref() {
-                        return Ok(ContainerShallowValue::Value(
-                            cached.to_loro_value_ephemeral(),
-                        ));
-                    }
-                    return Ok(ContainerShallowValue::Value(self.kind.default_value()));
-                };
-                Self::shallow_value_from_cold_bytes(bytes, idx, ctx)
+                Self::shallow_value_from_cold_bytes(lazy.bytes().clone(), idx, ctx)
             }
         }
     }
@@ -566,13 +627,10 @@ impl ContainerWrapper {
     ) -> LoroResult<Vec<ContainerID>> {
         debug_assert_eq!(self.kind, ContainerType::Tree);
         match &self.data {
-            ContainerData::State(state) => Ok(state.get_child_containers()),
+            ContainerData::State { state, .. } => Ok(state.get_child_containers()),
             ContainerData::Lazy(lazy) => {
-                let Some(bytes) = lazy.bytes.clone() else {
-                    return Ok(Vec::new());
-                };
-                let mut temporary = Self::try_new_from_bytes(bytes)?;
-                temporary.decode_state(idx, ctx)?;
+                let mut temporary = Self::try_new_from_bytes(lazy.bytes().clone())?;
+                let _ = temporary.decode_state(idx, ctx)?;
                 Ok(temporary.try_get_state().unwrap().get_child_containers())
             }
         }
@@ -586,10 +644,10 @@ impl ContainerWrapper {
     ) -> Option<R> {
         self.decode_value(idx, ctx).unwrap();
         match &self.data {
-            ContainerData::State(state) => {
+            ContainerData::State { state, .. } => {
                 Some(f(MapReadView::State(state.as_map_state().unwrap())))
             }
-            ContainerData::Lazy(lazy) => Some(f(MapReadView::Lazy(lazy.value.as_ref()?.as_map()?))),
+            ContainerData::Lazy(lazy) => Some(f(MapReadView::Lazy(lazy.value()?.as_map()?))),
         }
     }
 
@@ -603,14 +661,14 @@ impl ContainerWrapper {
             self.decode_value(idx, ctx).unwrap();
         }
         match &self.data {
-            ContainerData::State(state) => match self.kind {
+            ContainerData::State { state, .. } => match self.kind {
                 ContainerType::List => Some(f(ListReadView::List(state.as_list_state().unwrap()))),
                 ContainerType::MovableList => Some(f(ListReadView::MovableList(
                     state.as_movable_list_state().unwrap(),
                 ))),
                 _ => None,
             },
-            ContainerData::Lazy(lazy) => match lazy.value.as_ref()? {
+            ContainerData::Lazy(lazy) => match lazy.value()? {
                 LazyDecodedValue {
                     kind: LazyDecodedValueKind::Value(LoroValue::List(list)),
                     ..
@@ -636,21 +694,19 @@ impl ContainerWrapper {
         }
         self.decode_value(idx, ctx).unwrap();
         match &mut self.data {
-            ContainerData::State(state) => {
+            ContainerData::State { state, .. } => {
                 Some(state.as_richtext_state_mut().unwrap().len(pos_type))
             }
-            ContainerData::Lazy(lazy) => lazy.value.as_ref()?.text_len(pos_type),
+            ContainerData::Lazy(lazy) => lazy.value()?.text_len(pos_type),
         }
     }
 
     pub fn encode(&mut self) -> Bytes {
-        let ContainerData::State(state) = &mut self.data else {
-            let lazy = match &self.data {
-                ContainerData::Lazy(lazy) => lazy,
-                ContainerData::State(_) => unreachable!(),
+        let ContainerData::State { state, .. } = &mut self.data else {
+            let ContainerData::Lazy(lazy) = &self.data else {
+                unreachable!()
             };
-            assert!(self.is_flushed(), "lazy container should be flushed");
-            return lazy.bytes.as_ref().unwrap().clone();
+            return lazy.bytes().clone();
         };
 
         // ContainerType
@@ -719,17 +775,16 @@ impl ContainerWrapper {
     /// the copy is identical.
     pub(crate) fn detach_small_kv_bytes(&mut self) {
         if let ContainerData::Lazy(lazy) = &mut self.data {
-            if let Some(bytes) = lazy.bytes.take() {
-                lazy.bytes = Some(crate::utils::detach_small_kv_value(bytes));
-            }
+            let bytes = std::mem::take(lazy.bytes_mut());
+            *lazy.bytes_mut() = crate::utils::detach_small_kv_value(bytes);
         }
     }
 
     #[cfg(test)]
     pub(super) fn lazy_bytes_ptr_for_test(&self) -> Option<*const u8> {
         match &self.data {
-            ContainerData::Lazy(lazy) => lazy.bytes.as_ref().map(|b| b.as_ptr()),
-            ContainerData::State(_) => None,
+            ContainerData::Lazy(lazy) => Some(lazy.bytes().as_ptr()),
+            ContainerData::State { .. } => None,
         }
     }
 
@@ -739,101 +794,134 @@ impl ContainerWrapper {
             depth: header.depth,
             kind: header.kind,
             parent: header.parent,
-            data: ContainerData::Lazy(Box::new(LazyContainerData {
-                value: None,
-                bytes: Some(bytes.clone()),
-                bytes_offset_for_value: Some(header.payload_offset),
-                bytes_offset_for_state: None,
+            data: ContainerData::Lazy(Box::new(LazyContainerData::Encoded {
+                bytes,
+                payload_offset: header.payload_offset,
             })),
-            sync_state: SyncState::Flushed,
-            in_value_cache_queue: false,
-            value_cache_referenced: false,
-            state_referenced: false,
-            accounted_value_cache_bytes: 0,
             last_access_epoch: 0,
         })
     }
 
     fn decode_value(&mut self, idx: ContainerIdx, ctx: ContainerCreationContext) -> LoroResult<()> {
-        if matches!(self.data, ContainerData::State(_)) {
-            return Ok(());
-        }
-
-        if matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_some()) {
-            return Ok(());
-        }
-
-        let (v, state_offset, decoded_state) = self.decode_value_from_bytes(idx, ctx)?;
-        if let Some(state) = decoded_state {
-            self.data = ContainerData::State(state);
-            return Ok(());
-        }
-
-        let ContainerData::Lazy(lazy) = &mut self.data else {
-            unreachable!();
+        let (bytes, payload_offset) = match &self.data {
+            ContainerData::State { .. } => return Ok(()),
+            ContainerData::Lazy(lazy) => match lazy.as_ref() {
+                LazyContainerData::ValueDecoded { .. } => return Ok(()),
+                LazyContainerData::Encoded {
+                    bytes,
+                    payload_offset,
+                } => (bytes.clone(), *payload_offset),
+            },
         };
-        lazy.value = Some(v);
-        lazy.bytes_offset_for_state = Some(state_offset);
+
+        let (value, state_offset, decoded_state) =
+            self.decode_value_from_bytes(&bytes, payload_offset, idx, ctx)?;
+        if let Some(state) = decoded_state {
+            self.data = ContainerData::State {
+                state,
+                sync_state: SyncState::Flushed,
+                referenced: true,
+            };
+            return Ok(());
+        }
+
+        self.data = ContainerData::Lazy(Box::new(LazyContainerData::ValueDecoded {
+            bytes,
+            value,
+            state_offset,
+            cache: ValueCacheMeta::default(),
+        }));
         Ok(())
     }
 
     pub(super) fn has_cached_value(&self) -> bool {
         match &self.data {
-            ContainerData::State(_) => true,
-            ContainerData::Lazy(lazy) => lazy.value.is_some(),
+            ContainerData::State { .. } => true,
+            ContainerData::Lazy(lazy) => lazy.value().is_some(),
         }
     }
 
-    /// Whether this wrapper holds an evictable cached decoded value: a flushed
-    /// lazy wrapper is a pure cache over the KV bytes, so dropping it loses
-    /// nothing (a later read re-creates it from the KV store).
+    /// Whether this wrapper holds an evictable cached decoded value: a lazy
+    /// wrapper is always flushed and backed by KV, so dropping it loses nothing.
     pub(super) fn is_evictable_cached_value(&self) -> bool {
-        self.is_flushed() && matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_some())
+        matches!(
+            &self.data,
+            ContainerData::Lazy(lazy) if matches!(lazy.as_ref(), LazyContainerData::ValueDecoded { .. })
+        )
     }
 
     pub(super) fn is_in_value_cache_queue(&self) -> bool {
-        self.in_value_cache_queue
+        matches!(
+            &self.data,
+            ContainerData::Lazy(lazy) if lazy.cache().is_some_and(|c| c.in_queue)
+        )
     }
 
     pub(super) fn set_in_value_cache_queue(&mut self, value: bool) {
-        self.in_value_cache_queue = value;
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(cache) = lazy.cache_mut() {
+                cache.in_queue = value;
+            }
+        }
     }
 
     pub(super) fn mark_value_cache_referenced(&mut self) {
-        self.value_cache_referenced = true;
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(cache) = lazy.cache_mut() {
+                cache.referenced = true;
+            }
+        }
     }
 
     /// Returns and clears the second-chance bit.
     pub(super) fn take_value_cache_referenced(&mut self) -> bool {
-        std::mem::take(&mut self.value_cache_referenced)
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(cache) = lazy.cache_mut() {
+                return std::mem::take(&mut cache.referenced);
+            }
+        }
+        false
     }
 
     pub(super) fn estimated_cached_value_bytes(&self) -> usize {
         match &self.data {
-            ContainerData::State(_) => 0,
-            ContainerData::Lazy(lazy) => lazy.value.as_ref().map_or(0, |v| v.estimated_bytes()),
+            ContainerData::State { .. } => 0,
+            ContainerData::Lazy(lazy) => lazy.value().map_or(0, |v| v.estimated_bytes()),
         }
     }
 
     pub(super) fn replace_accounted_value_cache_bytes(&mut self, bytes: usize) -> usize {
-        std::mem::replace(&mut self.accounted_value_cache_bytes, bytes)
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(cache) = lazy.cache_mut() {
+                return std::mem::replace(&mut cache.accounted_bytes, bytes);
+            }
+        }
+        0
     }
 
     pub(super) fn take_accounted_value_cache_bytes(&mut self) -> usize {
-        std::mem::take(&mut self.accounted_value_cache_bytes)
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(cache) = lazy.cache_mut() {
+                return std::mem::take(&mut cache.accounted_bytes);
+            }
+        }
+        0
     }
 
     pub(super) fn needs_value_cache_tracking(&self) -> bool {
-        self.accounted_value_cache_bytes != 0 || self.is_evictable_cached_value()
+        self.is_evictable_cached_value()
     }
 
     #[inline]
     pub(super) fn try_mark_value_cache_hit(&mut self) -> bool {
-        if self.in_value_cache_queue
-            && self.is_evictable_cached_value()
-            && self.estimated_cached_value_bytes() == self.accounted_value_cache_bytes
-        {
-            self.value_cache_referenced = true;
+        let ContainerData::Lazy(lazy) = &mut self.data else {
+            return false;
+        };
+        let LazyContainerData::ValueDecoded { value, cache, .. } = lazy.as_mut() else {
+            return false;
+        };
+        if cache.in_queue && value.estimated_bytes() == cache.accounted_bytes {
+            cache.referenced = true;
             true
         } else {
             false
@@ -841,19 +929,25 @@ impl ContainerWrapper {
     }
 
     pub(super) fn is_materialized_state(&self) -> bool {
-        matches!(self.data, ContainerData::State(_))
+        matches!(self.data, ContainerData::State { .. })
     }
 
     pub(super) fn is_fully_materialized_state(&self) -> bool {
         match &self.data {
-            ContainerData::State(State::RichtextState(s)) => s.is_loaded(),
-            ContainerData::State(_) => true,
+            ContainerData::State {
+                state: State::RichtextState(s),
+                ..
+            } => s.is_loaded(),
+            ContainerData::State { .. } => true,
             ContainerData::Lazy(_) => false,
         }
     }
 
     pub(super) fn take_state_referenced(&mut self) -> bool {
-        std::mem::take(&mut self.state_referenced)
+        match &mut self.data {
+            ContainerData::State { referenced, .. } => std::mem::take(referenced),
+            ContainerData::Lazy(_) => false,
+        }
     }
 
     #[inline]
@@ -868,7 +962,7 @@ impl ContainerWrapper {
 
     pub(crate) fn estimated_state_bytes(&self) -> usize {
         match &self.data {
-            ContainerData::State(state) => {
+            ContainerData::State { state, .. } => {
                 std::mem::size_of::<Self>().saturating_add(state.estimated_heap_bytes())
             }
             ContainerData::Lazy(_) => {
@@ -878,7 +972,7 @@ impl ContainerWrapper {
     }
 
     pub(crate) fn reclaim_auxiliary_caches(&mut self) {
-        if let ContainerData::State(state) = &mut self.data {
+        if let ContainerData::State { state, .. } = &mut self.data {
             state.reclaim_auxiliary_caches();
         }
     }
@@ -894,32 +988,18 @@ impl ContainerWrapper {
             return false;
         };
         matches!(
-            lazy.value.as_ref().map(|v| &v.kind),
+            lazy.value().map(|v| &v.kind),
             Some(LazyDecodedValueKind::Map { value, .. }) if value.get().is_some()
         )
     }
 
-    fn value_bytes_and_offset(&mut self) -> Option<(Bytes, usize)> {
-        let ContainerData::Lazy(lazy) = &mut self.data else {
-            return None;
-        };
-
-        let bytes = lazy.bytes.as_ref()?.clone();
-        if lazy.bytes_offset_for_value.is_none() {
-            lazy.bytes_offset_for_value = Some(Self::decode_header(&bytes).unwrap().payload_offset);
-        }
-
-        Some((bytes, lazy.bytes_offset_for_value.unwrap()))
-    }
-
     fn decode_value_from_bytes(
-        &mut self,
+        &self,
+        bytes: &Bytes,
+        value_offset: usize,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
     ) -> LoroResult<(LazyDecodedValue, usize, Option<State>)> {
-        let Some((bytes, value_offset)) = self.value_bytes_and_offset() else {
-            return Ok((LazyDecodedValue::plain(self.kind.default_value()), 0, None));
-        };
         let b = &bytes[value_offset..];
         macro_rules! decode_plain {
             ($ty:ty) => {{
@@ -963,31 +1043,44 @@ impl ContainerWrapper {
         Ok((v, state_offset, decoded_state))
     }
 
+    /// Materialize a `Lazy` wrapper into `ContainerData::State`, returning any
+    /// `accounted_value_cache_bytes` that belonged to the replaced lazy value so
+    /// [`InnerStore`] can subtract them from `value_cache_bytes` immediately.
     pub(super) fn decode_state(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-    ) -> LoroResult<()> {
-        if matches!(self.data, ContainerData::State(_)) {
-            return Ok(());
+    ) -> LoroResult<usize> {
+        if matches!(self.data, ContainerData::State { .. }) {
+            return Ok(0);
         }
 
-        let need_value = matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_none());
-        if need_value {
+        if matches!(
+            &self.data,
+            ContainerData::Lazy(lazy) if matches!(lazy.as_ref(), LazyContainerData::Encoded { .. })
+        ) {
             self.decode_value(idx, ctx)?;
         }
 
-        if matches!(self.data, ContainerData::State(_)) {
-            return Ok(());
+        if matches!(self.data, ContainerData::State { .. }) {
+            return Ok(0);
         }
 
         let ContainerData::Lazy(lazy) = &self.data else {
             unreachable!();
         };
-        let bytes = lazy.bytes.as_ref().unwrap();
-        let offset = lazy.bytes_offset_for_state.unwrap();
-        let b = &bytes[offset..];
-        let v = lazy.value.as_ref().unwrap().to_loro_value();
+        let LazyContainerData::ValueDecoded {
+            bytes,
+            value,
+            state_offset,
+            cache,
+        } = lazy.as_ref()
+        else {
+            unreachable!();
+        };
+        let dropped_cache_bytes = cache.accounted_bytes;
+        let b = &bytes[*state_offset..];
+        let v = value.to_loro_value();
         macro_rules! decode_state_arm {
             ($ty:ty) => {
                 <$ty>::decode_snapshot_fast(idx, (v, b), ctx)?.into()
@@ -1003,19 +1096,18 @@ impl ContainerWrapper {
             ContainerType::Counter => decode_state_arm!(CounterState),
             ContainerType::Unknown(_) => decode_state_arm!(UnknownState),
         };
-        self.data = ContainerData::State(state);
-        self.state_referenced = true;
-        Ok(())
+        self.data = ContainerData::State {
+            state,
+            sync_state: SyncState::Flushed,
+            referenced: true,
+        };
+        Ok(dropped_cache_bytes)
     }
 
-    #[allow(unused)]
     pub(crate) fn is_state_empty(&self) -> bool {
         match &self.data {
-            ContainerData::State(state) => state.is_state_empty(),
-            ContainerData::Lazy(lazy) => {
-                // FIXME: it's not very accurate...
-                lazy.bytes.as_ref().unwrap().len() > 10
-            }
+            ContainerData::State { state, .. } => state.is_state_empty(),
+            ContainerData::Lazy(_) => false,
         }
     }
 
@@ -1028,7 +1120,7 @@ impl ContainerWrapper {
     pub(crate) fn is_deleted_root_value_cleared(&mut self) -> bool {
         use crate::state::deleted_root_container_value_is_cleared as is_cleared;
         match &mut self.data {
-            ContainerData::State(state) => {
+            ContainerData::State { state, .. } => {
                 is_cleared(self.kind, &state.get_value())
                     && state
                         .as_richtext_state()
@@ -1037,18 +1129,22 @@ impl ContainerWrapper {
             // A lazy text's value does not show its anchors; keep it.
             ContainerData::Lazy(_) if self.kind == ContainerType::Text => false,
             ContainerData::Lazy(lazy) => lazy
-                .value
-                .as_ref()
+                .value()
                 .is_some_and(|value| is_cleared(self.kind, &value.to_loro_value())),
         }
     }
 
     pub(crate) fn is_flushed(&self) -> bool {
-        matches!(self.sync_state, SyncState::Flushed)
+        match &self.data {
+            ContainerData::Lazy(_) => true,
+            ContainerData::State { sync_state, .. } => matches!(sync_state, SyncState::Flushed),
+        }
     }
 
     pub(super) fn mark_flushed(&mut self) {
-        self.sync_state = SyncState::Flushed;
+        if let ContainerData::State { sync_state, .. } = &mut self.data {
+            *sync_state = SyncState::Flushed;
+        }
     }
 
     /// Return the read stamp for a dirty wrapper (assigning `current` on first
@@ -1057,13 +1153,16 @@ impl ContainerWrapper {
         &mut self,
         current: Option<&std::sync::Arc<()>>,
     ) -> Option<Option<std::sync::Arc<()>>> {
-        match &self.sync_state {
+        let ContainerData::State { sync_state, .. } = &mut self.data else {
+            return None;
+        };
+        match sync_state {
             SyncState::Flushed => None,
             SyncState::DirtyStamped(stamp) => Some(current.map(|_| stamp.clone())),
             SyncState::Dirty => {
                 let assigned = current.cloned();
                 if let Some(s) = &assigned {
-                    self.sync_state = SyncState::DirtyStamped(s.clone());
+                    *sync_state = SyncState::DirtyStamped(s.clone());
                 }
                 Some(assigned)
             }

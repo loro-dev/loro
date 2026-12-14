@@ -193,6 +193,9 @@ pub(super) struct ChangeStoreInner {
     /// Set by [`ChangeStore::retire`]: the op log replaced this store, so loading from it
     /// must not register anything in the arena any more.
     pub(super) retired: bool,
+    /// True while an [`ImportRollback`] scope is open; `external_kv` and
+    /// `external_vv` must stay frozen until the scope commits or rolls back.
+    pub(super) active_rollback: bool,
     /// Conservative until a full history walk: headers do not validate block bodies.
     pub(super) may_have_unparsed_bodies: bool,
     /// Allocated only once metadata has been written or imported.
@@ -528,6 +531,7 @@ impl ChangeStore {
                 start_frontiers: Frontiers::default(),
                 mem_parsed_kv: OrderedMap::new(),
                 retired: false,
+                active_rollback: false,
                 may_have_unparsed_bodies: false,
                 flushed_meta: None,
                 scans: None,
@@ -854,6 +858,13 @@ impl ChangeStore {
     ) {
         let mut store = self.external_kv.lock();
         let mut inner = self.inner.lock();
+        if inner.retired {
+            return;
+        }
+        assert!(
+            !inner.active_rollback,
+            "ChangeStore::flush_dirty must not run while a rollback scope is active"
+        );
         let mut external_vv = self.external_vv.lock();
         for (id, block) in inner.mem_parsed_kv.iter_mut() {
             if !block.is_flushed() {
@@ -952,6 +963,9 @@ impl ChangeStore {
     pub(crate) fn contains_encoded_block(&self, id: ID, bytes: &[u8]) -> bool {
         let external = self.external_kv.lock();
         let inner = self.inner.lock();
+        if inner.retired {
+            return false;
+        }
         if let Some(block) = inner.mem_parsed_kv.get(&id) {
             return match block.storage() {
                 BlockStorage::FlushedBytes(b) | BlockStorage::FlushedParsed { bytes: b, .. } => {
@@ -1579,6 +1593,7 @@ impl ChangeStore {
                 start_frontiers: inner.start_frontiers.clone(),
                 mem_parsed_kv: OrderedMap::new(),
                 retired: false,
+                active_rollback: false,
                 may_have_unparsed_bodies: !vv.is_empty(),
                 flushed_meta: inner.flushed_meta.clone(),
                 scans: None,
@@ -2385,6 +2400,9 @@ impl ChangeStore {
         let end = end.map(|id| id.to_bytes());
         let kv = self.external_kv.lock();
         let mut inner = self.inner.lock();
+        if inner.retired {
+            return Ok(());
+        }
         let mut insert_kv_block = |id: ID, bytes: Bytes| -> LoroResult<()> {
             if inner.mem_parsed_kv.contains_key(&id) {
                 return Ok(());

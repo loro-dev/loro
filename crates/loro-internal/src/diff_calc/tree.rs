@@ -144,8 +144,10 @@ impl TreeDiffCalculator {
 
     fn diff(&mut self, oplog: &OpLog, info: DiffCalcVersionInfo) -> TreeDelta {
         oplog.with_history_cache(|h| {
-            let mark = h.ensure_importing_caches_exist();
-            let tree_ops = h.get_tree(&self.container, mark).unwrap();
+            let tree_ops = h
+                .ensure_importing_caches_exist()
+                .get(&self.container)
+                .unwrap();
             let mut tree_cache = tree_ops.tree().lock();
             tree_cache.init_current_vv(oplog);
             let ops = tree_ops.ops();
@@ -878,8 +880,12 @@ mod test {
         for v in [v1, v2, v1, v2] {
             doc.checkout(v).unwrap();
             let (cached_max, bound) = doc.oplog().lock().with_history_cache(|h| {
-                let mark = h.ensure_importing_caches_exist();
-                let cache = h.get_tree(&tree.idx(), mark).unwrap().tree().lock();
+                let cache = h
+                    .ensure_importing_caches_exist()
+                    .get(&tree.idx())
+                    .unwrap()
+                    .tree()
+                    .lock();
                 let cached_max = cache
                     .tree
                     .values()

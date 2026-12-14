@@ -890,17 +890,23 @@ pub(crate) fn encode_single_update_block(
     out.resize(start, 0);
     write_block(&mut out);
     let len = out.len() - start;
-    if len < 128 {
-        out[MIN_HEADER_SIZE] = len as u8;
-    } else {
-        let extra = uleb128_len(len as u64) - reserved;
-        if extra != 0 {
+    let needed = uleb128_len(len as u64);
+    match needed.cmp(&reserved) {
+        std::cmp::Ordering::Greater => {
+            let extra = needed - reserved;
             let end = out.len();
             out.resize(end + extra, 0);
             out.copy_within(start..end, start + extra);
         }
-        loro_common::write_uleb128_io(&mut &mut out[MIN_HEADER_SIZE..], len as u64);
+        std::cmp::Ordering::Less => {
+            let shrink = reserved - needed;
+            let end = out.len();
+            out.copy_within(start..end, start - shrink);
+            out.truncate(end - shrink);
+        }
+        std::cmp::Ordering::Equal => {}
     }
+    loro_common::write_uleb128_io(&mut &mut out[MIN_HEADER_SIZE..], len as u64);
     finish_encoded_checksum(&mut out);
     out
 }

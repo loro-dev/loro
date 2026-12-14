@@ -334,3 +334,28 @@ test("a reentrant root read prevents eviction and releases the document on throw
   assert.ok(doc.park());
   assert.deepEqual(map.toJSON().blob, new Uint8Array([7]));
 });
+
+test("TemporaryStorage ignores duplicate release and pool free() is idempotent", (t) => {
+  const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const r1 = storage.put(new Uint8Array([1, 2, 3, 4]));
+  storage.release(r1);
+  // Duplicate release must not return the same offset twice to `_free`.
+  storage.release(r1);
+  assert.throws(() => storage.get(r1), /Released/);
+  const r2 = storage.put(new Uint8Array([10, 20, 30, 40]));
+  const r3 = storage.put(new Uint8Array([50, 60, 70, 80]));
+  assert.notEqual(r2.off, r3.off);
+  assert.deepEqual(storage.get(r2), new Uint8Array([10, 20, 30, 40]));
+  assert.deepEqual(storage.get(r3), new Uint8Array([50, 60, 70, 80]));
+
+  const { pool, Doc } = setup(t);
+  const doc = new Doc();
+  doc.getText("t").insert(0, "hi");
+  doc.commit();
+  doc.free();
+  doc.free();
+  assert.equal(pool.active, 0);
+  assert.throws(() => doc.toJSON(), /Closed/);
+});

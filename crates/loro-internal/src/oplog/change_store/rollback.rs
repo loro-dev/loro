@@ -43,6 +43,19 @@ impl ChangeStoreRollback {
 }
 
 impl ChangeStore {
+    pub(crate) fn begin_rollback(&self) {
+        let mut inner = self.inner.lock();
+        assert!(
+            !inner.active_rollback,
+            "nested ChangeStore rollback scopes are not allowed"
+        );
+        inner.active_rollback = true;
+    }
+
+    pub(crate) fn commit_rollback(&self) {
+        self.inner.lock().active_rollback = false;
+    }
+
     /// Rolls back the store and the arena (to `arena`, the checkpoint taken when the import
     /// began). See [`Self::rollback_arena`].
     pub(crate) fn rollback_import(
@@ -51,6 +64,7 @@ impl ChangeStore {
         arena: SharedArenaRollback,
     ) {
         let mut inner = self.inner.lock();
+        inner.active_rollback = false;
         Self::rollback_changes_in(&self.arena, &mut inner, rollback);
         self.rollback_arena_in(&mut inner, arena);
     }
@@ -62,6 +76,7 @@ impl ChangeStore {
     /// freed indices.
     pub(crate) fn rollback_import_keeping_arena(&self, rollback: ChangeStoreRollback) {
         let mut inner = self.inner.lock();
+        inner.active_rollback = false;
         Self::rollback_changes_in(&self.arena, &mut inner, rollback);
     }
 
@@ -146,6 +161,7 @@ impl ChangeStore {
         self.arena.rollback(arena);
         inner.mem_parsed_kv.clear();
         inner.invalidate_scans();
+        inner.active_rollback = false;
         inner.retired = true;
     }
 }
