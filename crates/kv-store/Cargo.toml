@@ -1,6 +1,6 @@
 [package]
 name = "loro-kv-store"
-version = "1.21.0"
+version = "1.21.1"
 edition = "2021"
 license = "MIT"
 description = "Key-value store component for Loro, a high-performance CRDTs framework"
@@ -35,4 +35,6 @@ ctor = "0.2"
 dev-utils = { path = "../dev-utils" }
 
 [features]
+# Compatibility feature. Low-memory storage is always enabled.
+low-memory = []
 compact-map = ["loro-common/compact-map"]

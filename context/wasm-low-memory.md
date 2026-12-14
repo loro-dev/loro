@@ -5,8 +5,9 @@ Verified against code 2026-12-14.
 ## Default behavior
 
 All adaptive storage, compact text, cold history streaming, and segmented
-snapshot paths are built in unconditionally as the default mode (the old
-`low-memory` Cargo feature flag has been removed). Runtime selection
+snapshot paths are built in unconditionally. The Rust `loro-internal` and
+`loro-kv-store` crates accept the legacy `low-memory` feature for manifest
+compatibility. Runtime selection
 (`HistoryPackPolicy`, `ReadCache` policy, and `target_arch = "wasm32"` paged JS
 buffers) keeps native and WASM builds unified. The Node document pool and
 transferring ownership of an input buffer remain opt-in.

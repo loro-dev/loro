@@ -23,7 +23,7 @@ pub struct ReadCursor {
 /// A bounded list of keys written since a snapshot reader subscribed.
 /// Never holds values. A different generation (including an import, clone,
 /// or overflow) asks the consumer to rebuild all of its derived data.
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ReadRevision {
     generation: std::sync::Arc<()>,
     position: usize,
@@ -31,22 +31,6 @@ pub struct ReadRevision {
 }
 
 impl ReadRevision {
-    fn new_empty() -> Self {
-        Self {
-            generation: std::sync::Arc::new(()),
-            position: 0,
-            keys: std::sync::Arc::new(Vec::new()),
-        }
-    }
-
-    fn snapshot(&self) -> Self {
-        Self {
-            generation: self.generation.clone(),
-            position: self.position,
-            keys: self.keys.clone(),
-        }
-    }
-
     /// Extract a compact cursor with no retained keys to store across reads.
     pub fn cursor(&self) -> ReadCursor {
         ReadCursor {
@@ -55,11 +39,33 @@ impl ReadRevision {
         }
     }
 
-    pub fn changes_since(&self, previous: &ReadCursor) -> Option<&[Bytes]> {
-        if !std::sync::Arc::ptr_eq(&self.generation, &previous.generation) {
+    /// Keys written since a previous revision of this store.
+    pub fn changes_since(&self, previous: &Self) -> Option<&[Bytes]> {
+        self.changes_since_position(&previous.generation, previous.position)
+    }
+
+    /// Keep only the position after consuming an unusually large batch.
+    pub fn into_cursor(mut self) -> Self {
+        if self.keys.len() >= 512 {
+            self.keys = Default::default();
+        }
+        self
+    }
+
+    /// Keys written since a lightweight cursor was taken from this store.
+    pub fn changes_since_cursor(&self, previous: &ReadCursor) -> Option<&[Bytes]> {
+        self.changes_since_position(&previous.generation, previous.position)
+    }
+
+    fn changes_since_position(
+        &self,
+        generation: &std::sync::Arc<()>,
+        position: usize,
+    ) -> Option<&[Bytes]> {
+        if !std::sync::Arc::ptr_eq(&self.generation, generation) {
             return None;
         }
-        let count = self.position.checked_sub(previous.position)?;
+        let count = self.position.checked_sub(position)?;
         self.keys.get(self.keys.len().checked_sub(count)?..)
     }
 }
@@ -271,6 +277,16 @@ impl MemKvStore {
         }
     }
 
+    /// Seal buffered writes with a writer, keeping the legacy no-write behavior
+    /// when there are no buffered writes or writable paged tables.
+    pub fn seal_to_writer(&mut self, writer: crate::SnapshotWriter) {
+        if self.mem_table.is_empty() {
+            self.flush_paged();
+        } else {
+            self.seal_to_paged(writer);
+        }
+    }
+
     /// Ensure this store is backed by a paged external table. If a writable
     /// paged base already exists, checkpoints into that existing writer;
     /// otherwise merges all current entries once into a fresh paged table using
@@ -467,8 +483,8 @@ impl MemKvStore {
     }
 
     pub fn read_epoch(&mut self) -> ReadRevision {
-        let current = self.read_epoch.get_or_insert_with(ReadRevision::new_empty);
-        let out = current.snapshot();
+        let current = self.read_epoch.get_or_insert_with(ReadRevision::default);
+        let out = current.clone();
         // Preserve a small multi-read window, but handle a whole batch of
         // cold state evictions without invalidating every snapshot link.
         if current.keys.len() >= Self::READ_EPOCH_ROTATE_KEYS {
@@ -1841,6 +1857,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_read_revisions_track_changes_without_a_lightweight_cursor() {
+        let mut store = MemKvConfig::default().build();
+        let previous = store.read_epoch().clone().into_cursor();
+        store.set(b"key", Bytes::from_static(b"value"));
+        let current = store.read_epoch();
+        assert_eq!(
+            current.changes_since(&previous),
+            Some(&[Bytes::from_static(b"key")][..])
+        );
+        assert!(current
+            .changes_since(&super::ReadRevision::default())
+            .is_none());
+    }
+
+    #[test]
     fn read_revision_and_cursor_cover_removals_clones_bulk_import_and_overflow() {
         let mut data = MemKvConfig::default()
             .compression_type(CompressionType::None)
@@ -1858,44 +1889,51 @@ mod tests {
         assert_eq!(data.read_epoch.as_ref().unwrap().keys.as_ptr(), keys_ptr);
 
         let current_rev = data.read_epoch();
-        assert_eq!(current_rev.changes_since(&start).unwrap().len(), 2);
+        assert_eq!(current_rev.changes_since_cursor(&start).unwrap().len(), 2);
         assert_eq!(
-            current_rev.changes_since(&previous).unwrap(),
+            current_rev.changes_since_cursor(&previous).unwrap(),
             &[Bytes::from_static(b"a")]
         );
         let current = current_rev.cursor();
         drop(current_rev);
 
-        assert!(data.clone().read_epoch().changes_since(&current).is_none());
+        assert!(data
+            .clone()
+            .read_epoch()
+            .changes_since_cursor(&current)
+            .is_none());
         let mut more = MemKvConfig::default().build();
         more.set(b"b", Bytes::from_static(b"another"));
         data.import_all(more.export_all()).unwrap();
         let imported = data.read_epoch();
-        assert!(imported.changes_since(&current).is_none());
+        assert!(imported.changes_since_cursor(&current).is_none());
         let imported = imported.cursor();
 
         for n in 0..1025_u32 {
             data.set(b"id", Bytes::copy_from_slice(&n.to_le_bytes()));
         }
         let current_rev = data.read_epoch();
-        assert_eq!(current_rev.changes_since(&imported).unwrap().len(), 1025);
+        assert_eq!(
+            current_rev.changes_since_cursor(&imported).unwrap().len(),
+            1025
+        );
         let pos = current_rev.cursor();
         drop(current_rev);
 
         data.set(b"next", Bytes::from_static(b"content"));
         let later_rev = data.read_epoch();
         assert_eq!(
-            later_rev.changes_since(&pos).unwrap(),
+            later_rev.changes_since_cursor(&pos).unwrap(),
             &[Bytes::from_static(b"next")]
         );
-        assert!(later_rev.changes_since(&imported).is_none());
+        assert!(later_rev.changes_since_cursor(&imported).is_none());
         let later = later_rev.cursor();
         drop(later_rev);
 
         for _ in 0..=16 * 1024 {
             data.set(b"id", Bytes::from_static(b"replaced"));
         }
-        assert!(data.read_epoch().changes_since(&later).is_none());
+        assert!(data.read_epoch().changes_since_cursor(&later).is_none());
     }
 
     #[test]

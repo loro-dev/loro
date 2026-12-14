@@ -77,11 +77,12 @@ caching, and LZ4 block compression.
 - **`ReadRevision` vs `ReadCursor` (`mem_store.rs`)**:
   - `ReadRevision` owns an `Arc<Vec<Bytes>>` of recent mutated keys (capped at
     `READ_EPOCH_MAX_KEYS` = 16,384; rotated at >= `READ_EPOCH_ROTATE_KEYS` = 512
-    writes on read) and intentionally omits `Clone` and `Default` so callers
-    cannot accidentally retain a full revision handle.
+    writes on read). It retains its original `Clone`, `Default`,
+    `into_cursor()`, and `changes_since(&revision)` APIs for existing Rust
+    consumers.
   - Callers storing checkpoints across reads (`SpanContainers`, `ReadCache`)
     take a lightweight `ReadCursor` (`generation` + `position`) via
     `revision.cursor()`, avoiding `Arc::make_mut` changelog cloning.
   - Any store replacement, gap, oversized key (`READ_EPOCH_MAX_KEY_LEN`), or
-    counter overflow invalidates the generation so `changes_since(&cursor)`
+    counter overflow invalidates the generation so `changes_since_cursor(&cursor)`
     returns `None`.

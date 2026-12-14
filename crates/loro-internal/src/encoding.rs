@@ -449,7 +449,7 @@ pub(crate) fn parse_fast_snapshot_slice_body(
     if !matches!(mode, EncodeMode::FastSnapshot) {
         return Err(LoroError::DecodeError("Expected a fast snapshot".into()));
     }
-    let actual = bytes.checksum(CHECKSUM_BODY_OFFSET..bytes.len(), XXH_SEED);
+    let actual = bytes.checksum_range(CHECKSUM_BODY_OFFSET..bytes.len(), XXH_SEED);
     verify_fast_checksum(&checksum, actual)?;
     Ok(bytes.slice(MIN_HEADER_SIZE..bytes.len()))
 }
