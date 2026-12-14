@@ -297,3 +297,45 @@ it("preserves distinct 64-bit peer IDs in a multi-peer import result", () => {
     target.free();
   }
 });
+
+it("accepts ArrayBuffer inputs and sparse array holes in import, importBatch, and importBatchDetailed", () => {
+  const src = new LoroDoc();
+  src.setPeerId("601");
+  src.getText("text").insert(0, "hello from ArrayBuffer");
+  src.commit();
+  const snapBytes = src.export({ mode: "snapshot" });
+  const snapBuffer = snapBytes.buffer.slice(snapBytes.byteOffset, snapBytes.byteOffset + snapBytes.byteLength);
+  src.free();
+
+  const d1 = new LoroDoc();
+  try {
+    d1.import(snapBuffer as unknown as Uint8Array);
+    expect(d1.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d1.free();
+  }
+
+  const d2 = new LoroDoc();
+  try {
+    const status = d2.importBatch([snapBuffer as unknown as Uint8Array]);
+    expect(status.success.get("601")).toEqual({ start: 0, end: 22 });
+    expect(d2.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d2.free();
+  }
+
+  const d3 = new LoroDoc();
+  try {
+    const sparseBatch = new Array<Uint8Array>(2);
+    sparseBatch[0] = snapBuffer as unknown as Uint8Array;
+    // Leave index 1 as a sparse hole (`undefined`) -> normalized to an empty
+    // 0-byte blob (failing only that entry rather than throwing a TypeError).
+    const detail = d3.importBatchDetailed(sparseBatch);
+    expect(detail.rollbackError).toBeNull();
+    expect(detail.blobs[0].type).toBe("imported");
+    expect(detail.blobs[1].type).toBe("failed");
+    expect(d3.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d3.free();
+  }
+});

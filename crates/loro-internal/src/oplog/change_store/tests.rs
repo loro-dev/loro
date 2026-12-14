@@ -776,7 +776,8 @@ fn streamed_index_matches_history_order_and_keeps_only_resident_changes() {
     let mut indexed = Vec::new();
     store.visit_all_changes_cold(&mut |c| indexed.push((c.id, c.ctr_end())));
     assert_eq!(before, store.inner.lock().mem_parsed_kv.len());
-    assert!(store.may_have_unparsed_bodies());
+    // A clean full cold pass verifies all bodies without pinning cold blocks.
+    assert!(!store.may_have_unparsed_bodies());
     let mut expected = Vec::new();
     store.visit_all_changes(&mut |c| expected.push((c.id, c.ctr_end())));
     assert_eq!(indexed, expected);
@@ -899,9 +900,20 @@ fn legacy_block_iteration_skips_only_the_broken_block() {
 
 #[test]
 fn body_validation_stays_lazy_after_header_reads_and_can_be_reset_by_rollback() {
-    let (store, end, _) = kv_only_store_and_next_change();
+    let (store, _end, _) = kv_only_store_and_next_change();
     assert!(store.may_have_unparsed_bodies());
     assert!(store.get_dag_nodes_that_contains(ID::new(1, 0)).is_some());
+    assert!(store.may_have_unparsed_bodies());
+    let arena = store.arena.checkpoint_for_rollback();
+    store.visit_all_changes_cold(&mut |_| {});
+    assert!(!store.may_have_unparsed_bodies());
+    let post_cold = store.arena.checkpoint_for_rollback();
+    store.rollback_arena(post_cold);
+    assert!(!store.may_have_unparsed_bodies());
+    store.rollback_arena(arena);
+    assert!(store.may_have_unparsed_bodies());
+
+    let (store, end, _) = kv_only_store_and_next_change();
     assert!(store.may_have_unparsed_bodies());
     let arena = store.arena.checkpoint_for_rollback();
     store.visit_all_changes(&mut |_| {});

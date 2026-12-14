@@ -935,7 +935,7 @@ impl Transaction {
         {
             return Ok(());
         }
-        let _txn_guard = doc.txn.can_lock_in_this_thread().then(|| doc.txn.lock());
+        let _txn_guard = doc.txn.lock();
         let uncommitted = self.estimated_uncommitted_bytes();
         doc.enforce_memory_watermarks_with_txn_bytes(uncommitted, false);
         if let Err(budget_err) =
@@ -943,13 +943,14 @@ impl Transaction {
         {
             if let Some(scope) = self.budget_base_scope.take() {
                 self.finished = true;
-                doc.rollback_transaction_scope(self, scope)?;
+                let rollback_res = doc.rollback_transaction_scope(self, scope);
                 let mut state = doc.state.lock();
                 state.abort_txn();
                 state.clear_local_rollback_stack();
                 drop(state);
                 doc.cleanup_rollback_transient_caches(&budget_err);
                 doc.refresh_cached_doc_bytes_unlocked();
+                rollback_res?;
                 return Err(budget_err);
             }
         }
@@ -1637,12 +1638,10 @@ impl Drop for Transaction {
     )]
     fn drop(&mut self) {
         if !self.finished {
-            // Respect configured memory budgets on drop too: an over-budget
-            // manual transaction rolls back cleanly instead of committing past
-            // the hard limit.
-            if self.enforce_budget_before_commit().is_err() {
-                return;
-            }
+            // `Drop` is infallible (like `LoroDoc::commit`), so only explicit
+            // `Transaction::commit()` rejects and rolls back over-budget edits;
+            // dropping an unfinished transaction commits instead of silently
+            // discarding local writes.
             let mut panic = DeferredPanic::default();
             let ans = self._commit(&mut panic, false);
             // Raising it while already unwinding would abort the process.
@@ -2439,5 +2438,66 @@ mod tests {
         .is_err();
         assert!(panicked);
         assert!(txn.purging_containers.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn commit_budget_rollback_acquires_doc_txn_lock_even_in_release() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let doc = LoroDoc::new();
+        doc.set_memory_budget(crate::MemoryBudget::new().with_max_doc_bytes(8 * 1024));
+        let text = doc.get_text("text");
+        let mut txn = doc.txn().unwrap();
+        text.insert_with_txn(&mut txn, 0, &"x".repeat(16 * 1024), PosType::Unicode)
+            .unwrap();
+
+        let guard = doc.txn.lock();
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let finished_bg = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::SeqCst);
+            let res = txn.commit();
+            finished_bg.store(true, Ordering::SeqCst);
+            res
+        });
+
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "Transaction::commit() must acquire doc.txn lock before rolling back an over-budget txn"
+        );
+        drop(guard);
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("over-budget manual transaction commit must fail");
+        assert!(err.is_memory_limit_exceeded(), "unexpected error: {err:?}");
+        assert_eq!(text.to_string(), "");
+        assert!(!doc.app_state().lock().is_in_txn());
+    }
+
+    #[test]
+    fn dropping_uncommitted_over_budget_txn_does_not_silently_discard_edits() {
+        let doc = LoroDoc::new();
+        doc.set_memory_budget(crate::MemoryBudget::new().with_max_doc_bytes(8 * 1024));
+        let text = doc.get_text("text");
+        {
+            let mut txn = doc.txn().unwrap();
+            text.insert_with_txn(&mut txn, 0, &"y".repeat(16 * 1024), PosType::Unicode)
+                .unwrap();
+        }
+        assert_eq!(text.to_string().len(), 16 * 1024);
+        assert!(!doc.app_state().lock().is_in_txn());
     }
 }

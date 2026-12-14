@@ -148,7 +148,14 @@ impl ChangeStore {
         for block in inner.mem_parsed_kv.values_mut() {
             dropped_body |= block.downgrade_parsed_if(|extent| !arena.keeps(extent));
         }
-        inner.may_have_unparsed_bodies |= dropped_body;
+        if dropped_body
+            || matches!(
+                inner.body_verification,
+                super::BodyVerificationState::Verified { extent } if !arena.keeps(extent)
+            )
+        {
+            inner.body_verification = super::BodyVerificationState::Unverified;
+        }
         self.arena.rollback(arena);
     }
 

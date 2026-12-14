@@ -27,7 +27,7 @@ use self::block_encode::{
 use self::span_containers::SpanContainers;
 use super::AppDagNode;
 use crate::{
-    arena::{CreatorOp, SharedArena},
+    arena::{ArenaExtent, CreatorOp, SharedArena},
     change::{Change, Timestamp},
     encoding::encode_single_change_fast_update,
     estimated_size::EstimatedSize,
@@ -184,6 +184,38 @@ pub(super) fn decode_block_key(key: &[u8]) -> Option<ID> {
     (key.len() == 12).then(|| ID::from_bytes(key))
 }
 
+/// Tracks whether every persisted block body in `external_kv` has been parsed
+/// and verified without error, together with the `ArenaExtent` at which those
+/// container/parent registrations were present.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BodyVerificationState {
+    /// At least one cold KV block has not been parsed/verified (or a rollback
+    /// dropped registrations from when it was verified).
+    Unverified,
+    /// Every block in `external_kv` + `mem_parsed_kv` parsed cleanly at `extent`.
+    /// Any `rollback_arena` whose checkpoint does not keep `extent` resets this
+    /// back to `Unverified`.
+    Verified { extent: ArenaExtent },
+}
+
+impl BodyVerificationState {
+    #[inline]
+    pub(super) fn from_non_empty_kv(non_empty: bool) -> Self {
+        if non_empty {
+            Self::Unverified
+        } else {
+            Self::Verified {
+                extent: ArenaExtent::default(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn may_have_unparsed(&self) -> bool {
+        matches!(self, Self::Unverified)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ChangeStoreInner {
     /// The start version vector of the first block for each peer (for shallow history).
@@ -199,7 +231,7 @@ pub(super) struct ChangeStoreInner {
     /// `external_vv` must stay frozen until the scope commits or rolls back.
     pub(super) active_rollback: bool,
     /// Conservative until a full history walk: headers do not validate block bodies.
-    pub(super) may_have_unparsed_bodies: bool,
+    pub(super) body_verification: BodyVerificationState,
     /// Allocated only once metadata has been written or imported.
     flushed_meta: Option<Box<FlushedMeta>>,
     scans: Option<Box<SpanContainers>>,
@@ -378,7 +410,7 @@ fn with_block_or_kv<R>(
         if inner.retired {
             return on_miss();
         }
-        let may_have_unparsed = inner.may_have_unparsed_bodies;
+        let may_have_unparsed = inner.body_verification.may_have_unparsed();
         if let Some((block_id, block)) = inner.block_containing_mut(id) {
             return on_cached(block_id, block, may_have_unparsed);
         }
@@ -391,7 +423,7 @@ fn with_block_or_kv<R>(
     if inner.retired {
         return on_miss();
     }
-    let may_have_unparsed = inner.may_have_unparsed_bodies;
+    let may_have_unparsed = inner.body_verification.may_have_unparsed();
     if let Some((block_id, block)) = inner.block_containing_mut(id) {
         return on_cached(block_id, block, may_have_unparsed);
     }
@@ -414,7 +446,7 @@ pub(super) fn visit_cold_span_blocks_locked(
     if inner.retired || span.counter.start >= span.counter.end {
         return Ok(());
     }
-    let may_have_unparsed = inner.may_have_unparsed_bodies;
+    let may_have_unparsed = inner.body_verification.may_have_unparsed();
     let require_contiguous = inner.start_vv.is_empty();
     let mut cached = inner.overlapping_blocks(span).peekable();
 
@@ -534,7 +566,7 @@ impl ChangeStore {
                 mem_parsed_kv: OrderedMap::new(),
                 retired: false,
                 active_rollback: false,
-                may_have_unparsed_bodies: false,
+                body_verification: BodyVerificationState::from_non_empty_kv(false),
                 flushed_meta: None,
                 scans: None,
             })),
@@ -754,7 +786,7 @@ impl ChangeStore {
 
         {
             let mut inner = self.inner.lock();
-            inner.may_have_unparsed_bodies = !vv.is_empty();
+            inner.body_verification = BodyVerificationState::from_non_empty_kv(!vv.is_empty());
             inner.flushed_meta = Some(Box::new(FlushedMeta {
                 vv: has_vv_key.then(|| vv.clone()),
                 frontiers: has_fr_key.then(|| frontiers.clone()),
@@ -1133,13 +1165,20 @@ impl ChangeStore {
     /// Whether diff calculation may still encounter an unvalidated snapshot body.
     /// Loading all DAG headers cannot clear this; only a successful full body walk can.
     pub(crate) fn may_have_unparsed_bodies(&self) -> bool {
-        self.inner.lock().may_have_unparsed_bodies
+        self.inner.lock().body_verification.may_have_unparsed()
     }
 
     /// Stream every change in ID order without pinning cold KV blocks in
-    /// `mem_parsed_kv` or clearing `may_have_unparsed_bodies`.
+    /// `mem_parsed_kv`. If every block parses cleanly, marks all persisted
+    /// bodies verified at the current `ArenaExtent` (so a subsequent rollback
+    /// to an earlier checkpoint resets verification conservatively).
     pub(crate) fn visit_all_changes_cold(&self, f: &mut dyn FnMut(&Change)) {
-        self.visit_history_blocks(|id, block| {
+        let kv = self.external_kv.lock();
+        let mut inner = self.inner.lock();
+        if inner.retired {
+            return;
+        }
+        Self::visit_history_blocks_locked(&**kv, &inner, &self.parse_failures, |id, block| {
             if let Err(e) = block.with_parsed_changes(&self.arena, |changes| {
                 for change in changes {
                     f(change);
@@ -1148,6 +1187,11 @@ impl ChangeStore {
                 let _ = self.record_parse_err(id, &e);
             }
         });
+        if self.corrupt_block_error().is_ok() {
+            inner.body_verification = BodyVerificationState::Verified {
+                extent: self.arena.extent(),
+            };
+        }
     }
 
     /// Merge `external_kv` and `mem_parsed_kv` in ID order. Resident blocks
@@ -1156,12 +1200,21 @@ impl ChangeStore {
     /// # Locking
     /// Callbacks run under both `external_kv` and `inner` locks and must not
     /// re-enter `self`.
-    fn visit_history_blocks(&self, mut visit: impl FnMut(ID, &ChangesBlock)) {
+    fn visit_history_blocks(&self, visit: impl FnMut(ID, &ChangesBlock)) {
         let kv = self.external_kv.lock();
         let inner = self.inner.lock();
         if inner.retired {
             return;
         }
+        Self::visit_history_blocks_locked(&**kv, &inner, &self.parse_failures, visit);
+    }
+
+    fn visit_history_blocks_locked(
+        kv: &dyn KvStore,
+        inner: &ChangeStoreInner,
+        parse_failures: &ParseFailures,
+        mut visit: impl FnMut(ID, &ChangesBlock),
+    ) {
         let mut cached = inner.mem_parsed_kv.iter().peekable();
         for (key, data) in kv.scan(Bound::Unbounded, Bound::Unbounded) {
             let Some(id) = decode_block_key(&key) else {
@@ -1176,15 +1229,13 @@ impl ChangeStore {
             match ChangesBlock::from_bytes(data) {
                 Ok(block) => visit(id, &block),
                 Err(e) => {
-                    let _ = self.record_parse_err(id, &e);
+                    parse_failures.record(id, &e);
                 }
             }
         }
         for (&id, block) in cached {
             visit(id, block);
         }
-        // Leave `may_have_unparsed_bodies` conservative: a rollback may remove
-        // arena registrations without finding a cached block.
     }
 
     /// Stream all changes overlapping `span` without inserting cold blocks into
@@ -1228,7 +1279,9 @@ impl ChangeStore {
             }
         }
         if self.corrupt_block_error().is_ok() {
-            inner.may_have_unparsed_bodies = false;
+            inner.body_verification = BodyVerificationState::Verified {
+                extent: self.arena.extent(),
+            };
         }
     }
 
@@ -1527,7 +1580,7 @@ impl ChangeStore {
                 if !block.contains(id) {
                     return None;
                 }
-                skip_end(&block, inner.may_have_unparsed_bodies)
+                skip_end(&block, inner.body_verification.may_have_unparsed())
             },
             || None,
         )
@@ -1596,7 +1649,7 @@ impl ChangeStore {
                 mem_parsed_kv: OrderedMap::new(),
                 retired: false,
                 active_rollback: false,
-                may_have_unparsed_bodies: !vv.is_empty(),
+                body_verification: BodyVerificationState::from_non_empty_kv(!vv.is_empty()),
                 flushed_meta: inner.flushed_meta.clone(),
                 scans: None,
             })),

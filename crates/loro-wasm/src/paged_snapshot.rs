@@ -49,7 +49,7 @@ export function snapshotRead(buffer, offset, length, memory, dest) {
   copy(new U8(linearBuffer(memory), dest, length), new U8(buffer, offset, length));
 }
 export function snapshotNormalizeView(input) {
-  const view = tag(input) === 'Uint8Array' ? input : U8.from(input);
+  const view = tag(input) === 'Uint8Array' ? input : new U8(input);
   const n = length(view);
   if (n > 0xffffffff) throw new RangeError('input exceeds 32-bit offset range');
   return view;
