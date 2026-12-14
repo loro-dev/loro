@@ -8,6 +8,16 @@ use loro_internal::{
     IdSpan, LoroDoc, LoroValue, Subscription, TreeParentId, VersionVector,
 };
 
+fn subscribe_local_updates(doc: &LoroDoc) -> (Arc<Mutex<Vec<Vec<u8>>>>, Subscription) {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let inbox = updates.clone();
+    let sub = doc.subscribe_local_update(Box::new(move |bytes| {
+        inbox.lock().unwrap().push(bytes.clone());
+        true
+    }));
+    (updates, sub)
+}
+
 fn check_update(
     source: &LoroDoc,
     replica: &LoroDoc,
@@ -64,12 +74,7 @@ fn local_update_matches_range_export_for_small_mixed_changes() {
         replica.import(&update).unwrap();
     }
 
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let inbox = updates.clone();
-    let _sub = source.subscribe_local_update(Box::new(move |bytes| {
-        inbox.lock().unwrap().push(bytes.clone());
-        true
-    }));
+    let (updates, _sub) = subscribe_local_updates(&source);
     let text = source.get_text("text");
     let list = source.get_list("list");
     let movable = source.get_movable_list("movable");
@@ -201,12 +206,7 @@ fn backward_deletes_keep_the_stored_direction_when_commits_merge() {
     let doc = LoroDoc::new_auto_commit();
     let replica = LoroDoc::new_auto_commit();
     let text = doc.get_text("text");
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let inbox = updates.clone();
-    let _subscription = doc.subscribe_local_update(Box::new(move |bytes| {
-        inbox.lock().unwrap().push(bytes.clone());
-        true
-    }));
+    let (updates, _subscription) = subscribe_local_updates(&doc);
 
     let before = doc.oplog_vv();
     text.insert_utf16(0, "abc😀").unwrap();
@@ -224,12 +224,7 @@ fn backward_deletes_keep_the_stored_direction_when_commits_merge() {
 fn singleton_lengths_cross_block_key_and_message_prefix_boundaries() {
     let doc = LoroDoc::new_auto_commit();
     let replica = LoroDoc::new_auto_commit();
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let inbox = updates.clone();
-    let _subscription = doc.subscribe_local_update(Box::new(move |bytes| {
-        inbox.lock().unwrap().push(bytes.clone());
-        true
-    }));
+    let (updates, _subscription) = subscribe_local_updates(&doc);
 
     // Include a block whose payload fits in one or two bytes of length
     // but whose metadata pushes the complete block over the next boundary.
@@ -256,12 +251,7 @@ fn singleton_columns_match_range_export_across_container_ops() {
     let doc = LoroDoc::new_auto_commit();
     let replica = LoroDoc::new_auto_commit();
     doc.set_peer_id(u64::MAX - 1).unwrap();
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let inbox = updates.clone();
-    let _subscription = doc.subscribe_local_update(Box::new(move |bytes| {
-        inbox.lock().unwrap().push(bytes.clone());
-        true
-    }));
+    let (updates, _subscription) = subscribe_local_updates(&doc);
     let text = doc.get_text("text");
     let list = doc.get_list("list");
     let movable = doc.get_movable_list("movable");

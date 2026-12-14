@@ -806,21 +806,23 @@ fn hot_container_anti_thrashing_preserves_data_and_reclaim_memory_still_demotes_
     let shadow = common::from_snapshot(&doc);
 
     // First drop everything with hard reclaim, then load only `hot` to measure
-    // the warm single-container baseline (excluding transient block cache).
+    // the warm single-container baseline (excluding Stage 1 reclaimable caches).
     let _ = doc.reclaim_memory();
     assert_eq!(doc.memory_stats().state_bytes, 0);
 
     hot.insert(0, "w").unwrap();
     doc.commit();
     let stats_warm = doc.memory_stats();
-    let base_no_block_cache = stats_warm.total_bytes - stats_warm.block_cache_bytes;
+    let base_post_stage1 = stats_warm
+        .total_bytes
+        .saturating_sub(stats_warm.block_cache_bytes + stats_warm.change_cache_bytes);
     assert!(stats_warm.state_bytes > 0);
 
     // Trigger one soft watermark sweep so `hot` is evicted softly into `recently_demoted`.
     doc.set_memory_budget(MemoryBudget {
         max_doc_bytes: Some(8 * 1024 * 1024),
-        high_watermark_bytes: Some(base_no_block_cache.saturating_sub(4 * 1024)),
-        target_watermark_bytes: Some(base_no_block_cache / 2),
+        high_watermark_bytes: Some(base_post_stage1.saturating_sub(stats_warm.state_bytes / 2)),
+        target_watermark_bytes: Some(base_post_stage1.saturating_sub(stats_warm.state_bytes)),
         ..Default::default()
     });
     assert_eq!(

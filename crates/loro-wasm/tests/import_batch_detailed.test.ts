@@ -160,23 +160,74 @@ it.each([false, true])("imports typed-array views without changing their backing
   expect(view).toEqual(bytes);
 });
 
-it.each([1, 2])("copies each small detailed-batch blob into WASM only once (count=%s)", (count) => {
+it.each([1, 2])("reads each small detailed-batch entry once via captured intrinsics (count=%s)", (count) => {
   const blobs = [update(301, (doc) => doc.getMap("m").set("a", 1)), update(302, (doc) => doc.getMap("m").set("b", 2))];
-  const batch = blobs.slice(0, count);
-  const lengths = new Set(batch.map((b) => b.length));
+  const rawBatch = blobs.slice(0, count);
+  let reads = 0;
+  const batch: Uint8Array[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    Object.defineProperty(batch, i, {
+      enumerable: true,
+      get() {
+        reads++;
+        return rawBatch[i];
+      },
+    });
+  }
+  const lengths = new Set(rawBatch.map((b) => b.length));
   const original = Uint8Array.prototype.set;
-  let copies = 0;
+  let prototypeSetCalls = 0;
   const spy = vi.spyOn(Uint8Array.prototype, "set").mockImplementation(function (this: Uint8Array, source, offset) {
-    if (source instanceof Uint8Array && lengths.has(source.length)) copies++;
+    if (source instanceof Uint8Array && lengths.has(source.length)) prototypeSetCalls++;
     original.call(this, source, offset);
   });
   const doc = new LoroDoc();
   try {
     const result = doc.importBatchDetailed(batch);
-    expect(result.blobs.map((b) => b.type)).toEqual(batch.map(() => "imported"));
-    expect(copies).toBe(count);
-  } finally { spy.mockRestore(); }
-  expect(doc.getMap("m").toJSON()).toEqual(count === 1 ? { a: 1 } : { a: 1, b: 2 });
+    expect(result.blobs.map((b) => b.type)).toEqual(rawBatch.map(() => "imported"));
+    expect(reads).toBe(count);
+    // Copying into WASM uses captured intrinsics so user-patched prototypes cannot re-enter under locks.
+    expect(prototypeSetCalls).toBe(0);
+    expect(doc.getMap("m").toJSON()).toEqual(count === 1 ? { a: 1 } : { a: 1, b: 2 });
+  } finally {
+    spy.mockRestore();
+    doc.free();
+  }
+});
+
+it("normalizes streaming batches up front without re-indexing or running prototype setters under locks", () => {
+  const large = update(311, (doc) => doc.getMap("m").set("data", new Uint8Array(270_000)));
+  const small = update(312, (doc) => doc.getMap("m").set("tail", 1));
+  const rawBatch = [large, small];
+  const lengths = new Set(rawBatch.map((b) => b.length));
+  let reads = 0;
+  const batch: Uint8Array[] = new Array(rawBatch.length);
+  for (let i = 0; i < rawBatch.length; i++) {
+    Object.defineProperty(batch, i, {
+      enumerable: true,
+      get() {
+        reads++;
+        return rawBatch[i];
+      },
+    });
+  }
+  const original = Uint8Array.prototype.set;
+  let prototypeSetCalls = 0;
+  const spy = vi.spyOn(Uint8Array.prototype, "set").mockImplementation(function (this: Uint8Array, source, offset) {
+    if (source instanceof Uint8Array && lengths.has(source.length)) prototypeSetCalls++;
+    original.call(this, source, offset);
+  });
+  const doc = new LoroDoc();
+  try {
+    const result = doc.importBatchDetailed(batch);
+    expect(result.blobs.map((b) => b.type)).toEqual(["imported", "imported"]);
+    expect(reads).toBe(rawBatch.length);
+    expect(prototypeSetCalls).toBe(0);
+    expect(doc.getMap("m").get("tail")).toBe(1);
+  } finally {
+    spy.mockRestore();
+    doc.free();
+  }
 });
 
 it("preserves per-blob preflight failures in single and small detailed batches", () => {
@@ -244,5 +295,47 @@ it("preserves distinct 64-bit peer IDs in a multi-peer import result", () => {
     expect(pending).toBeNull();
   } finally {
     target.free();
+  }
+});
+
+it("accepts ArrayBuffer inputs and sparse array holes in import, importBatch, and importBatchDetailed", () => {
+  const src = new LoroDoc();
+  src.setPeerId("601");
+  src.getText("text").insert(0, "hello from ArrayBuffer");
+  src.commit();
+  const snapBytes = src.export({ mode: "snapshot" });
+  const snapBuffer = snapBytes.buffer.slice(snapBytes.byteOffset, snapBytes.byteOffset + snapBytes.byteLength);
+  src.free();
+
+  const d1 = new LoroDoc();
+  try {
+    d1.import(snapBuffer as unknown as Uint8Array);
+    expect(d1.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d1.free();
+  }
+
+  const d2 = new LoroDoc();
+  try {
+    const status = d2.importBatch([snapBuffer as unknown as Uint8Array]);
+    expect(status.success.get("601")).toEqual({ start: 0, end: 22 });
+    expect(d2.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d2.free();
+  }
+
+  const d3 = new LoroDoc();
+  try {
+    const sparseBatch = new Array<Uint8Array>(2);
+    sparseBatch[0] = snapBuffer as unknown as Uint8Array;
+    // Leave index 1 as a sparse hole (`undefined`) -> normalized to an empty
+    // 0-byte blob (failing only that entry rather than throwing a TypeError).
+    const detail = d3.importBatchDetailed(sparseBatch);
+    expect(detail.rollbackError).toBeNull();
+    expect(detail.blobs[0].type).toBe("imported");
+    expect(detail.blobs[1].type).toBe("failed");
+    expect(d3.getText("text").toString()).toBe("hello from ArrayBuffer");
+  } finally {
+    d3.free();
   }
 });

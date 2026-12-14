@@ -11,9 +11,6 @@ use super::{
     ScalarRef,
 };
 
-const FRAME_IS_ARRAY: u8 = 0x01;
-const FRAME_HAS_ITEM: u8 = 0x02;
-
 /// Cap the transient UTF-8 JSON staging buffer when a global memory budget is active
 /// so a read-only `toJSON()` cannot grow WASM linear memory past the configured limit
 /// before falling back to the streaming object builder.
@@ -38,14 +35,20 @@ fn json_fast_path_byte_cap() -> usize {
     cap
 }
 
+/// Signifies that the budgeted UTF-8 JSON fast path must yield to the JS object builder
+/// (byte cap reached, binary payload, or non-finite float).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BudgetFallback;
+
+#[derive(Debug)]
 pub(super) enum JsonStreamErr {
     Fallback,
     Loro(LoroError),
 }
 
-impl From<()> for JsonStreamErr {
+impl From<BudgetFallback> for JsonStreamErr {
     #[inline]
-    fn from((): ()) -> Self {
+    fn from(_: BudgetFallback) -> Self {
         JsonStreamErr::Fallback
     }
 }
@@ -56,18 +59,24 @@ impl From<LoroError> for JsonStreamErr {
     }
 }
 
+#[derive(Clone, Copy)]
+enum JsonFrame {
+    Array { has_item: bool },
+    Map { has_item: bool },
+}
+
 /// Memory-budgeted UTF-8 JSON streaming sink. Every write checks capacity against
-/// `max` before growing `out`, returning `JsonStreamErr::Fallback` cleanly rather
+/// `max` before growing `out`, returning [`BudgetFallback`] cleanly rather
 /// than growing WASM linear memory past the configured global limit.
 pub(super) struct BudgetedJsonSink {
     out: Vec<u8>,
-    max: usize,
-    frames: Vec<u8>,
+    max: Option<usize>,
+    frames: Vec<JsonFrame>,
 }
 
 impl BudgetedJsonSink {
     #[inline]
-    fn new(initial_cap: usize, max: usize) -> Self {
+    fn new(initial_cap: usize, max: Option<usize>) -> Self {
         Self {
             out: Vec::with_capacity(initial_cap),
             max,
@@ -77,54 +86,61 @@ impl BudgetedJsonSink {
 
     #[inline]
     fn into_string(self) -> Result<String, LoroError> {
+        debug_assert!(self.frames.is_empty());
         String::from_utf8(self.out)
             .map_err(|_| LoroError::DecodeError("invalid UTF-8 in toJSON".into()))
     }
 
     #[inline]
-    fn check_min_bytes(&self, min_bytes: usize) -> Result<(), ()> {
-        if self.max != usize::MAX && min_bytes > self.max.saturating_sub(self.out.len()) {
-            return Err(());
+    fn check_min_bytes(&self, min_bytes: usize) -> Result<(), BudgetFallback> {
+        if let Some(max) = self.max {
+            if min_bytes > max.saturating_sub(self.out.len()) {
+                return Err(BudgetFallback);
+            }
         }
         Ok(())
     }
 
     #[inline]
-    fn reserve(&mut self, extra: usize) -> Result<(), ()> {
-        let needed = self.out.len().checked_add(extra).ok_or(())?;
-        if needed > self.max {
-            return Err(());
-        }
-        if self.out.capacity() < needed {
-            let target = self
-                .out
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(self.max);
-            self.out.reserve_exact(target - self.out.len());
+    fn reserve(&mut self, extra: usize) -> Result<(), BudgetFallback> {
+        let needed = self.out.len().checked_add(extra).ok_or(BudgetFallback)?;
+        if let Some(max) = self.max {
+            if needed > max {
+                return Err(BudgetFallback);
+            }
+            if self.out.capacity() < needed {
+                let target = self.out.capacity().saturating_mul(2).max(needed).min(max);
+                self.out.reserve_exact(target - self.out.len());
+            }
+        } else if self.out.capacity() < needed {
+            self.out.reserve(extra);
         }
         Ok(())
     }
 
     #[inline]
-    fn push_byte(&mut self, b: u8) -> Result<(), ()> {
+    fn push_byte(&mut self, b: u8) -> Result<(), BudgetFallback> {
         self.reserve(1)?;
         self.out.push(b);
         Ok(())
     }
 
     #[inline]
-    fn extend_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
+    fn extend_bytes(&mut self, bytes: &[u8]) -> Result<(), BudgetFallback> {
         self.reserve(bytes.len())?;
         self.out.extend_from_slice(bytes);
         Ok(())
     }
 
     #[inline]
-    fn write_str(&mut self, s: &str) -> Result<(), ()> {
+    fn extend_bytes_unit(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        self.extend_bytes(bytes).map_err(|_| ())
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) -> Result<(), BudgetFallback> {
         let bytes = s.as_bytes();
-        let min_len = bytes.len().checked_add(2).ok_or(())?;
+        let min_len = bytes.len().checked_add(2).ok_or(BudgetFallback)?;
         self.check_min_bytes(min_len)?;
         if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
             self.reserve(min_len)?;
@@ -133,69 +149,87 @@ impl BudgetedJsonSink {
             self.out.push(b'"');
             Ok(())
         } else {
-            crate::json_write::write_json_str(s, &mut |chunk| self.extend_bytes(chunk))
+            crate::json_write::write_json_str(s, &mut |chunk| self.extend_bytes_unit(chunk))
+                .map_err(|()| BudgetFallback)
         }
     }
 
     #[inline]
-    fn write_i64(&mut self, v: i64) -> Result<(), ()> {
-        crate::json_write::write_json_i64(v, &mut |chunk| self.extend_bytes(chunk))
-    }
-
-    #[inline]
-    fn write_scalar_ref(&mut self, value: ScalarRef<'_>) -> Result<(), ()> {
+    fn write_scalar_ref(&mut self, value: ScalarRef<'_>) -> Result<(), BudgetFallback> {
         match value {
             ScalarRef::Null => self.extend_bytes(b"null"),
             ScalarRef::Bool(true) => self.extend_bytes(b"true"),
             ScalarRef::Bool(false) => self.extend_bytes(b"false"),
-            ScalarRef::I64(i) => self.write_i64(i),
+            ScalarRef::I64(i) => {
+                crate::json_write::write_json_i64(i, &mut |chunk| self.extend_bytes_unit(chunk))
+                    .map_err(|()| BudgetFallback)
+            }
             ScalarRef::F64(f) => {
-                crate::json_write::write_json_f64(f, &mut |chunk| self.extend_bytes(chunk))
+                crate::json_write::write_json_f64(f, &mut |chunk| self.extend_bytes_unit(chunk))
+                    .map_err(|()| BudgetFallback)
             }
             ScalarRef::Str(s) => self.write_str(s),
             ScalarRef::Container(id) => self.write_str(&id.to_string()),
-            ScalarRef::Binary(_) => Err(()),
+            ScalarRef::Binary(_) => Err(BudgetFallback),
         }
     }
 
     #[inline]
-    fn before_value(&mut self) -> Result<(), JsonStreamErr> {
-        if let Some(top) = self.frames.last_mut() {
-            if *top & FRAME_IS_ARRAY != 0 {
-                let need_comma = *top & FRAME_HAS_ITEM != 0;
-                *top |= FRAME_HAS_ITEM;
-                if need_comma {
-                    self.push_byte(b',')?;
-                }
+    fn before_value(&mut self) -> Result<(), BudgetFallback> {
+        if let Some(JsonFrame::Array { has_item }) = self.frames.last_mut() {
+            let need_comma = *has_item;
+            *has_item = true;
+            if need_comma {
+                self.push_byte(b',')?;
             }
         }
         Ok(())
+    }
+
+    /// Estimate bytes required for a hashbrown table allocation of `cap` entries
+    /// (tripled when doubling capacity during a rehash).
+    #[inline]
+    pub(super) fn hash_table_bytes<K, V>(cap: usize, doubling: bool) -> usize {
+        cap.saturating_mul(std::mem::size_of::<(K, V)>() + 2)
+            .saturating_mul(if doubling { 3 } else { 1 })
     }
 }
 
 impl BudgetedJsonSink {
     #[inline]
-    pub(super) fn start(&mut self, is_map: bool, len: usize) -> Result<(), JsonStreamErr> {
+    pub(super) fn start(&mut self, is_map: bool, len: usize) -> Result<(), BudgetFallback> {
         self.before_value()?;
         self.check_min_bytes(len.saturating_mul(if is_map { 5 } else { 2 }))?;
         self.push_byte(if is_map { b'{' } else { b'[' })?;
         self.check_frames(self.frames.len())?;
-        self.frames.push(if is_map { 0 } else { FRAME_IS_ARRAY });
+        self.frames.push(if is_map {
+            JsonFrame::Map { has_item: false }
+        } else {
+            JsonFrame::Array { has_item: false }
+        });
         Ok(())
     }
 
     #[inline]
-    pub(super) fn end(&mut self, is_map: bool) -> Result<(), JsonStreamErr> {
-        self.frames.pop();
+    pub(super) fn end(&mut self, is_map: bool) -> Result<(), BudgetFallback> {
+        let popped = self.frames.pop();
+        debug_assert!(matches!(
+            (is_map, popped),
+            (true, Some(JsonFrame::Map { .. })) | (false, Some(JsonFrame::Array { .. }))
+        ));
         self.push_byte(if is_map { b'}' } else { b']' })?;
         Ok(())
     }
 
     #[inline]
-    pub(super) fn key(&mut self, key: &str) -> Result<(), JsonStreamErr> {
+    pub(super) fn key(&mut self, key: &str) -> Result<(), BudgetFallback> {
         if let Some(top) = self.frames.last_mut() {
-            let need_comma = *top & FRAME_HAS_ITEM != 0;
-            *top |= FRAME_HAS_ITEM;
+            let JsonFrame::Map { has_item } = top else {
+                debug_assert!(false, "BudgetedJsonSink::key called inside array");
+                return Err(BudgetFallback);
+            };
+            let need_comma = *has_item;
+            *has_item = true;
             if need_comma {
                 self.push_byte(b',')?;
             }
@@ -206,37 +240,36 @@ impl BudgetedJsonSink {
     }
 
     #[inline]
-    pub(super) fn scalar(&mut self, value: ScalarRef<'_>) -> Result<(), JsonStreamErr> {
+    pub(super) fn scalar(&mut self, value: ScalarRef<'_>) -> Result<(), BudgetFallback> {
         self.before_value()?;
-        self.write_scalar_ref(value)?;
-        Ok(())
+        self.write_scalar_ref(value)
     }
 
     #[inline]
-    pub(super) fn refresh_cap(&mut self) -> Result<(), JsonStreamErr> {
-        if self.max != usize::MAX {
-            self.max = self.max.min(json_fast_path_byte_cap());
-            if self.out.capacity() > self.max {
-                return Err(JsonStreamErr::Fallback);
+    pub(super) fn refresh_cap(&mut self) -> Result<(), BudgetFallback> {
+        if let Some(max) = &mut self.max {
+            *max = (*max).min(json_fast_path_byte_cap());
+            if self.out.capacity() > *max {
+                return Err(BudgetFallback);
             }
         }
         Ok(())
     }
 
     #[inline]
-    pub(super) fn check_frames(&self, frames_bytes: usize) -> Result<(), JsonStreamErr> {
-        if self.max != usize::MAX && frames_bytes > self.max {
-            return Err(JsonStreamErr::Fallback);
+    pub(super) fn check_frames(&self, frames_bytes: usize) -> Result<(), BudgetFallback> {
+        if self.max.is_some_and(|max| frames_bytes > max) {
+            return Err(BudgetFallback);
         }
         Ok(())
     }
 
     #[inline]
-    pub(super) fn check_worklist(&self, stack_cap_bytes: usize) -> Result<(), JsonStreamErr> {
-        if self.max != usize::MAX
-            && self.out.capacity().saturating_add(stack_cap_bytes) > self.max.saturating_mul(2)
-        {
-            return Err(JsonStreamErr::Fallback);
+    pub(super) fn check_worklist(&self, stack_cap_bytes: usize) -> Result<(), BudgetFallback> {
+        if self.max.is_some_and(|max| {
+            self.out.capacity().saturating_add(stack_cap_bytes) > max.saturating_mul(2)
+        }) {
+            return Err(BudgetFallback);
         }
         Ok(())
     }
@@ -248,44 +281,42 @@ impl BudgetedJsonSink {
         double_cap: bool,
         keys: impl ExactSizeIterator<Item = &'k str>,
         stack_cap_bytes: usize,
-    ) -> Result<(), JsonStreamErr> {
-        if self.max == usize::MAX {
+    ) -> Result<(), BudgetFallback> {
+        let Some(max) = self.max else {
             return Ok(());
-        }
+        };
         let map_len = keys.len();
-        let remaining_out = self.max.saturating_sub(self.out.len());
+        let remaining_out = max.saturating_sub(self.out.len());
         if map_len.saturating_mul(5) > remaining_out {
-            return Err(JsonStreamErr::Fallback);
+            return Err(BudgetFallback);
         }
-        let slot_bytes = std::mem::size_of::<(String, LoroValue)>() + 2;
-        let table_bytes = map_cap
-            .max(map_len)
-            .saturating_mul(slot_bytes)
-            .saturating_mul(if double_cap { 3 } else { 1 });
+        let table_bytes =
+            Self::hash_table_bytes::<String, LoroValue>(map_cap.max(map_len), double_cap);
         let mut est_alloc_bytes = self
             .out
             .capacity()
             .saturating_add(stack_cap_bytes)
             .saturating_add(table_bytes);
-        if est_alloc_bytes > self.max {
-            return Err(JsonStreamErr::Fallback);
+        if est_alloc_bytes > max {
+            return Err(BudgetFallback);
         }
         let mut min_json_bytes = 0usize;
         for k in keys {
             min_json_bytes = min_json_bytes.saturating_add(k.len().saturating_add(5));
             est_alloc_bytes = est_alloc_bytes.saturating_add(k.len().saturating_add(16));
-            if min_json_bytes > remaining_out || est_alloc_bytes > self.max {
-                return Err(JsonStreamErr::Fallback);
+            if min_json_bytes > remaining_out || est_alloc_bytes > max {
+                return Err(BudgetFallback);
             }
         }
         Ok(())
     }
 
-    pub(super) fn try_stream_decoded_list(
+    /// Stream an array of scalar `LoroValue`s directly into `out`, rewinding cleanly
+    /// and returning `Ok(false)` if any nested container/map/list requires the worklist.
+    fn try_stream_scalar_array(
         &mut self,
-        state: &mut DocState,
-        idx: ContainerIdx,
-    ) -> Result<bool, JsonStreamErr> {
+        for_each: impl FnOnce(&mut dyn FnMut(&LoroValue)),
+    ) -> Result<bool, BudgetFallback> {
         let mark = self.out.len();
         let prev_top = self.frames.last().copied();
         self.before_value()?;
@@ -293,7 +324,7 @@ impl BudgetedJsonSink {
         let mut first = true;
         let mut need_worklist = false;
         let mut fallback = false;
-        state.for_each_list_value(idx, |v| {
+        let mut visit = |v: &LoroValue| {
             if need_worklist || fallback {
                 return;
             }
@@ -310,9 +341,10 @@ impl BudgetedJsonSink {
                 return;
             }
             first = false;
-        });
+        };
+        for_each(&mut visit);
         if fallback {
-            return Err(JsonStreamErr::Fallback);
+            return Err(BudgetFallback);
         }
         if !need_worklist {
             self.push_byte(b']')?;
@@ -337,7 +369,6 @@ pub(super) struct LiveContainer {
 pub(super) struct LiveDocSource<'d> {
     state: &'d mut DocState,
     deep_value_key_order: bool,
-    #[cfg(feature = "low-memory")]
     visited: usize,
 }
 
@@ -356,15 +387,14 @@ impl LiveDocSource<'_> {
         cref: LiveContainer,
         sink: &mut BudgetedJsonSink,
     ) -> Result<ContainerData<'static>, JsonStreamErr> {
-        #[cfg(feature = "low-memory")]
-        {
-            self.visited += 1;
-        }
+        self.visited += 1;
         let kind = cref.id.container_type();
         if cref.shallow_preloaded.is_none()
             && matches!(kind, ContainerType::List | ContainerType::MovableList)
             && self.state.has_decoded_container_state(cref.idx)
-            && sink.try_stream_decoded_list(self.state, cref.idx)?
+            && sink.try_stream_scalar_array(|visit| {
+                self.state.for_each_list_value(cref.idx, visit);
+            })?
         {
             return Ok(ContainerData::Emitted);
         }
@@ -389,7 +419,8 @@ fn run_json_fast_path(
     if max_out_bytes < 256 {
         return Ok(None);
     }
-    let mut sink = BudgetedJsonSink::new(256, max_out_bytes);
+    let cap = (max_out_bytes != usize::MAX).then_some(max_out_bytes);
+    let mut sink = BudgetedJsonSink::new(256, cap);
     match f(&mut sink) {
         Ok(()) => Ok(Some(sink.into_string()?)),
         Err(JsonStreamErr::Fallback) => Ok(None),
@@ -400,13 +431,12 @@ fn run_json_fast_path(
 pub(super) fn try_to_json_string(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-    #[cfg(feature = "low-memory")] cache: &super::ReadCache,
-) -> Result<Option<String>, LoroError> {
-    run_json_fast_path(|sink| {
+) -> Result<Option<(String, usize)>, LoroError> {
+    let mut visited = 0;
+    let json = run_json_fast_path(|sink| {
         let mut state = doc.app_state().lock();
         let mut source = LiveDocSource {
             state: &mut state,
-            #[cfg(feature = "low-memory")]
             visited: 0,
             deep_value_key_order: container.is_some(),
         };
@@ -414,16 +444,13 @@ pub(super) fn try_to_json_string(
             let root = source.make_child_ref(id.clone());
             walk_budgeted_container(&mut source, sink, root)?;
         } else {
-            let mut visible_roots = source.state.visible_root_containers()?;
+            let visible_roots = super::sorted_visible_roots(source.state)?;
             sink.check_min_bytes(visible_roots.len().saturating_mul(5))?;
             sink.check_worklist(
                 visible_roots
                     .len()
                     .saturating_mul(std::mem::size_of::<(InternalString, LiveContainer)>()),
             )?;
-            loro_internal::loro_common::compact_sort::sort_by(&mut visible_roots, |a, b| {
-                a.0.as_str().cmp(b.0.as_str())
-            });
             let roots = visible_roots
                 .into_iter()
                 .map(|(name, idx, id, shallow_preloaded)| {
@@ -439,14 +466,60 @@ pub(super) fn try_to_json_string(
                 .collect();
             walk_budgeted_doc_roots(&mut source, sink, roots)?;
         }
-        #[cfg(feature = "low-memory")]
-        cache.observe(source.visited);
+        visited = source.visited;
         Ok(())
-    })
+    })?;
+    Ok(json.map(|s| (s, visited)))
 }
 
 pub(super) fn try_plain_value_to_json_string(value: &LoroValue) -> Option<String> {
     run_json_fast_path(|sink| walk_budgeted_plain(value, sink))
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgeted_sink_serializes_nested_values_and_escapes_strings() {
+        let mut sink = BudgetedJsonSink::new(16, Some(1024));
+        sink.start(true, 2).unwrap();
+        sink.key("msg").unwrap();
+        sink.scalar(ScalarRef::Str("a\"b\\c\n")).unwrap();
+        sink.key("arr").unwrap();
+        sink.start(false, 3).unwrap();
+        sink.scalar(ScalarRef::Null).unwrap();
+        sink.scalar(ScalarRef::Bool(true)).unwrap();
+        sink.scalar(ScalarRef::I64(-42)).unwrap();
+        sink.end(false).unwrap();
+        sink.end(true).unwrap();
+        assert_eq!(
+            sink.into_string().unwrap(),
+            r#"{"msg":"a\"b\\c\n","arr":[null,true,-42]}"#
+        );
+    }
+
+    #[test]
+    fn budgeted_sink_falls_back_on_cap_binary_and_non_finite_float() {
+        let mut small = BudgetedJsonSink::new(4, Some(8));
+        small.start(false, 1).unwrap();
+        assert!(matches!(
+            small.scalar(ScalarRef::Str("123456789")),
+            Err(BudgetFallback)
+        ));
+
+        let mut bin = BudgetedJsonSink::new(16, Some(1024));
+        assert!(matches!(
+            bin.scalar(ScalarRef::Binary(&[1, 2, 3])),
+            Err(BudgetFallback)
+        ));
+
+        let mut nan = BudgetedJsonSink::new(16, Some(1024));
+        assert!(matches!(
+            nan.scalar(ScalarRef::F64(f64::NAN)),
+            Err(BudgetFallback)
+        ));
+    }
 }

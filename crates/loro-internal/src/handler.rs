@@ -7,7 +7,7 @@ use crate::{
         richtext::{richtext_state::PosType, RichtextState, StyleKey, StyleOp, TextStyleInfoFlag},
     },
     cursor::{Cursor, Side},
-    delta::{StyleMeta, TreeExternalDiff},
+    delta::TreeExternalDiff,
     diff::{diff, diff_impl::UpdateTimeoutError, OperateProxy},
     event::{Diff, TextDiff, TextDiffItem, TextMeta},
     op::ListSlice,
@@ -806,9 +806,45 @@ pub struct TextHandler {
 }
 
 /// The operation and its event must describe the same aligned selection.
-struct MarkRange {
-    entity: Range<usize>,
-    event: Range<usize>,
+pub(crate) struct MarkRange {
+    pub(crate) entity: Range<usize>,
+    pub(crate) event: Range<usize>,
+}
+
+pub(crate) fn prepare_mark_params(
+    state: &mut RichtextState,
+    key: &InternalString,
+    value: &LoroValue,
+    start: usize,
+    end: usize,
+    pos_type: PosType,
+    is_delete: bool,
+) -> LoroResult<Option<MarkRange>> {
+    let len = state.len(pos_type);
+    if end > len {
+        return Err(out_of_bound(end, len));
+    }
+    let Range { start, end } = state.align_mark_range(start..end, pos_type);
+    let (entity_range, styles) =
+        state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
+    // `styles` is None when the range spans multiple style ranges; fall
+    // back to scanning them so redundant marks are still skipped instead
+    // of accumulating style anchors.
+    let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
+        Some(applied) => applied,
+        None => state.range_has_style_key_value(entity_range.clone(), key, value),
+    };
+    if already_applied
+        || (is_delete
+            && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
+    {
+        return Ok(None);
+    }
+    Ok(Some(MarkRange {
+        entity: entity_range,
+        event: state.index_to_event_index(start, pos_type)
+            ..state.index_to_event_index(end, pos_type),
+    }))
 }
 
 impl HandlerTrait for TextHandler {
@@ -1785,12 +1821,7 @@ macro_rules! with_richtext_or_cached_str {
             }
             MaybeDetached::Attached(a) if a.has_decoded_state() || $force_state => {
                 a.with_state(|state| {
-                    let state = state.as_richtext_state_mut().unwrap();
-                    #[cfg(feature = "low-memory")]
-                    if let Some($s) = state.try_packed() {
-                        return $state_body;
-                    }
-                    let $s = state.inner_mut();
+                    let $s = state.as_richtext_state_mut().unwrap();
                     $state_body
                 })
             }
@@ -1846,7 +1877,7 @@ impl TextHandler {
     /// if `wasm` feature is enabled, it is a UTF-16 length
     /// otherwise, it is a Unicode length
     pub fn len_event(&self) -> usize {
-        self.len(normalize_pos_type(PosType::Event))
+        self.len(PosType::Event.normalize())
     }
 
     fn len(&self, pos_type: PosType) -> usize {
@@ -1860,7 +1891,7 @@ impl TextHandler {
 
     fn validate_text_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
         with_richtext_or_cached_str!(self, false, |s| s.validate_boundary(pos, pos_type), |a| {
-            let norm = normalize_pos_type(pos_type);
+            let norm = pos_type.normalize();
             if !matches!(norm, PosType::Bytes | PosType::Utf16) {
                 return Ok(());
             }
@@ -1995,12 +2026,16 @@ impl TextHandler {
             return Ok(Vec::new());
         }
 
-        let len = self.len(pos_type);
-        if end_index > len {
-            return Err(out_of_bound(end_index, len));
+        if let MaybeDetached::Attached(a) = &self.inner {
+            if !a.has_decoded_state() {
+                let len = self.len(pos_type);
+                if end_index > len {
+                    return Err(out_of_bound(end_index, len));
+                }
+                self.validate_text_boundary(start_index, pos_type)?;
+                self.validate_text_boundary(end_index, pos_type)?;
+            }
         }
-        self.validate_text_boundary(start_index, pos_type)?;
-        self.validate_text_boundary(end_index, pos_type)?;
 
         let ans = with_richtext_or_cached_str!(self, |s| s.slice_delta(
             start_index,
@@ -2165,72 +2200,10 @@ impl TextHandler {
 
         let inner = self.inner.try_attached_state()?;
         let (entity_index, event_index, styles) = inner.with_state(|state| {
-            let state = state.as_richtext_state_mut().unwrap();
-            #[cfg(feature = "low-memory")]
-            if attr.is_none_or(|a| a.is_empty()) {
-                if let Some(p) = state.try_packed() {
-                    let n = p.len(pos_type);
-                    if pos > n {
-                        return Err(out_of_bound(pos, n));
-                    }
-                    let (entity, event) = p
-                        .edit_position(pos, pos_type)
-                        .ok_or_else(|| text_boundary_error(pos, pos_type))?;
-                    return Ok((entity, event, StyleMeta::default()));
-                }
-            }
-            let rt = state.inner_mut();
-
-            // Bounds check
-            if pos_type != PosType::Entity {
-                let len = rt.len(pos_type);
-                if pos > len {
-                    return Err(out_of_bound(pos, len));
-                }
-            }
-
-            // Boundary validation inside the same lock
-            rt.validate_boundary(pos, pos_type)?;
-
-            // Fast path: plain-text insert into a style-free document.
-            if attr.is_none_or(|a| a.is_empty())
-                && !rt.has_style_anchors()
-                && normalize_pos_type(pos_type) == normalize_pos_type(PosType::Event)
-            {
-                // Without anchors or surrogate pairs the event offset already
-                // is the entity offset. Let the insertion locate its leaf once.
-                if rt.len_event() == rt.len_unicode() {
-                    return Ok((pos, pos, StyleMeta::default()));
-                }
-                let (entity_index, _) = rt
-                    .get_entity_index_for_text_insert(pos, pos_type)
-                    .map_err(|_| LoroError::UTF16InUnicodeCodePoint { pos })?;
-                return Ok((entity_index, pos, StyleMeta::default()));
-            }
-
-            let (entity_index, cursor) = rt
-                .get_entity_index_for_text_insert(pos, pos_type)
-                .map_err(|_| text_boundary_error(pos, pos_type))?;
-            let event_index = if let Some(cursor) = cursor {
-                if pos_type == PosType::Event {
-                    debug_assert_eq!(
-                        rt.cursor_to_event_index_cached(cursor),
-                        pos,
-                        "pos={} cursor={:?} state={:#?}",
-                        pos,
-                        cursor,
-                        rt
-                    );
-                    pos
-                } else {
-                    rt.cursor_to_event_index_cached(cursor)
-                }
-            } else {
-                assert_eq!(entity_index, 0);
-                0
-            };
-            let styles = rt.get_styles_at_entity_index_for_insert(entity_index);
-            Ok((entity_index, event_index, styles))
+            state
+                .as_richtext_state_mut()
+                .unwrap()
+                .prepare_insert(pos, pos_type)
         })?;
 
         let mut override_styles = Vec::new();
@@ -2272,12 +2245,12 @@ impl TextHandler {
                 },
                 pos: entity_index,
             }),
-            EventHint::InsertText {
-                pos: event_index as u32,
+            EventHint::insert_text(
+                event_index as u32,
+                event_len as u32,
+                unicode_len as u32,
                 styles,
-                unicode_len: unicode_len as u32,
-                event_len: event_len as u32,
-            },
+            ),
             &inner.doc,
         )?;
 
@@ -2297,53 +2270,18 @@ impl TextHandler {
         }
 
         let inner = self.inner.try_attached_state()?;
-        let pre_validated = !inner.has_decoded_state();
-        if pre_validated {
+        if !inner.has_decoded_state() {
             let text_len = self.len(pos_type);
             let end = checked_range_end(pos, len, text_len)
                 .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
             self.validate_text_boundary(pos, pos_type)?;
             self.validate_text_boundary(end, pos_type)?;
         }
-        let mut event_pos = 0;
-        let mut event_len = 0;
-        let ranges = inner.with_state(|state| {
-            let state = state.as_richtext_state_mut().unwrap();
-            #[cfg(feature = "low-memory")]
-            if let Some(p) = state.try_packed() {
-                let end = checked_range_end(pos, len, p.len(pos_type))?;
-                let (a, start_event) = p
-                    .edit_position(pos, pos_type)
-                    .ok_or_else(|| text_boundary_error(pos, pos_type))?;
-                let (b, end_event) = p
-                    .edit_position(end, pos_type)
-                    .ok_or_else(|| text_boundary_error(end, pos_type))?;
-                event_pos = start_event;
-                event_len = end_event - start_event;
-                return Ok(p.delete_ranges(a, b));
-            }
-            let rt = state.inner_mut();
-            let text_len = rt.len(pos_type);
-            let end = checked_range_end(pos, len, text_len)
-                .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
-
-            if !pre_validated {
-                rt.validate_boundary(pos, pos_type)?;
-                rt.validate_boundary(end, pos_type)?;
-            }
-
-            // On non-wasm, Event == Unicode; on wasm, Event == Utf16.
-            // Style anchors have zero length in both coordinate systems.
-            if normalize_pos_type(pos_type) == normalize_pos_type(PosType::Event) {
-                event_pos = pos;
-                event_len = len;
-            } else {
-                event_pos = rt.index_to_event_index(pos, pos_type);
-                let event_end = rt.index_to_event_index(end, pos_type);
-                event_len = event_end - event_pos;
-            }
-
-            rt.text_ranges_for_delete(event_pos, event_len)
+        let (event_pos, event_len, ranges) = inner.with_state(|state| {
+            state
+                .as_richtext_state_mut()
+                .unwrap()
+                .prepare_delete(pos, len, pos_type)
         })?;
 
         //debug_assert_eq!(ranges.iter().map(|x| x.event_len).sum::<usize>(), len);
@@ -2364,7 +2302,7 @@ impl TextHandler {
                         pos: event_start,
                         signed_len: range.event_len as isize,
                     },
-                    unicode_len: range.entity_len(),
+                    unicode_len: range.entity_len() as u32,
                 },
                 &inner.doc,
             )?;
@@ -2392,42 +2330,6 @@ impl TextHandler {
         )
     }
 
-    fn prepare_mark_params(
-        state: &mut RichtextState,
-        key: &InternalString,
-        value: &LoroValue,
-        start: usize,
-        end: usize,
-        pos_type: PosType,
-        is_delete: bool,
-    ) -> LoroResult<Option<MarkRange>> {
-        let len = state.len(pos_type);
-        if end > len {
-            return Err(out_of_bound(end, len));
-        }
-        let Range { start, end } = state.align_mark_range(start..end, pos_type);
-        let (entity_range, styles) =
-            state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
-        // `styles` is None when the range spans multiple style ranges; fall
-        // back to scanning them so redundant marks are still skipped instead
-        // of accumulating style anchors.
-        let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
-            Some(applied) => applied,
-            None => state.range_has_style_key_value(entity_range.clone(), key, value),
-        };
-        if already_applied
-            || (is_delete
-                && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
-        {
-            return Ok(None);
-        }
-        Ok(Some(MarkRange {
-            entity: entity_range,
-            event: state.index_to_event_index(start, pos_type)
-                ..state.index_to_event_index(end, pos_type),
-        }))
-    }
-
     fn validate_mark_args(start: usize, end: usize, value: &LoroValue) -> LoroResult<bool> {
         if start >= end {
             return Err(loro_common::LoroError::ArgErr(
@@ -2449,8 +2351,7 @@ impl TextHandler {
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
         let is_delete = Self::validate_mark_args(start, end, value)?;
-        let Some(range) =
-            Self::prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
+        let Some(range) = prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
         else {
             return Ok(());
         };
@@ -2499,8 +2400,10 @@ impl TextHandler {
 
         let mut doc_state = inner.doc.state.lock();
         let Some(range) = doc_state.with_state_mut(inner.container_idx, |state| {
-            let state = state.as_richtext_state_mut().unwrap().inner_mut();
-            Self::prepare_mark_params(state, &key, &value, start, end, pos_type, is_delete)
+            state
+                .as_richtext_state_mut()
+                .unwrap()
+                .prepare_mark(&key, &value, start, end, pos_type, is_delete)
         })?
         else {
             return Ok(());
@@ -2528,11 +2431,11 @@ impl TextHandler {
                 value: value.clone(),
                 info: flag,
             }),
-            EventHint::Mark {
-                start: range.event.start as u32,
-                end: range.event.end as u32,
-                style: crate::container::richtext::Style { key, data: value },
-            },
+            EventHint::mark(
+                range.event.start as u32,
+                range.event.end as u32,
+                crate::container::richtext::Style { key, data: value },
+            ),
             &inner.doc,
         )?;
 
@@ -2851,21 +2754,12 @@ impl TextHandler {
     }
 }
 
-#[inline]
-fn normalize_pos_type(pos_type: PosType) -> PosType {
-    match pos_type {
-        PosType::Event if cfg!(feature = "wasm") => PosType::Utf16,
-        PosType::Event => PosType::Unicode,
-        other => other,
-    }
-}
-
 fn event_len(s: &str) -> usize {
     text_len(s, PosType::Event).unwrap()
 }
 
 fn text_len(s: &str, pos_type: PosType) -> Option<usize> {
-    Some(match normalize_pos_type(pos_type) {
+    Some(match pos_type.normalize() {
         PosType::Bytes => s.len(),
         PosType::Unicode => s.chars().count(),
         PosType::Utf16 => count_utf16_len(s.as_bytes()),
@@ -2882,7 +2776,7 @@ struct StrPosMetrics {
 
 impl StrPosMetrics {
     fn pos(&self, pos_type: PosType) -> Option<usize> {
-        Some(match normalize_pos_type(pos_type) {
+        Some(match pos_type.normalize() {
             PosType::Bytes => self.byte,
             PosType::Unicode => self.unicode,
             PosType::Utf16 => self.utf16,
@@ -2896,7 +2790,7 @@ impl StrPosMetrics {
 /// exact Unicode scalar boundary. Returns `None` if `pos` is out of bounds or
 /// `pos_type` is `Entity`.
 fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetrics> {
-    let norm = normalize_pos_type(pos_type);
+    let norm = pos_type.normalize();
     if matches!(norm, PosType::Entity | PosType::Event) {
         return None;
     }
@@ -2948,11 +2842,7 @@ fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetri
 
 #[track_caller]
 fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
-    match normalize_pos_type(pos_type) {
-        PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
-        PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
-        _ => out_of_bound(pos, 0),
-    }
+    pos_type.boundary_error(pos)
 }
 
 // These read from the cached string value and only scan up to the requested
@@ -3434,11 +3324,7 @@ impl MovableListHandler {
                 to: op_to as u32,
                 elem_id: elem_id.to_id(),
             }),
-            EventHint::Move {
-                value,
-                from: from as u32,
-                to: to as u32,
-            },
+            EventHint::move_list(from as u32, to as u32, value),
             &inner.doc,
         )
     }
@@ -3544,7 +3430,7 @@ impl MovableListHandler {
             value: value.clone(),
         });
 
-        let hint = EventHint::SetList { index, value };
+        let hint = EventHint::set_list(index, value);
         txn.apply_local_op(inner.container_idx, op, hint, &inner.doc)
     }
 
@@ -3581,10 +3467,7 @@ impl MovableListHandler {
                     elem_id: elem_id.to_id(),
                     value: v.clone(),
                 }),
-                EventHint::SetList {
-                    index: pos,
-                    value: v,
-                },
+                EventHint::set_list(pos, v),
             ))
         })
     }
@@ -3823,10 +3706,7 @@ impl MapHandler {
             key: key.into(),
             value: Some(value.clone()),
         });
-        let hint = EventHint::Map {
-            key: key.into(),
-            value: Some(value),
-        };
+        let hint = EventHint::map(key.into(), Some(value));
         if skip_if_same {
             txn.apply_local_map_insert(inner.container_idx, op, hint, &inner.doc)
         } else {
@@ -3858,10 +3738,7 @@ impl MapHandler {
                     key: key.into(),
                     value: Some(v.clone()),
                 }),
-                EventHint::Map {
-                    key: key.into(),
-                    value: Some(v),
-                },
+                EventHint::map(key.into(), Some(v)),
             ))
         })
     }
@@ -3884,10 +3761,7 @@ impl MapHandler {
                 key: key.into(),
                 value: None,
             }),
-            EventHint::Map {
-                key: key.into(),
-                value: None,
-            },
+            EventHint::map(key.into(), None),
             &inner.doc,
         )
     }

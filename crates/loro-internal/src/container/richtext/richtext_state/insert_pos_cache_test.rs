@@ -160,7 +160,7 @@ fn cached_insert_position_matches_cold_lookup_near_style_anchors() {
             let value = text.to_string();
             // The clone keeps the cursor cache of the document's state.
             let mut state = doc.app_state().lock().with_state_mut(text.idx(), |s| {
-                s.as_richtext_state_mut().unwrap().inner_state_mut().clone()
+                s.as_richtext_state_mut().unwrap().inner_mut().clone()
             });
             assert_cache_matches_cold_lookup(
                 &mut state,
@@ -183,7 +183,7 @@ fn plain_deletions_keep_the_ids_of_the_selected_text_across_leaf_boundaries() {
     // The cached leaf sometimes ends at the next deletion's start. Compare
     // all starts and lengths to the ordinary event-coordinate traversal.
     doc.app_state().lock().with_state_mut(text.idx(), |state| {
-        let rt = state.as_richtext_state_mut().unwrap().inner_state_mut();
+        let rt = state.as_richtext_state_mut().unwrap().inner_mut();
         for pos in 0..rt.len_event() {
             for len in 1..=rt.len_event() - pos {
                 let expected = rt.get_text_entity_ranges(pos, len, PosType::Event).unwrap();
@@ -252,7 +252,7 @@ fn delete_insert_matches_cold_cursor_and_full_replay() {
                     state
                         .as_richtext_state_mut()
                         .unwrap()
-                        .inner_state_mut()
+                        .inner_mut()
                         .clear_cache();
                 });
             warm_text.insert_utf16(pos, replacement).unwrap();

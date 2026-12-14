@@ -8,23 +8,24 @@ before changing mergeable child behavior.
 
 ## Local Entry Points
 
-- `richtext_state.rs` and `../container/richtext/packed.rs`: optional plain
-  text pages, ID and position invariants and style fallback.
-  See [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
+- `richtext_state.rs` and `../container/richtext/packed.rs`: `TextStorage`
+  (`Loader` / `Packed` / `Rich`) stays encapsulated inside `RichtextState`;
+  keep `Page::cursor` on UTF-8 boundaries. See
+  [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
 - `value_decode.rs`: iterative postcard map/list value reader. Its layout,
   destruction and WASM conversion contracts are in
   [../../../../context/deep-value-stack-safety.md](../../../../context/deep-value-stack-safety.md).
 
 - `../state.rs`: `DocState`, checkout/path/deep-value traversal, state replay,
   lifecycle, and alive-container discovery.
-- `SnapshotRead::Incremental` can omit a dirty value only for an unchanged KV
-  revision, a matching stamp and a rendered link. Its predicate runs under
-  the state lock and must never call JS. See [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
-- `container_store/`: persisted KV-backed container snapshots and
-  `ContainerWrapper` encoding. The decoded-value cache in `InnerStore` is
-  bounded and evicted wrappers must stay re-creatable from KV; read
+- `SnapshotRead::Incremental` (keyed by `&ReadCursor`) omits dirty values only
+  for an unchanged KV revision, matching stamp, and rendered link without
+  calling JS under the state lock. See
+  [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
+- `container_store/`: persisted KV-backed container snapshots and explicit
+  `ContainerWrapper` / `LoadState` invariants. Read
   [../../../../context/container-value-cache.md](../../../../context/container-value-cache.md)
-  before changing read/caching paths there.
+  before changing read, flush, or caching paths there.
 - `map_state.rs`, `list_state.rs`, `richtext_state.rs`, `tree_state.rs`,
   `movable_list_state.rs`, `counter_state.rs`: per-container state and snapshot
   codecs. `richtext_state.rs` also hosts `redact_dead_style_values`, used by

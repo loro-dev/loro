@@ -1,19 +1,18 @@
 mod budget;
 mod js_fallback;
-#[cfg(feature = "low-memory")]
 mod read_cache;
-#[cfg(feature = "low-memory")]
-pub(crate) use read_cache::ReadCache;
 mod walker;
+
+pub(crate) use js_fallback::KeyCache;
+pub(crate) use read_cache::ReadCache;
 
 use js_sys::{Array, Object};
 use loro_internal::{
-    loro_common::{self, ContainerID, LoroValue},
-    HandlerTrait, LoroDoc as InnerLoroDoc,
+    container::idx::ContainerIdx,
+    loro_common::{self, ContainerID, InternalString, LoroError, LoroValue},
+    ContainerShallowValue, DocState, HandlerTrait, LoroDoc as InnerLoroDoc,
 };
 use wasm_bindgen::JsValue;
-
-pub(crate) use js_fallback::KeyCache;
 
 use crate::JsResult;
 
@@ -69,53 +68,69 @@ pub(super) fn map_has_child<'a, K: AsRef<str> + 'a>(
     })
 }
 
+/// Whether a map with child containers needs `reserve(1)` to reproduce the
+/// rehash key order of `DocState::deep_value_of`.
+#[inline]
+pub(super) fn map_needs_deep_rehash(
+    deep: bool,
+    has_child: bool,
+    len: usize,
+    capacity: usize,
+) -> bool {
+    deep && has_child && len == capacity
+}
+
+pub(super) type VisibleRootEntry = (
+    InternalString,
+    ContainerIdx,
+    ContainerID,
+    Option<ContainerShallowValue>,
+);
+
+pub(super) fn sorted_visible_roots(
+    state: &mut DocState,
+) -> Result<Vec<VisibleRootEntry>, LoroError> {
+    let mut roots = state.visible_root_containers()?;
+    loro_common::compact_sort::sort_by(&mut roots, |a, b| a.0.as_str().cmp(b.0.as_str()));
+    Ok(roots)
+}
+
 /// All attached reads use the same strategy order. Only independent
-/// container reads must preserve DocState::deep_value_of key order.
+/// container reads must preserve `DocState::deep_value_of` key order.
 pub(crate) fn to_json_js_value(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-    #[cfg(feature = "low-memory")] cache: &ReadCache,
+    cache: &ReadCache,
 ) -> JsResult<JsValue> {
     doc.touch_access_tick();
-    #[cfg(feature = "low-memory")]
-    {
-        if let Some(value) = cache.read(doc, container)? {
-            return Ok(value);
+    match cache.read(doc, container)? {
+        read_cache::CacheReadOutcome::Hit(value) => return Ok(value),
+        read_cache::CacheReadOutcome::Miss { try_lazy: true } => {
+            if let Some((value, visited)) = js_fallback::try_lazy(doc, container)? {
+                cache.observe(visited);
+                return Ok(value);
+            }
         }
-        if let Some(value) = js_fallback::try_lazy(doc, container, cache)? {
-            return Ok(value);
-        }
+        read_cache::CacheReadOutcome::Miss { try_lazy: false } => {}
     }
     // Small graphs normally need only one JSON.parse. Binary values,
     // non-finite numbers or the memory cap require the JS object builder.
-    if let Some(json) = budget::try_to_json_string(
-        doc,
-        container,
-        #[cfg(feature = "low-memory")]
-        cache,
-    )? {
+    if let Some((json, visited)) = budget::try_to_json_string(doc, container)? {
+        cache.observe(visited);
         return js_sys::JSON::parse(&json);
     }
-    js_fallback::materialize(
-        doc,
-        container,
-        #[cfg(feature = "low-memory")]
-        cache,
-    )
+    let (value, visited) = js_fallback::materialize(doc, container)?;
+    cache.observe(visited);
+    Ok(value)
 }
 
 /// Convert any container handler (attached or detached) directly into a JS JSON value.
 pub(crate) fn handler_to_json_js_value<H: HandlerTrait>(
     handler: &H,
-    #[cfg(feature = "low-memory")] cache: &ReadCache,
+    cache: &ReadCache,
 ) -> JsResult<JsValue> {
     if let Some(doc) = handler.doc() {
-        to_json_js_value(
-            &doc,
-            Some(&handler.id()),
-            #[cfg(feature = "low-memory")]
-            cache,
-        )
+        to_json_js_value(&doc, Some(&handler.id()), cache)
     } else {
         loro_value_to_js_fast(handler.get_deep_value())
     }

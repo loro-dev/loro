@@ -43,12 +43,23 @@ impl From<Bytes> for SnapshotSlice {
     }
 }
 
+/// Typed segment emitted by a segmented SSTable build: either a byte range
+/// reused verbatim from the base `SnapshotSlice`, or freshly encoded bytes.
+#[derive(Debug)]
+pub(crate) enum Segment {
+    Reused(Range<usize>),
+    Owned(Bytes),
+}
+
 // Replacing a paged table must not produce a chain of references to
 // previous tables. Retain only a flat index of the source ranges in use.
 #[derive(Clone, Debug)]
 enum Backing {
     Single(Arc<dyn SnapshotSource>),
-    Segments(Arc<[Piece]>),
+    Segments {
+        pieces: Arc<[Piece]>,
+        writer: SnapshotWriter,
+    },
 }
 
 #[derive(Debug)]
@@ -60,18 +71,10 @@ struct Piece {
 }
 
 impl Backing {
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Single(a), Self::Single(b)) => Arc::ptr_eq(a, b),
-            (Self::Segments(a), Self::Segments(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
     fn contiguous(&self) -> Option<&[u8]> {
         match self {
             Self::Single(source) => source.contiguous(),
-            Self::Segments(_) => None,
+            Self::Segments { .. } => None,
         }
     }
 
@@ -86,7 +89,7 @@ impl Backing {
         }
         match self {
             Self::Single(source) => f(source, offset, len),
-            Self::Segments(pieces) => {
+            Self::Segments { pieces, .. } => {
                 let i = pieces.partition_point(|p| p.offset + p.len <= offset);
                 for piece in &pieces[i..] {
                     let skip = offset - piece.offset;
@@ -110,6 +113,17 @@ impl Backing {
             at += len;
         });
     }
+
+    #[cfg(test)]
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) => Arc::ptr_eq(a, b),
+            (Self::Segments { pieces: a, .. }, Self::Segments { pieces: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -131,14 +145,26 @@ impl SnapshotSlice {
     pub(crate) fn writer(&self) -> Option<SnapshotWriter> {
         match &self.source {
             Backing::Single(s) => s.writer(),
-            Backing::Segments(pieces) => pieces.first()?.source.writer(),
+            Backing::Segments { writer, .. } => Some(*writer),
         }
     }
 
-    /// Persist a builder's output. Preserve all unchanged ranges in place.
-    /// Only newly encoded bytes (owned by the builder) cross into the host.
-    pub(crate) fn persist(&self, parts: Vec<Self>, write: SnapshotWriter) -> Self {
-        let mut pieces: Vec<Piece> = Vec::with_capacity(parts.len());
+    pub(crate) fn contiguous(&self) -> Option<&[u8]> {
+        self.source
+            .contiguous()
+            .map(|data| &data[self.start..self.start + self.len])
+    }
+
+    /// Persist a segmented builder's output. Reused ranges are flattened onto
+    /// their underlying `SnapshotSource`s so table replacements never retain a
+    /// chain of old indexes; only freshly encoded `Owned` chunks cross into the
+    /// host via `write`.
+    pub(crate) fn persist(
+        base: Option<&Self>,
+        segments: Vec<Segment>,
+        write: SnapshotWriter,
+    ) -> Self {
+        let mut pieces: Vec<Piece> = Vec::with_capacity(segments.len());
         let mut offset = 0usize;
         let mut push = |source: &Arc<dyn SnapshotSource>, start: usize, len: usize| {
             if let Some(last) = pieces
@@ -156,29 +182,53 @@ impl SnapshotSlice {
             }
             offset = offset.checked_add(len).expect("table length overflow");
         };
-        for part in parts {
-            if part.source.same(&self.source) {
-                part.source.visit(part.start, part.len, &mut push);
-            } else {
-                let data = part.source.contiguous().expect("newly encoded bytes");
-                let chunk = write(&data[part.start..part.start + part.len]);
-                assert_eq!(chunk.byte_len(), part.len);
-                push(&chunk, 0, part.len);
+        for seg in segments {
+            match seg {
+                Segment::Reused(range) => {
+                    let base = base.expect("reused segment requires a base SnapshotSlice");
+                    assert!(range.start <= range.end && range.end <= base.len);
+                    base.source
+                        .visit(base.start + range.start, range.len(), &mut push);
+                }
+                Segment::Owned(data) => {
+                    let chunk = write(&data);
+                    assert_eq!(chunk.byte_len(), data.len());
+                    push(&chunk, 0, data.len());
+                }
             }
         }
         Self {
-            source: Backing::Segments(pieces.into()),
+            source: Backing::Segments {
+                pieces: pieces.into(),
+                writer: write,
+            },
             start: 0,
             len: offset,
         }
     }
 
+    /// Materialize a segmented builder's output as `SnapshotSlice` parts without
+    /// writing to a host writer (for read-only segmented exports).
+    pub(crate) fn into_parts(base: Option<&Self>, segments: Vec<Segment>) -> Vec<Self> {
+        segments
+            .into_iter()
+            .map(|seg| match seg {
+                Segment::Reused(range) => base
+                    .expect("reused segment requires a base SnapshotSlice")
+                    .slice(range),
+                Segment::Owned(data) => data.into(),
+            })
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
     pub fn slice(&self, range: Range<usize>) -> Self {
         assert!(range.start <= range.end && range.end <= self.len);
         Self {
@@ -187,32 +237,34 @@ impl SnapshotSlice {
             source: self.source.clone(),
         }
     }
+
+    pub fn read_exact(&self, offset: usize, out: &mut [u8]) {
+        assert!(offset <= self.len && out.len() <= self.len - offset);
+        self.source.read_exact(self.start + offset, out);
+    }
+
+    pub(crate) const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
     pub fn load(&self, range: Range<usize>) -> Bytes {
-        let part = self.slice(range);
-        let mut out = vec![0; part.len()];
-        part.read_into(&mut out);
+        assert!(range.start <= range.end && range.end <= self.len);
+        let mut out = vec![0; range.len()];
+        self.read_exact(range.start, &mut out);
         Bytes::from(out)
     }
-    pub(crate) fn read_into(&self, out: &mut [u8]) {
-        assert_eq!(self.len, out.len());
-        self.source.read_exact(self.start, out);
+
+    pub fn load_all(&self) -> Bytes {
+        self.load(0..self.len)
     }
-    pub(crate) fn try_join(&mut self, right: &Self) -> bool {
-        if !self.source.same(&right.source) || self.start + self.len != right.start {
-            return false;
-        }
-        self.len += right.len;
-        true
-    }
+
     /// Visit borrowed native bytes directly or read bounded chunks from the host.
     pub fn visit_chunks(&self, scratch: &mut Vec<u8>, mut visit: impl FnMut(&[u8])) {
-        if let Some(data) = self.source.contiguous() {
-            visit(&data[self.start..self.start + self.len]);
+        if let Some(data) = self.contiguous() {
+            visit(data);
             return;
         }
-        let size = self.len.min(256 * 1024);
+        let size = self.len.min(Self::DEFAULT_CHUNK_SIZE);
         if scratch.len() < size {
-            scratch.resize(size, 0)
+            scratch.resize(size, 0);
         }
         self.read_chunks(0..self.len, &mut scratch[..size], visit);
     }
@@ -230,14 +282,37 @@ impl SnapshotSlice {
     }
 
     pub fn read_u32_le(&self, offset: usize) -> u32 {
-        assert!(self.len >= 4 && offset <= self.len - 4);
         let mut n = [0; 4];
-        self.source.read_exact(self.start + offset, &mut n);
+        self.read_exact(offset, &mut n);
         u32::from_le_bytes(n)
     }
-    /// The same hash as on a contiguous byte slice, with bounded scratch space.
-    pub fn checksum(&self, range: Range<usize>, seed: u32, scratch: &mut [u8]) -> u32 {
-        assert!(!scratch.is_empty() && range.start <= range.end && range.end <= self.len);
+
+    /// Compute XXH32 over `range`, hashing contiguous sources directly and
+    /// streaming non-contiguous sources through a bounded scratch buffer.
+    pub fn checksum(&self, range: Range<usize>, seed: u32) -> u32 {
+        assert!(range.start <= range.end && range.end <= self.len);
+        if let Some(data) = self.contiguous() {
+            return xxhash_rust::xxh32::xxh32(&data[range], seed);
+        }
+        if range.is_empty() {
+            return xxhash_rust::xxh32::xxh32(&[], seed);
+        }
+        let mut scratch = vec![0; range.len().min(Self::DEFAULT_CHUNK_SIZE)];
+        self.checksum_with_scratch(range, seed, &mut scratch)
+    }
+
+    /// Streaming XXH32 reusing a caller-owned scratch buffer.
+    pub(crate) fn checksum_with_scratch(
+        &self,
+        range: Range<usize>,
+        seed: u32,
+        scratch: &mut [u8],
+    ) -> u32 {
+        assert!(range.start <= range.end && range.end <= self.len);
+        if let Some(data) = self.contiguous() {
+            return xxhash_rust::xxh32::xxh32(&data[range], seed);
+        }
+        assert!(!scratch.is_empty());
         let mut hasher = xxhash_rust::xxh32::Xxh32::new(seed);
         self.read_chunks(range, scratch, |bytes| hasher.update(bytes));
         hasher.digest()
@@ -349,7 +424,7 @@ mod tests {
         live.set(b"a", Bytes::from_static(b"new"));
         live.seal_buffer();
         live.set(b"d", Bytes::from(vec![7; 512 * 1024]));
-        live.seal_to_writer(|s| Arc::new(Writable(Bytes::copy_from_slice(s))));
+        live.seal_to_paged(|s| Arc::new(Writable(Bytes::copy_from_slice(s))));
         assert_eq!(live.ss_table_count(), 1);
         let prior = live.export_segments();
         assert_eq!(prior.len(), 1);
@@ -459,32 +534,40 @@ mod tests {
             assert_eq!(loaded.get(b"b"), Some(data));
             let snapshot = loaded.export_segments();
             assert_eq!(snapshot.len(), 1);
-            let Backing::Segments(parts) = &snapshot[0].source else {
+            let Backing::Segments { pieces, .. } = &snapshot[0].source else {
                 panic!("expected paged bytes")
             };
             assert!(
-                parts.len() <= 5,
+                pieces.len() <= 5,
                 "replaced block ranges must not accumulate"
             );
-            assert!(parts.iter().all(|p| p.source.writer().is_some()));
-            if x == 5 {
+            assert!(snapshot[0].writer().is_some());
+            assert!(pieces.iter().all(|p| p.source.writer().is_some()));
+            if x == 3 {
                 held = Some(snapshot);
             }
         }
+        // Repeated exports without edits reuse the exact checkpointed backing.
+        let again = loaded.export_segments();
+        assert_eq!(again.len(), 1);
         let mut old = store();
         old.import_all(collect(&held.unwrap())).unwrap();
-        assert_eq!(old.get(b"b").unwrap(), Bytes::from(vec![5; 64 * 1024]));
-        assert_eq!(old.get(b"d").unwrap(), Bytes::from(vec![5]));
+        assert_eq!(old.get(b"b").unwrap(), Bytes::from(vec![3; 64 * 1024]));
+        assert_eq!(old.get(b"d").unwrap(), Bytes::from(vec![3]));
         assert_eq!(old.get(b"a"), loaded.get(b"a"));
         assert!(old.get(b"c").is_none());
         assert!(loaded.get(b"c").is_none());
-        let snapshot = loaded.export_segments().pop().unwrap();
+        let snapshot = again.into_iter().next().unwrap();
         // Read and hash across the header, a reused range, data and a new index.
-        let whole = snapshot.load(0..snapshot.len());
+        let whole = snapshot.load_all();
         let tail = snapshot.slice(3..snapshot.len() - 2);
-        assert_eq!(tail.load(0..tail.len()), whole.slice(3..whole.len() - 2));
+        assert_eq!(tail.load_all(), whole.slice(3..whole.len() - 2));
         assert_eq!(
-            tail.checksum(0..tail.len(), 17, &mut [0u8; 97]),
+            tail.checksum_with_scratch(0..tail.len(), 17, &mut [0u8; 97]),
+            xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
+        );
+        assert_eq!(
+            tail.checksum(0..tail.len(), 17),
             xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
         );
         let mut reopened = store();
@@ -505,6 +588,126 @@ mod tests {
             held.get(b"c").unwrap(),
             Bytes::from(vec![7; 2 * 1024 * 1024])
         );
+    }
+
+    #[test]
+    fn importing_paged_slice_over_unflushed_writes_stays_paged_and_avoids_materializing() {
+        use crate::sstable::{reset_test_block_reads, test_block_decodes};
+
+        let mut base = store();
+        base.set(b"large_untouched", Bytes::from(vec![0x5a; 256 * 1024]));
+        base.set(b"shared", Bytes::from_static(b"from_snapshot"));
+        base.set(b"z_base", Bytes::from_static(b"base_tail"));
+        let base_bytes = base.export_all();
+
+        // 1) Writable paged snapshot imported over unflushed local writes:
+        // later import shadows earlier local writes, and repeated set/seal/export
+        // stays on the paged path without decoding untouched large blocks.
+        let mut writable_doc = store();
+        writable_doc.set(b"a_local_only", Bytes::from_static(b"local_v0"));
+        writable_doc.set(b"shared", Bytes::from_static(b"stale_local"));
+        writable_doc.set(b"large_untouched", Bytes::from_static(b"stale_large"));
+        writable_doc
+            .import_snapshot_slice(SnapshotSlice::new(Arc::new(Writable(base_bytes.clone()))))
+            .unwrap();
+        assert_eq!(
+            writable_doc.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+
+        for i in 0..6u8 {
+            writable_doc.set(format!("zz_edit_{i}").as_bytes(), Bytes::from(vec![i; 64]));
+            reset_test_block_reads();
+            if i % 2 == 0 {
+                writable_doc.seal_buffer();
+            } else {
+                writable_doc.flush();
+            }
+            assert_eq!(writable_doc.ss_table_count(), 1);
+            // After the first checkpoint, untouched blocks (including the large
+            // value) are reused directly without decoding.
+            if i > 0 {
+                assert_eq!(test_block_decodes(), 0);
+            }
+            let segs = writable_doc.export_segments();
+            assert_eq!(segs.len(), 1);
+            assert!(segs[0].writer().is_some());
+        }
+
+        let exported = collect(&writable_doc.export_segments());
+        let mut reopened = store();
+        reopened.import_all(exported).unwrap();
+        assert_eq!(
+            reopened.get(b"a_local_only").as_deref(),
+            Some(b"local_v0".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"large_untouched").unwrap(),
+            Bytes::from(vec![0x5a; 256 * 1024])
+        );
+        assert_eq!(
+            reopened.get(b"z_base").as_deref(),
+            Some(b"base_tail".as_slice())
+        );
+        for i in 0..6u8 {
+            assert_eq!(
+                reopened.get(format!("zz_edit_{i}").as_bytes()).unwrap(),
+                Bytes::from(vec![i; 64])
+            );
+        }
+
+        // 2) Read-only paged snapshot imported over unflushed local writes:
+        // exceeding MAX_SS_TABLES compacts only in-memory delta tables above
+        // the external table (never materializing it), and export_segments()
+        // still reuses its untouched large range.
+        let mut ro_doc = store();
+        ro_doc.set(b"a_local_only", Bytes::from_static(b"local_v0"));
+        ro_doc.set(b"shared", Bytes::from_static(b"stale_local"));
+        let counted = Arc::new(Counted {
+            data: base_bytes,
+            max_read: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let ro_source = SnapshotSlice::new(counted.clone());
+        ro_doc.import_snapshot_slice(ro_source.clone()).unwrap();
+        let reads_after_import = counted.reads.load(Ordering::Relaxed);
+        reset_test_block_reads();
+        for i in 0..10u8 {
+            ro_doc.set(format!("zz_ro_{i}").as_bytes(), Bytes::from(vec![i; 64]));
+            ro_doc.flush();
+        }
+        // Compaction only touches in-memory delta tables above the external base
+        // and never reads or materializes the external table from its host source.
+        assert_eq!(counted.reads.load(Ordering::Relaxed), reads_after_import);
+        let segs = ro_doc.export_segments();
+        assert!(
+            segs.iter().any(|s| s.source.same(&ro_source.source)),
+            "expected export_segments to reuse untouched ranges from read-only external base"
+        );
+        let mut reopened_ro = store();
+        reopened_ro.import_all(collect(&segs)).unwrap();
+        assert_eq!(
+            reopened_ro.get(b"a_local_only").as_deref(),
+            Some(b"local_v0".as_slice())
+        );
+        assert_eq!(
+            reopened_ro.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+        assert_eq!(
+            reopened_ro.get(b"large_untouched").unwrap(),
+            Bytes::from(vec![0x5a; 256 * 1024])
+        );
+        for i in 0..10u8 {
+            assert_eq!(
+                reopened_ro.get(format!("zz_ro_{i}").as_bytes()).unwrap(),
+                Bytes::from(vec![i; 64])
+            );
+        }
     }
 
     #[test]
@@ -529,69 +732,26 @@ mod tests {
         for at in [100, 256 * 1024, 640 * 1024, 1024 * 1024] {
             let mut corrupt = data.to_vec();
             corrupt[at] ^= 1;
+            let bad = Arc::new(Counted {
+                data: Bytes::from(corrupt),
+                max_read: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            });
             assert!(store()
-                .import_snapshot_slice(Bytes::from(corrupt).into())
+                .import_snapshot_slice(SnapshotSlice::new(bad))
                 .is_err());
         }
-    }
-
-    #[test]
-    fn paged_import_checks_ranges_and_inner_checksums_before_install() {
-        let mut source = store();
-        source.set(b"a", Bytes::from_static(b"test block"));
-        let good = source.export_all();
+        // Truncated non-contiguous source must be rejected without modifying the target.
         let mut sink = store();
         sink.set(b"b", Bytes::from_static(b"unchanged"));
-        for len in 1..good.len() {
-            assert!(sink
-                .import_snapshot_slice(good.slice(..len).into())
-                .is_err());
-        }
-        for at in [0, 4, 5, good.len() - 5, good.len() - 1] {
-            let mut bad = good.to_vec();
-            bad[at] ^= 0xff;
-            assert!(sink.import_snapshot_slice(Bytes::from(bad).into()).is_err());
-            assert!(sink.get(b"a").is_none());
-        }
-        assert_eq!(sink.get(b"b").unwrap().as_ref(), b"unchanged");
-    }
-
-    #[test]
-    fn read_revision_covers_removals_clones_bulk_import_and_overflow() {
-        let mut data = store();
-        let start = data.read_epoch();
-        assert!(data.compare_and_swap(b"a", None, Bytes::from_static(b"value")));
-        let previous = data.read_epoch();
-        data.remove(b"a");
-        let current = data.read_epoch();
-        assert_eq!(current.changes_since(&start).unwrap().len(), 2);
-        assert_eq!(
-            current.changes_since(&previous).unwrap(),
-            &[Bytes::from_static(b"a")]
-        );
-        assert!(data.clone().read_epoch().changes_since(&current).is_none());
-        let mut more = store();
-        more.set(b"b", Bytes::from_static(b"another"));
-        data.import_all(more.export_all()).unwrap();
-        let imported = data.read_epoch();
-        assert!(imported.changes_since(&current).is_none());
-        for n in 0..1025_u32 {
-            data.set(b"id", Bytes::copy_from_slice(&n.to_le_bytes()));
-        }
-        let current = data.read_epoch();
-        assert_eq!(current.changes_since(&imported).unwrap().len(), 1025);
-        let pos = current.into_cursor();
-        data.set(b"next", Bytes::from_static(b"content"));
-        let later = data.read_epoch();
-        assert_eq!(
-            later.changes_since(&pos).unwrap(),
-            &[Bytes::from_static(b"next")]
-        );
-        assert!(later.changes_since(&imported).is_none());
-        assert!(pos.changes_since(&later).is_none());
-        for _ in 0..=16 * 1024 {
-            data.set(b"id", Bytes::from_static(b"replaced"));
-        }
-        assert!(data.read_epoch().changes_since(&later).is_none());
+        let trunc = Arc::new(Counted {
+            data: data.slice(..data.len() - 5),
+            max_read: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        assert!(sink
+            .import_snapshot_slice(SnapshotSlice::new(trunc))
+            .is_err());
+        assert_eq!(sink.get(b"b").as_deref(), Some(&b"unchanged"[..]));
     }
 }

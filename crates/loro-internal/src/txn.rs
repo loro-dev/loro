@@ -4,7 +4,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
 use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
 use loro_common::{FxHashMap, FxHashSet};
@@ -198,13 +197,6 @@ impl crate::LoroDoc {
     }
 }
 
-#[cfg(feature = "low-memory")]
-mod pending_hints;
-#[cfg(feature = "low-memory")]
-use pending_hints::PendingHints;
-#[cfg(not(feature = "low-memory"))]
-type PendingHints = Vec<EventHint>;
-
 /// Admits local ops on the given (possibly deleted) containers in one transaction
 /// until dropped, also while unwinding. Used only by
 /// `LoroDoc::try_delete_root_container`, which holds the transaction lock for the
@@ -244,7 +236,7 @@ pub struct Transaction {
     /// Sum of [`Op::payload_heap_bytes`] over `local_ops`, kept as ops are pushed
     /// and rolled back so budget checks never walk the transaction.
     local_ops_payload_bytes: usize,
-    event_hints: FxHashMap<ContainerIdx, PendingHints>,
+    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
     pub(super) arena: SharedArena,
     finished: bool,
     emit_on_commit: bool,
@@ -523,81 +515,168 @@ impl std::fmt::Debug for Transaction {
     }
 }
 
-/// We can infer local events directly from the local behavior. This enum is used to
-/// record them, so that we can avoid recalculate them when we commit the transaction.
+#[derive(Debug, Clone)]
+pub(super) struct MarkHint {
+    start: u32,
+    end: u32,
+    style: Style,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SetListHint {
+    index: usize,
+    value: LoroValue,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MoveHint {
+    value: LoroValue,
+    from: u32,
+    to: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MapHint {
+    key: InternalString,
+    value: Option<LoroValue>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TreeReviveHint {
+    items: Vec<TreeDiffItem>,
+    contents: Vec<(ContainerIdx, Diff)>,
+}
+
+/// We can infer local events directly from local operations so we can avoid
+/// recalculating diffs when committing a transaction.
 ///
-/// For example, when we insert a text in wasm, users use the utf16 index to send the
-/// command. However, internally loro will convert it to unicode index. But the users
-/// still need events that are in utf16 index. To avoid the round trip, we record the
-/// events here.
-#[derive(Debug, Clone, EnumAsInner)]
+/// For example, when inserting text in WASM, callers pass UTF-16 indices while
+/// Loro converts them internally to Unicode indices; recording the event-unit
+/// indices here avoids a round-trip conversion on commit.
+///
+/// Large/rare variants are boxed so `EventHint` stays compact (`<= 24` bytes on
+/// both 64-bit and `wasm32`).
+#[derive(Debug, Clone)]
 pub(super) enum EventHint {
-    Mark {
-        start: u32,
-        end: u32,
-        style: Style,
-    },
+    Mark(Box<MarkHint>),
     InsertText {
         /// pos is a Unicode index. If wasm, it's a UTF-16 index.
         pos: u32,
         event_len: u32,
         unicode_len: u32,
-        styles: StyleMeta,
+        styles: Option<Box<StyleMeta>>,
     },
     /// pos is a Unicode index. If wasm, it's a UTF-16 index.
     DeleteText {
         span: DeleteSpan,
-        unicode_len: usize,
+        unicode_len: u32,
     },
     InsertList {
         len: u32,
         pos: usize,
     },
-    SetList {
-        index: usize,
-        value: LoroValue,
-    },
-    Move {
-        value: LoroValue,
-        from: u32,
-        to: u32,
-    },
+    SetList(Box<SetListHint>),
+    Move(Box<MoveHint>),
     DeleteList(DeleteSpan),
-    Map {
-        key: InternalString,
-        value: Option<LoroValue>,
-    },
-    // use vec because we could bring back some node that has children
-    Tree(SmallVec<[TreeDiffItem; 1]>),
+    Map(Box<MapHint>),
+    Tree(Box<TreeDiffItem>),
     /// A deleted node moved back by `apply_diff` (undo, redo, `revert_to`): `Create`s for
     /// the node and its subtree, then the full state of each metadata map and the
     /// containers it holds, read when the op was made. Remote peers get the same from
     /// `trigger_on_new_container`; see context/tree-events.md.
-    TreeRevive {
-        items: Vec<TreeDiffItem>,
-        contents: Vec<(ContainerIdx, Diff)>,
-    },
+    TreeRevive(Box<TreeReviveHint>),
     MarkEnd,
     #[cfg(feature = "counter")]
     Counter(f64),
 }
 
+const _: () = assert!(std::mem::size_of::<EventHint>() <= 24);
+
+impl EventHint {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Mark(_) => std::mem::size_of::<MarkHint>(),
+            Self::InsertText {
+                styles: Some(_), ..
+            } => std::mem::size_of::<StyleMeta>(),
+            Self::SetList(s) => {
+                std::mem::size_of::<SetListHint>() + s.value.estimated_extra_heap_bytes()
+            }
+            Self::Move(m) => std::mem::size_of::<MoveHint>() + m.value.estimated_extra_heap_bytes(),
+            Self::Map(m) => {
+                std::mem::size_of::<MapHint>()
+                    + m.value
+                        .as_ref()
+                        .map_or(0, LoroValue::estimated_extra_heap_bytes)
+            }
+            Self::Tree(_) => std::mem::size_of::<TreeDiffItem>(),
+            Self::TreeRevive(r) => {
+                std::mem::size_of::<TreeReviveHint>()
+                    + r.items.capacity() * std::mem::size_of::<TreeDiffItem>()
+                    + r.contents.capacity() * std::mem::size_of::<(ContainerIdx, Diff)>()
+            }
+            _ => 0,
+        }
+    }
+
+    pub(super) fn insert_text(
+        pos: u32,
+        event_len: u32,
+        unicode_len: u32,
+        styles: StyleMeta,
+    ) -> Self {
+        Self::InsertText {
+            pos,
+            event_len,
+            unicode_len,
+            styles: (!styles.is_empty()).then(|| Box::new(styles)),
+        }
+    }
+
+    pub(super) fn mark(start: u32, end: u32, style: Style) -> Self {
+        Self::Mark(Box::new(MarkHint { start, end, style }))
+    }
+
+    pub(super) fn set_list(index: usize, value: LoroValue) -> Self {
+        Self::SetList(Box::new(SetListHint { index, value }))
+    }
+
+    pub(super) fn move_list(from: u32, to: u32, value: LoroValue) -> Self {
+        Self::Move(Box::new(MoveHint { value, from, to }))
+    }
+
+    pub(super) fn map(key: InternalString, value: Option<LoroValue>) -> Self {
+        Self::Map(Box::new(MapHint { key, value }))
+    }
+
+    pub(super) fn tree(item: TreeDiffItem) -> Self {
+        Self::Tree(Box::new(item))
+    }
+
+    pub(super) fn tree_revive(
+        items: Vec<TreeDiffItem>,
+        contents: Vec<(ContainerIdx, Diff)>,
+    ) -> Self {
+        Self::TreeRevive(Box::new(TreeReviveHint { items, contents }))
+    }
+}
+
 impl generic_btree::rle::HasLength for EventHint {
     fn rle_len(&self) -> usize {
         match self {
-            EventHint::Mark { .. } => 1,
+            EventHint::Mark(_) => 1,
             EventHint::InsertText {
                 unicode_len: len, ..
             } => *len as usize,
-            EventHint::DeleteText { unicode_len, .. } => *unicode_len,
+            EventHint::DeleteText { unicode_len, .. } => *unicode_len as usize,
             EventHint::InsertList { len, .. } => *len as usize,
             EventHint::DeleteList(d) => d.len(),
-            EventHint::Map { .. } => 1,
+            EventHint::Map(_) => 1,
             EventHint::Tree(_) => 1,
-            EventHint::TreeRevive { .. } => 1,
+            EventHint::TreeRevive(_) => 1,
             EventHint::MarkEnd => 1,
-            EventHint::Move { .. } => 1,
-            EventHint::SetList { .. } => 1,
+            EventHint::Move(_) => 1,
+            EventHint::SetList(_) => 1,
             #[cfg(feature = "counter")]
             EventHint::Counter(_) => 1,
         }
@@ -776,10 +855,15 @@ impl Transaction {
         restores: Restores,
         write: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        struct RestoreGuard<'a>(&'a mut Transaction);
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_restores(None);
+            }
+        }
         self.set_restores(Some(restores));
-        let ans = write(self);
-        self.set_restores(None);
-        ans
+        let guard = RestoreGuard(self);
+        write(guard.0)
     }
 
     /// Record that `written`, an op this transaction already holds, restores
@@ -835,37 +919,46 @@ impl Transaction {
         std::mem::replace(&mut self.emit_on_commit, false)
     }
 
-    pub fn commit(mut self) -> Result<Option<CommitOptions>, LoroError> {
-        if !self.finished
-            && !self.local_ops.is_empty()
-            && (self.doc_budget_limit.is_some() || self.budget_base_scope.is_some())
+    fn enforce_budget_before_commit(&mut self) -> Result<(), LoroError> {
+        if self.finished
+            || self.local_ops.is_empty()
+            || (self.doc_budget_limit.is_none() && self.budget_base_scope.is_none())
         {
-            if let Some(doc_inner) = self.doc.upgrade() {
-                let doc = LoroDoc::borrow_from_inner(&doc_inner);
-                if self.doc_budget_limit.is_some()
-                    || (doc.has_max_doc_bytes() && self.budget_base_scope.is_some())
-                {
-                    let _txn_guard = doc.txn.lock();
-                    let uncommitted = self.estimated_uncommitted_bytes();
-                    doc.enforce_memory_watermarks_with_txn_bytes(uncommitted, false);
-                    if let Err(budget_err) =
-                        doc.check_transaction_budget(&self, Some(self.budget_scope_linear_bytes))
-                    {
-                        if let Some(scope) = self.budget_base_scope.take() {
-                            self.finished = true;
-                            doc.rollback_transaction_scope(&mut self, scope)?;
-                            let mut state = doc.state.lock();
-                            state.abort_txn();
-                            state.clear_local_rollback_stack();
-                            drop(state);
-                            doc.cleanup_rollback_transient_caches(&budget_err);
-                            doc.refresh_cached_doc_bytes_unlocked();
-                            return Err(budget_err);
-                        }
-                    }
-                }
+            return Ok(());
+        }
+        let Some(doc_inner) = self.doc.upgrade() else {
+            return Ok(());
+        };
+        let doc = LoroDoc::borrow_from_inner(&doc_inner);
+        if self.doc_budget_limit.is_none()
+            && !(doc.has_max_doc_bytes() && self.budget_base_scope.is_some())
+        {
+            return Ok(());
+        }
+        let _txn_guard = doc.txn.lock();
+        let uncommitted = self.estimated_uncommitted_bytes();
+        doc.enforce_memory_watermarks_with_txn_bytes(uncommitted, false);
+        if let Err(budget_err) =
+            doc.check_transaction_budget(self, Some(self.budget_scope_linear_bytes))
+        {
+            if let Some(scope) = self.budget_base_scope.take() {
+                self.finished = true;
+                let rollback_res = doc.rollback_transaction_scope(self, scope);
+                let mut state = doc.state.lock();
+                state.abort_txn();
+                state.clear_local_rollback_stack();
+                drop(state);
+                doc.cleanup_rollback_transient_caches(&budget_err);
+                doc.refresh_cached_doc_bytes_unlocked();
+                rollback_res?;
+                return Err(budget_err);
             }
         }
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Result<Option<CommitOptions>, LoroError> {
+        self.enforce_budget_before_commit()?;
         let mut panic = DeferredPanic::default();
         let ans = self._commit(&mut panic, false).map(|(opts, _)| opts);
         panic.resume();
@@ -971,6 +1064,7 @@ impl Transaction {
         self.budget_base_scope = None;
         let emit_here = std::mem::replace(&mut self.emit_on_commit, false);
         let doc_ref = LoroDoc::borrow_from_inner(&doc);
+        self.arena.finish_txn_storage();
         if self.local_ops.is_empty() {
             let mut state = doc.state.lock();
             state.abort_txn();
@@ -981,8 +1075,6 @@ impl Transaction {
             return Ok((Some(self.take_options()), post_commit));
         }
 
-        #[cfg(feature = "low-memory")]
-        self.arena.finish_txn_storage(self.len());
         let ops = std::mem::take(&mut self.local_ops);
         self.local_ops_payload_bytes = 0;
         let deps = take(&mut self.frontiers);
@@ -1044,10 +1136,7 @@ impl Transaction {
 
         // The recording decision is now final, even if a pre-commit hook
         // installed a listener. Release unused hints before encoding a large update.
-        #[cfg(feature = "low-memory")]
-        {
-            self.event_hints = Default::default();
-        }
+        self.event_hints = Default::default();
         let last_id = change.id_last();
         // The state's version when the transaction began.
         let txn_start = change.deps.clone();
@@ -1114,19 +1203,13 @@ impl Transaction {
         let ops_bytes = (self.local_ops.len() * std::mem::size_of::<Op>())
             .saturating_add(self.local_ops_payload_bytes);
         let hints_bytes = self.event_hints.capacity()
-            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<PendingHints>() + 8)
+            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<Vec<EventHint>>() + 8)
             + self
                 .event_hints
                 .values()
                 .map(|v| {
-                    #[cfg(feature = "low-memory")]
-                    {
-                        v.heap_bytes()
-                    }
-                    #[cfg(not(feature = "low-memory"))]
-                    {
-                        v.capacity() * std::mem::size_of::<EventHint>()
-                    }
+                    v.capacity() * std::mem::size_of::<EventHint>()
+                        + v.iter().map(EventHint::heap_bytes).sum::<usize>()
                 })
                 .sum::<usize>();
         let inverse_bytes = match &self.local_inverse {
@@ -1245,13 +1328,8 @@ impl Transaction {
                 continue;
             }
             let hints = self.event_hints.get_mut(&container).unwrap();
-            #[cfg(feature = "low-memory")]
-            hints.restore(len, last.unwrap());
-            #[cfg(not(feature = "low-memory"))]
-            {
-                hints.truncate(len);
-                *hints.last_mut().unwrap() = last.unwrap();
-            }
+            hints.truncate(len);
+            *hints.last_mut().unwrap() = last.unwrap();
         }
         if self.event_hints.is_empty() {
             self.event_hints = FxHashMap::default();
@@ -1380,20 +1458,18 @@ impl Transaction {
             });
         }
         if skip_unchanged_map {
-            if let EventHint::Map {
-                key,
-                value: Some(new_value),
-            } = &event
-            {
-                if let Some(current) = state.get_map_value_by_key(container, key.as_ref()) {
-                    let translated = Self::translate_mergeable_for_container(
-                        &state.arena,
-                        container,
-                        key.as_ref(),
-                        current,
-                    );
-                    if &translated == new_value {
-                        return Ok(());
+            if let EventHint::Map(map) = &event {
+                if let Some(new_value) = &map.value {
+                    if let Some(current) = state.get_map_value_by_key(container, map.key.as_ref()) {
+                        let translated = Self::translate_mergeable_for_container(
+                            &state.arena,
+                            container,
+                            map.key.as_ref(),
+                            current,
+                        );
+                        if &translated == new_value {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1408,10 +1484,7 @@ impl Transaction {
             content,
         };
 
-        #[cfg(feature = "low-memory")]
         let op = self.arena.convert_txn_op(&raw_op, self.start_counter);
-        #[cfg(not(feature = "low-memory"))]
-        let op = self.arena.convert_raw_op(&raw_op);
         let inverse = self
             .local_inverse
             .is_active()
@@ -1565,8 +1638,10 @@ impl Drop for Transaction {
     )]
     fn drop(&mut self) {
         if !self.finished {
-            // TODO: should we abort here or commit here?
-            // what if commit fails?
+            // `Drop` is infallible (like `LoroDoc::commit`), so only explicit
+            // `Transaction::commit()` rejects and rolls back over-budget edits;
+            // dropping an unfinished transaction commits instead of silently
+            // discarding local writes.
             let mut panic = DeferredPanic::default();
             let ans = self._commit(&mut panic, false);
             // Raising it while already unwinding would abort the process.
@@ -1588,7 +1663,7 @@ pub(crate) struct TxnContainerDiff {
 fn change_to_diff(
     change: &Change,
     doc: Arc<LoroDocInner>,
-    event_hints: FxHashMap<ContainerIdx, PendingHints>,
+    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
 ) -> Vec<TxnContainerDiff> {
     let mut ans: Vec<TxnContainerDiff> = Vec::with_capacity(event_hints.len());
     let peer = change.id.peer;
@@ -1650,7 +1725,8 @@ fn change_to_diff(
 
             // Generate diff based on hint type
             match hint {
-                EventHint::Mark { start, end, style } => {
+                EventHint::Mark(mark) => {
+                    let MarkHint { start, end, style } = *mark;
                     let mut meta = StyleMeta::default();
                     meta.insert(
                         style.key.clone(),
@@ -1676,16 +1752,17 @@ fn change_to_diff(
                     let mut delta: TextDiff = DeltaRopeBuilder::new()
                         .retain(pos as usize, Default::default())
                         .build();
+                    let style_map = styles
+                        .as_deref()
+                        .and_then(StyleMeta::to_option_map)
+                        .unwrap_or_default();
                     for op in ops_for_hint.iter() {
                         let InnerListOp::InsertText { slice, .. } = op.content.as_list().unwrap()
                         else {
                             unreachable!()
                         };
 
-                        delta.push_insert(
-                            slice.clone().into(),
-                            styles.to_option_map().unwrap_or_default().into(),
-                        );
+                        delta.push_insert(slice.clone().into(), style_map.clone().into());
                     }
                     ans.push(TxnContainerDiff {
                         idx: container_idx,
@@ -1736,7 +1813,8 @@ fn change_to_diff(
                         s.len(),
                     ),
                 }),
-                EventHint::Map { key, value } => {
+                EventHint::Map(map) => {
+                    let MapHint { key, value } = *map;
                     // Mirror `MapState::apply_diff_and_convert`: a marker write surfaces to
                     // subscribers as the deterministic Container, not the raw binary value.
                     let value = value.map(|v| {
@@ -1758,15 +1836,16 @@ fn change_to_diff(
                         )),
                     });
                 }
-                EventHint::Tree(tree_diff) => {
+                EventHint::Tree(item) => {
                     let mut diff = TreeDiff::default();
-                    diff.diff.extend(tree_diff);
+                    diff.diff.push(*item);
                     ans.push(TxnContainerDiff {
                         idx: container_idx,
                         diff: Diff::Tree(diff),
                     });
                 }
-                EventHint::TreeRevive { items, contents } => {
+                EventHint::TreeRevive(revive) => {
+                    let TreeReviveHint { items, contents } = *revive;
                     let mut diff = TreeDiff::default();
                     diff.diff.extend(items);
                     ans.push(TxnContainerDiff {
@@ -1779,21 +1858,27 @@ fn change_to_diff(
                             .map(|(idx, diff)| TxnContainerDiff { idx, diff }),
                     );
                 }
-                EventHint::Move { from, to, value } => ans.push(TxnContainerDiff {
-                    idx: container_idx,
-                    diff: Diff::List(crate::undo::movable_list::list_move_delta(
-                        from as usize,
-                        to as usize,
-                        ValueOrHandler::from_value(value, &doc),
-                    )),
-                }),
-                EventHint::SetList { index, value } => ans.push(TxnContainerDiff {
-                    idx: container_idx,
-                    diff: Diff::List(crate::undo::movable_list::list_set_delta(
-                        index,
-                        ValueOrHandler::from_value(value, &doc),
-                    )),
-                }),
+                EventHint::Move(mv) => {
+                    let MoveHint { from, to, value } = *mv;
+                    ans.push(TxnContainerDiff {
+                        idx: container_idx,
+                        diff: Diff::List(crate::undo::movable_list::list_move_delta(
+                            from as usize,
+                            to as usize,
+                            ValueOrHandler::from_value(value, &doc),
+                        )),
+                    });
+                }
+                EventHint::SetList(set) => {
+                    let SetListHint { index, value } = *set;
+                    ans.push(TxnContainerDiff {
+                        idx: container_idx,
+                        diff: Diff::List(crate::undo::movable_list::list_set_delta(
+                            index,
+                            ValueOrHandler::from_value(value, &doc),
+                        )),
+                    });
+                }
                 EventHint::MarkEnd => {
                     // do nothing
                 }
@@ -1827,7 +1912,7 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
     match &op.content {
         InnerContent::List(list_op) => matches!(
             (list_op, hint),
-            (InnerListOp::StyleStart { .. }, EventHint::Mark { .. })
+            (InnerListOp::StyleStart { .. }, EventHint::Mark(_))
                 | (InnerListOp::StyleEnd, EventHint::MarkEnd)
                 | (InnerListOp::InsertText { .. }, EventHint::InsertText { .. })
                 | (
@@ -1835,12 +1920,12 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
                     EventHint::DeleteText { .. } | EventHint::DeleteList(_)
                 )
                 | (InnerListOp::Insert { .. }, EventHint::InsertList { .. })
-                | (InnerListOp::Move { .. }, EventHint::Move { .. })
-                | (InnerListOp::Set { .. }, EventHint::SetList { .. })
+                | (InnerListOp::Move { .. }, EventHint::Move(_))
+                | (InnerListOp::Set { .. }, EventHint::SetList(_))
         ),
-        InnerContent::Map(_) => matches!(hint, EventHint::Map { .. }),
+        InnerContent::Map(_) => matches!(hint, EventHint::Map(_)),
         InnerContent::Tree(_) => {
-            matches!(hint, EventHint::Tree(_) | EventHint::TreeRevive { .. })
+            matches!(hint, EventHint::Tree(_) | EventHint::TreeRevive(_))
         }
         #[cfg(feature = "counter")]
         InnerContent::Future(crate::op::FutureInnerContent::Counter(_)) => {
@@ -2036,7 +2121,7 @@ fn local_op_inverse(
     }
     let (diff, tree) = local_op_inverse_diff(state, container, raw_op, hint, doc)?;
     let map_written = match hint {
-        EventHint::Map { key, value } => Some((key.clone(), value.clone())),
+        EventHint::Map(map) => Some((map.key.clone(), map.value.clone())),
         _ => None,
     };
     Some(RecordedOp::Diff {
@@ -2080,15 +2165,15 @@ fn movable_list_op_inverse(
                 len: span.len(),
             }
         }
-        EventHint::Move { from, to, .. } => ListEdit::Move {
-            from: *from as usize,
-            to: *to as usize,
+        EventHint::Move(mv) => ListEdit::Move {
+            from: mv.from as usize,
+            to: mv.to as usize,
         },
-        EventHint::SetList { index, .. } => {
-            if value_at(*index).is_none_or(|v| v.is_container()) {
+        EventHint::SetList(set) => {
+            if value_at(set.index).is_none_or(|v| v.is_container()) {
                 return None;
             }
-            ListEdit::Set { index: *index }
+            ListEdit::Set { index: set.index }
         }
         _ => return None,
     };
@@ -2128,7 +2213,6 @@ fn plain_op_inverse_diff(
             let text = state
                 .container_state_mut(container)
                 .as_richtext_state_mut()?
-                .inner_mut()
                 .slice_delta(start, end, crate::cursor::PosType::Entity)
                 .ok()?;
             let mut delta: TextDiff = DeltaRopeBuilder::new()
@@ -2161,7 +2245,8 @@ fn plain_op_inverse_diff(
                     .build(),
             ))
         }
-        (ContainerType::Map, EventHint::Map { key, .. }) => {
+        (ContainerType::Map, EventHint::Map(map_hint)) => {
+            let key = &map_hint.key;
             let map = state.container_state_mut(container).as_map_state_mut()?;
             let old = match map.get_map_value(key) {
                 None => ResolvedMapValue::new_unset(),
@@ -2205,79 +2290,76 @@ fn tree_op_inverse(
     use crate::undo::tree_revive::{Note, Role};
     let tree = state.container_state_mut(container).as_tree_state_mut()?;
     let (target, action, role) = match hint {
-        EventHint::Tree(items) if items.len() == 1 => {
-            let item = &items[0];
-            match &item.action {
-                TreeExternalDiff::Create { parent, index, .. } => {
-                    if !tree.is_node_unexist(&item.target) {
-                        return None;
-                    }
-                    (
-                        item.target,
-                        TreeExternalDiff::Delete {
-                            old_parent: *parent,
-                            old_index: *index,
-                        },
-                        None,
-                    )
+        EventHint::Tree(item) => match &item.action {
+            TreeExternalDiff::Create { parent, index, .. } => {
+                if !tree.is_node_unexist(&item.target) {
+                    return None;
                 }
-                TreeExternalDiff::Move {
-                    parent,
-                    index,
-                    old_parent,
-                    old_index,
-                    ..
-                } => {
-                    // Into a deleted parent the node is deleted too, and out of
-                    // one it comes back with its subtree; those steps still
-                    // check out.
-                    let into_deleted = match parent {
-                        crate::TreeParentId::Node(p) => tree.is_node_deleted(p) != Some(false),
-                        _ => false,
-                    };
-                    if into_deleted
-                        || tree.parent(&item.target) != Some(*old_parent)
-                        || tree.is_node_deleted(&item.target) != Some(false)
-                    {
-                        return None;
-                    }
-                    (
-                        item.target,
-                        TreeExternalDiff::Move {
-                            parent: *old_parent,
-                            index: *old_index,
-                            position: tree.get_position(&item.target)?,
-                            old_parent: *parent,
-                            old_index: *index,
-                        },
-                        None,
-                    )
-                }
-                TreeExternalDiff::Delete {
-                    old_parent,
-                    old_index,
-                } => {
-                    if tree.parent(&item.target) != Some(*old_parent)
-                        || tree.is_node_deleted(&item.target) != Some(false)
-                    {
-                        return None;
-                    }
-                    (
-                        item.target,
-                        TreeExternalDiff::Create {
-                            parent: *old_parent,
-                            index: *old_index,
-                            position: tree.get_position(&item.target)?,
-                        },
-                        Some(Role::Revive(item.target)),
-                    )
-                }
+                (
+                    item.target,
+                    TreeExternalDiff::Delete {
+                        old_parent: *parent,
+                        old_index: *index,
+                    },
+                    None,
+                )
             }
-        }
+            TreeExternalDiff::Move {
+                parent,
+                index,
+                old_parent,
+                old_index,
+                ..
+            } => {
+                // Into a deleted parent the node is deleted too, and out of
+                // one it comes back with its subtree; those steps still
+                // check out.
+                let into_deleted = match parent {
+                    crate::TreeParentId::Node(p) => tree.is_node_deleted(p) != Some(false),
+                    _ => false,
+                };
+                if into_deleted
+                    || tree.parent(&item.target) != Some(*old_parent)
+                    || tree.is_node_deleted(&item.target) != Some(false)
+                {
+                    return None;
+                }
+                (
+                    item.target,
+                    TreeExternalDiff::Move {
+                        parent: *old_parent,
+                        index: *old_index,
+                        position: tree.get_position(&item.target)?,
+                        old_parent: *parent,
+                        old_index: *index,
+                    },
+                    None,
+                )
+            }
+            TreeExternalDiff::Delete {
+                old_parent,
+                old_index,
+            } => {
+                if tree.parent(&item.target) != Some(*old_parent)
+                    || tree.is_node_deleted(&item.target) != Some(false)
+                {
+                    return None;
+                }
+                (
+                    item.target,
+                    TreeExternalDiff::Create {
+                        parent: *old_parent,
+                        index: *old_index,
+                        position: tree.get_position(&item.target)?,
+                    },
+                    Some(Role::Revive(item.target)),
+                )
+            }
+        },
         // `TreeHandler::revive_for_apply_diff`: the first item is the node the
         // op moved back, the rest its subtree.
-        EventHint::TreeRevive { items, .. } => {
-            let item = items.first()?;
+        EventHint::TreeRevive(revive) => {
+            let item = revive.items.first()?;
             let TreeExternalDiff::Create { parent, index, .. } = &item.action else {
                 return None;
             };
@@ -2356,5 +2438,66 @@ mod tests {
         .is_err();
         assert!(panicked);
         assert!(txn.purging_containers.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn commit_budget_rollback_acquires_doc_txn_lock_even_in_release() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let doc = LoroDoc::new();
+        doc.set_memory_budget(crate::MemoryBudget::new().with_max_doc_bytes(8 * 1024));
+        let text = doc.get_text("text");
+        let mut txn = doc.txn().unwrap();
+        text.insert_with_txn(&mut txn, 0, &"x".repeat(16 * 1024), PosType::Unicode)
+            .unwrap();
+
+        let guard = doc.txn.lock();
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let finished_bg = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::SeqCst);
+            let res = txn.commit();
+            finished_bg.store(true, Ordering::SeqCst);
+            res
+        });
+
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "Transaction::commit() must acquire doc.txn lock before rolling back an over-budget txn"
+        );
+        drop(guard);
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("over-budget manual transaction commit must fail");
+        assert!(err.is_memory_limit_exceeded(), "unexpected error: {err:?}");
+        assert_eq!(text.to_string(), "");
+        assert!(!doc.app_state().lock().is_in_txn());
+    }
+
+    #[test]
+    fn dropping_uncommitted_over_budget_txn_does_not_silently_discard_edits() {
+        let doc = LoroDoc::new();
+        doc.set_memory_budget(crate::MemoryBudget::new().with_max_doc_bytes(8 * 1024));
+        let text = doc.get_text("text");
+        {
+            let mut txn = doc.txn().unwrap();
+            text.insert_with_txn(&mut txn, 0, &"y".repeat(16 * 1024), PosType::Unicode)
+                .unwrap();
+        }
+        assert_eq!(text.to_string().len(), 16 * 1024);
+        assert!(!doc.app_state().lock().is_in_txn());
     }
 }

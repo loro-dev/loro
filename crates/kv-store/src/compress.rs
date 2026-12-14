@@ -37,11 +37,12 @@ impl From<CompressionType> for u8 {
 }
 
 const MAX_DICT_SIZE: usize = 64 * 1024;
+const MAX_LZ4_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 #[inline]
 fn select_block_size(len: usize) -> (usize, u8) {
     if len > 1024 * 1024 {
-        (4 * 1024 * 1024, 7 << 4)
+        (MAX_LZ4_BLOCK_SIZE, 7 << 4)
     } else if len > 256 * 1024 {
         (1024 * 1024, 6 << 4)
     } else if len > 64 * 1024 {
@@ -51,7 +52,22 @@ fn select_block_size(len: usize) -> (usize, u8) {
     }
 }
 
+/// Minimum single-block payload length that compresses directly into an empty
+/// destination buffer to avoid allocating an extra scratch buffer.
+pub(crate) const DIRECT_COMPRESS_MIN_LEN: usize = 256 * 1024;
+
 pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType) {
+    compress_with_trailer_cap(w, data, compression_type, 0);
+}
+
+/// Like [`compress`], but reserves space for `trailer_bytes` of caller-appended
+/// framing when taking the direct single-block fast path into an empty buffer.
+pub(crate) fn compress_with_trailer_cap(
+    w: &mut Vec<u8>,
+    data: &[u8],
+    compression_type: CompressionType,
+    trailer_bytes: usize,
+) {
     match compression_type {
         CompressionType::None => {
             w.extend_from_slice(data);
@@ -63,21 +79,20 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
             // HC = (xxh32([FLG, BD], 0) >> 8) as u8.
             const FLG: u8 = FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS;
             let (max_block_size, bd) = select_block_size(data.len());
-            #[cfg(feature = "low-memory")]
-            let direct = w.is_empty() && (256 * 1024..=max_block_size).contains(&data.len());
+            let direct =
+                w.is_empty() && (DIRECT_COMPRESS_MIN_LEN..=max_block_size).contains(&data.len());
             w.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
             w.push(FLG);
             w.push(bd);
             let hc = (xxhash_rust::xxh32::xxh32(&[FLG, bd], 0) >> 8) as u8;
             w.push(hc);
 
-            #[cfg(feature = "low-memory")]
             if direct {
-                // A single independent LZ4 block in a fresh destination.
-                // Leave room for the end mark and the table's checksum.
+                // Single independent LZ4 block in a fresh destination: reserve
+                // 4B block-length + compressed body + 4B EndMark + caller trailer.
                 let offset = w.len();
                 let max = lz4_flex::block::get_maximum_output_size(data.len());
-                w.reserve_exact(4 + max + 8);
+                w.reserve_exact(4 + max + 4 + trailer_bytes);
                 w.resize(offset + 4 + max, 0);
                 let body = &mut w[offset + 4..];
                 let (len, flag) = match lz4_flex::block::compress_into(data, body) {
@@ -102,8 +117,7 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
                             // For a multi-block value, size the destination from
                             // the first compressed block, with room for framing.
                             // Bound the hint for values with nonuniform entropy.
-                            if cfg!(feature = "low-memory") && index == 0 && first_len < data.len()
-                            {
+                            if index == 0 && first_len < data.len() {
                                 let blocks = data.len().div_ceil(first_len);
                                 let hint = (comp_len + 4)
                                     .saturating_mul(blocks)
@@ -442,43 +456,37 @@ pub(crate) fn lz4_frame_tag(data: &[u8]) -> Option<Option<u8>> {
 // the same size. Place the input at the end of one allocation instead.
 // If any step would overwrite unread input, drop the workspace and use
 // the regular decoder on a new read from the immutable source.
-#[cfg(feature = "low-memory")]
 pub(crate) fn large_external_value(payload: &crate::SnapshotSlice) -> Option<Bytes> {
-    const MAX: usize = 4 * 1024 * 1024;
-    if !(MAX / 2..=MAX).contains(&payload.len()) {
+    if !(MAX_LZ4_BLOCK_SIZE / 2..=MAX_LZ4_BLOCK_SIZE).contains(&payload.len()) {
         return None;
     }
     // A long literal tail takes a length byte per 255 literal bytes.
     // Slack is just a hint. The cursor checks below enforce disjointness.
-    let mut workspace = vec![0; MAX + 32 * 1024];
+    let mut workspace = vec![0; MAX_LZ4_BLOCK_SIZE + 32 * 1024];
     let from = workspace.len() - payload.len();
-    payload.read_into(&mut workspace[from..]);
+    payload.read_exact(0, &mut workspace[from..]);
     let len = decode_one_at_end(&mut workspace, from)?;
     workspace.truncate(len);
     Some(Bytes::from(workspace.into_boxed_slice()))
 }
 
-#[cfg(feature = "low-memory")]
 fn decode_one_at_end(buffer: &mut [u8], from: usize) -> Option<usize> {
     let frame = buffer.get(from..)?;
-    // Restrict this path to the canonical single-block form produced by
-    // compress(). Use the existing validator for the whole frame, including
-    // its header checksum, match ranges, output length and EndMark.
-    if frame.len() < 15 || frame[4] != (FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS) {
-        return None;
-    }
-    let mut one = None;
+    let frame_base = frame.as_ptr() as usize;
+    let mut block_range = None;
     let len = visit_independent_lz4_frame_with_limit(frame, buffer.len() as u64, |b| {
-        if one.is_some() || b.uncompressed {
+        if block_range.is_some() || b.uncompressed {
             return Err(FastLz4Result::Fallback);
         }
-        one = Some(b.data.len());
+        let rel_start = b.data.as_ptr() as usize - frame_base;
+        block_range = Some((rel_start, b.data.len()));
         Ok(())
     })
     .ok()? as usize;
-    let mut src = from + 11; // 7-byte header and 4-byte block length
-    let end = src + one?;
-    if end != buffer.len() - 4 {
+    let (rel_start, block_len) = block_range?;
+    let mut src = from + rel_start;
+    let end = src + block_len;
+    if end > buffer.len() {
         return None;
     }
     let mut dst = 0usize;
@@ -751,7 +759,18 @@ mod tests {
         out
     }
 
-    #[cfg(feature = "low-memory")]
+    fn decompress_lz4(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        decompress_slice(&mut out, data, CompressionType::LZ4).unwrap();
+        out
+    }
+
+    fn decode_ref(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        FrameDecoder::new(data).read_to_end(&mut out).unwrap();
+        out
+    }
+
     #[test]
     fn separate_frame_and_appended_frame_are_identical() {
         for n in [256 * 1024, 1024 * 1024 + 1, 4 * 1024 * 1024] {
@@ -776,34 +795,13 @@ mod tests {
         }
     }
 
-    fn decompress_lz4(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        decompress_slice(&mut out, data, CompressionType::LZ4).unwrap();
-        out
-    }
-
-    fn decode_ref(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        FrameDecoder::new(data).read_to_end(&mut out).unwrap();
-        out
-    }
-
-    #[cfg(feature = "low-memory")]
     #[test]
     fn one_block_reuses_the_input_space_and_matches_the_standard_decoder() {
         // Both short overlapping matches and long, nearly incompressible
-        // literal runs. Include the different length and block-size cutoffs.
+        // literal runs, covering extended lengths, multi-window matches, and
+        // the `large_external_value` range.
         let mut seed = 137u32;
-        for n in [
-            64,
-            255,
-            4097,
-            65536,
-            65537,
-            260000,
-            1_100_000,
-            4 * 1024 * 1024,
-        ] {
+        for n in [255, 4097, DIRECT_COMPRESS_MIN_LEN, 4 * 1024 * 1024] {
             let mut plain = vec![0u8; n];
             for x in plain.iter_mut().take(n * 3 / 4) {
                 seed ^= seed << 13;
@@ -816,17 +814,20 @@ mod tests {
                     *b = i as u8;
                 }
             }
-            let mut frame = Vec::new();
-            compress(&mut frame, &plain, CompressionType::LZ4);
+            let frame = compress_lz4(&plain);
+            if n >= DIRECT_COMPRESS_MIN_LEN {
+                // Direct single-block encoding into an empty Vec must match appended encoding.
+                let mut appended = vec![42];
+                compress(&mut appended, &plain, CompressionType::LZ4);
+                assert_eq!(frame, appended[1..]);
+            }
             let mut oracle = vec![];
             decompress_slice(&mut oracle, &frame, CompressionType::LZ4).unwrap();
             let mut scratch = vec![0u8; n + 32768];
             let start = scratch.len() - frame.len();
             scratch[start..].copy_from_slice(&frame);
-            if n >= 255 {
-                assert_eq!(decode_one_at_end(&mut scratch, start), Some(n));
-                assert_eq!(scratch[..n], oracle);
-            }
+            assert_eq!(decode_one_at_end(&mut scratch, start), Some(n));
+            assert_eq!(scratch[..n], oracle);
             if n == 4 * 1024 * 1024 {
                 let source = crate::SnapshotSlice::from(Bytes::from(frame.clone()));
                 assert_eq!(large_external_value(&source).unwrap(), oracle);

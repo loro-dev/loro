@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
 use crate::sync::Mutex;
 use either::Either;
@@ -47,11 +47,6 @@ pub(crate) struct ContainerHistoryCache {
 pub(crate) struct ForCheckout {
     pub(crate) map: MapHistoryCache,
     pub(crate) movable_list: MovableListHistoryCache,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct HasImportingCacheMark {
-    _private: PhantomData<()>,
 }
 
 impl ForCheckout {
@@ -149,18 +144,14 @@ impl ContainerHistoryCache {
         self.for_importing.is_some()
     }
 
-    pub(crate) fn ensure_importing_caches_exist(&mut self) -> HasImportingCacheMark {
-        if self.for_importing.is_some() {
-            return HasImportingCacheMark {
-                _private: PhantomData,
-            };
+    pub(crate) fn ensure_importing_caches_exist(
+        &mut self,
+    ) -> &FxHashMap<ContainerIdx, TreeOpGroup> {
+        if self.for_importing.is_none() {
+            self.for_importing = Some(FxHashMap::default());
+            self.init_cache_by_visit_all_change_slow(false, true);
         }
-
-        self.for_importing = Some(FxHashMap::default());
-        self.init_cache_by_visit_all_change_slow(false, true);
-        HasImportingCacheMark {
-            _private: PhantomData,
-        }
+        self.for_importing.as_ref().unwrap()
     }
 
     fn init_cache_by_visit_all_change_slow(&mut self, for_checkout: bool, for_importing: bool) {
@@ -174,7 +165,7 @@ impl ContainerHistoryCache {
 
         let (for_checkout_cache, for_importing_cache) =
             (&mut self.for_checkout, &mut self.for_importing);
-        self.change_store.index_all_changes(&mut |c| {
+        self.change_store.visit_all_changes_cold(&mut |c| {
             Self::insert_change_ops(
                 for_checkout_cache,
                 for_importing_cache,
@@ -258,14 +249,6 @@ impl ContainerHistoryCache {
         }
     }
 
-    pub(crate) fn get_tree(
-        &self,
-        container_idx: &ContainerIdx,
-        _: HasImportingCacheMark,
-    ) -> Option<&TreeOpGroup> {
-        self.for_importing.as_ref().unwrap().get(container_idx)
-    }
-
     pub(crate) fn has_cache(&self) -> bool {
         self.for_checkout.is_some()
     }
@@ -320,7 +303,7 @@ impl ContainerHistoryCache {
 
     pub(crate) fn set_shallow_root_store(&mut self, shallow_root_store: Option<Arc<GcStore>>) {
         self.shallow_root_state = shallow_root_store;
-        self.shallow_maps_seeded.clear();
+        self.free_all();
     }
 
     fn with_shallow_root_state<R>(
@@ -344,7 +327,7 @@ impl ContainerHistoryCache {
     /// together. Loading the entire shallow root can be expensive.
     pub(crate) fn ensure_shallow_map_seeded(&mut self, idx: ContainerIdx) {
         self.ensure_all_caches_exist();
-        if !self.shallow_maps_seeded.insert(idx) {
+        if self.shallow_root_state.is_none() || !self.shallow_maps_seeded.insert(idx) {
             return;
         }
         let cache = self.for_checkout.as_mut().unwrap();
@@ -682,12 +665,8 @@ impl MapHistoryCache {
         to: VersionLamportBound<'_>,
         oplog: &OpLog,
     ) {
-        #[cfg(feature = "low-memory")]
         let mut pending = smallvec::SmallVec::<[(usize, &MapHistoryCacheEntry); 4]>::new();
-        #[cfg(not(feature = "low-memory"))]
-        let mut read = |id| oplog.get_change_at(id);
-        #[cfg_attr(not(feature = "low-memory"), allow(clippy::unused_enumerate_index))]
-        for (_slot, (container, map)) in maps.iter_mut().enumerate() {
+        for (slot, (container, map)) in maps.iter_mut().enumerate() {
             map.updated.retain(|key, value| {
                 let Some(idx) = self.keys.get(key) else {
                     return false;
@@ -702,37 +681,25 @@ impl MapHistoryCache {
                     }
                     (Some(_), None) => *value = None,
                     (_, Some(entry)) => {
-                        #[cfg(feature = "low-memory")]
-                        {
-                            *value = None;
-                            pending.push((_slot, entry));
-                        }
-                        #[cfg(not(feature = "low-memory"))]
-                        {
-                            *value = Some(Self::entry_info(entry, &mut read));
-                        }
+                        *value = None;
+                        pending.push((slot, entry));
                     }
                 }
                 true
             });
         }
 
-        #[cfg(feature = "low-memory")]
-        {
-            // Within a peer Lamport order is counter order. Sort across maps:
-            // interleaved writes to many small maps share the same blocks.
-            // The original tables keep their iteration order for callbacks.
-            loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| {
-                (e.peer, e.lamport)
-            });
-            for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
-                let mut read = oplog.change_store().replay_reader();
-                for (slot, entry) in group {
-                    // The immutable index owns the interned keys for this entire read.
-                    let key = &self.keys.vec()[entry.key.1 as usize];
-                    let value = maps[*slot].1.updated.get_mut(key).unwrap();
-                    *value = Some(Self::entry_info(entry, &mut read));
-                }
+        // Within a peer Lamport order is counter order. Sort across maps:
+        // interleaved writes to many small maps share the same blocks.
+        // The original tables keep their iteration order for callbacks.
+        loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| (e.peer, e.lamport));
+        for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
+            let mut read = oplog.change_store().replay_reader();
+            for (slot, entry) in group {
+                // The immutable index owns the interned keys for this entire read.
+                let key = &self.keys.vec()[entry.key.1 as usize];
+                let value = maps[*slot].1.updated.get_mut(key).unwrap();
+                *value = Some(Self::entry_info(entry, &mut read));
             }
         }
     }

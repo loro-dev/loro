@@ -228,9 +228,6 @@ async function cargoBuild() {
         "--profile",
         profile,
       ];
-  // Include both storage paths in the JS package. A native workspace
-  // build must not enable these features on unrelated Rust consumers.
-  cmd.push("--features", "low-memory");
   // Set a link-time limit only when testing a bounded release build.
   const pages = Deno.env.get("LORO_WASM_MAX_PAGES");
   if (pages !== undefined) {

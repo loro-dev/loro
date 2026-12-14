@@ -173,7 +173,6 @@ pub(crate) fn restyle_text_diffs(
                 state.as_richtext_state_mut().and_then(|text| {
                     // A style lookup during plain-text undo must not expand
                     // all pages into individual rich-text chunks.
-                    #[cfg(feature = "low-memory")]
                     if !text.has_styles() {
                         return None;
                     }

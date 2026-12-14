@@ -143,37 +143,26 @@ wasm-bindgen snippets to CommonJS during the build and keep the package test's
 
 ## Node document pool
 
-Keep pooled calls synchronous. Route calls that can run user code through
-`ResidentDoc._withRaw` or `Root._withHandle`. Never park or free the document
-inside a nested call. Publish a replacement record only after a complete write.
-See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
+Keep pooled calls synchronous, route user-code paths through
+`ResidentDoc._withRaw` / `Root._withHandle`, never park or free inside nested
+calls, and preserve the `ResidentDoc._state` FSM and `disk.cjs` release
+invariants in
+[Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
 
 ## `toJSON` Architecture & Invariants
 
-`src/to_json/{mod,budget,walker,js_fallback}.rs` implements `LoroDoc.toJSON()`
-and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
-`LoroTree`) via a single monomorphized walker (`walker.rs`, `JsonSink` +
-`ContainerSource`):
+`src/to_json/{mod,budget,walker,js_fallback,read_cache}.rs` implements
+`LoroDoc.toJSON()` and attached container `toJSON()` via one iterative walker
+(`AnySink` + `AnySource`). Full `read_cache.rs`, `paged_snapshot.rs`, and
+upfront `importBatch` normalization invariants live in
+[context/wasm-low-memory.md](../../context/wasm-low-memory.md):
 
-- **Fast JSON path (`budget.rs` + `walker.rs`)**: Pairs `BudgetedJsonSink` with
-  private `LiveDocSource` to stream UTF-8 JSON into its staging buffer capped at
-  `headroom / 8` before every reserve, write, escape, cold-map rehash, and
-  refcount>1 map clone (`SharedMap` streams via owned `IntoIter` without a
-  temporary `Vec`, and refcount>1 `LoroValue::Map` checks `check_cloned_map`
-  **before** collecting). Drops `DocState` before calling `JSON.parse`.
-- **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
-  hold a `DocState` lock while constructing JS values or triggering re-entrant
-  JS/GC work. Keep `capture_eager` and `SnapshotRoots::capture` fallible in Rust.
-  Drop the state guard before converting even an error to JS. Only then use `JsValueSink` +
-  `SnapshotSource` (builds JS objects iteratively from owned/shared snapshots and
-  `ColdPostcard` bytes without touching `DocState`).
-- **Paged reads** in single-threaded WASM may copy bytes under a lock using
-  captured intrinsics only. Never accept user callbacks as a backing source.
-  `to_json/read_cache.rs` keeps private templates. It must return fresh mutable
-  arrays, objects and byte buffers, even when a caller mutates a previous result.
-  Each handle tracks its own reads. A container starts at a
-  single link and uses deep-value key order throughout its subtree.
-- **Key enumeration order**: Independent container `toJSON()` must match
-  `DocState::deep_value_of` key order without duplicating map key strings
-  (`SharedMap` exact-capacity reserve / `ColdPostcard::scan_container` single-pass
-  borrowed-offset rehash).
+- **Fast JSON path (`budget.rs`)**: Caps staging buffer at `headroom / 8` before
+  allocations/copies and drops `DocState` before `JSON.parse`.
+- **Two-phase fallback (`js_fallback.rs`)**: Never hold `DocState` while
+  constructing JS values or converting errors; capture fallibly in Rust first.
+- **Paged reads (`paged_snapshot.rs`)**: Copy bytes under locks via captured JS
+  intrinsics only (never user callbacks), and normalize batch inputs before
+  taking locks.
+- **Key order**: Independent container `toJSON()` matches
+  `DocState::deep_value_of` order without duplicating map key strings.

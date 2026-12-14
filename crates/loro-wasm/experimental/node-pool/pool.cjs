@@ -1,6 +1,22 @@
 "use strict";
 const loro = require("../../nodejs/index.js");
 
+function installRootMethods(Proto, { read = [], write = [] }) {
+  for (const method of read) {
+    Proto.prototype[method] = function (...args) {
+      return this._withHandle((h) => h[method](...args));
+    };
+  }
+  for (const method of write) {
+    Proto.prototype[method] = function (...args) {
+      return this._withHandle((h, doc) => {
+        doc._markDirty();
+        return h[method](...args);
+      });
+    };
+  }
+}
+
 // Opt-in residency control. All edits, commits and sync go through ordinary
 // LoroDoc methods. This small interface is for attached docs with named roots.
 // Call unwrap() before using arbitrary native objects, undo or custom settings.
@@ -28,15 +44,11 @@ function createDocPool(
   const records = new FinalizationRegistry((record) => {
     if (!closed) storage.release(record);
   });
-  function oldestParkable(exclude, minCleanBytes = 0) {
+  function oldestMatching(exclude, predicate) {
     let oldest;
     for (const doc of hot) {
       if (doc === exclude || (oldest && doc._used >= oldest._used)) continue;
-      if (
-        minCleanBytes &&
-        (doc._dirty || (doc._record?.size ?? 0) < minCleanBytes)
-      )
-        continue;
+      if (predicate && !predicate(doc)) continue;
       if (doc._canPark()) oldest = doc;
     }
     return oldest;
@@ -44,14 +56,18 @@ function createDocPool(
 
   function trim(exclude, target) {
     while (hot.size > target) {
-      if (!oldestParkable(exclude)?.park()) break;
+      if (!oldestMatching(exclude)?.park()) break;
     }
   }
 
   function makeRoom(exclude, bytes) {
     // Prefer one comparable clean snapshot over spilling unrelated small docs.
-    if (!oldestParkable(exclude, bytes)?.park())
-      trim(exclude, exclude._raw ? 1 : 0);
+    if (!oldestMatching(exclude, (d) => d._cleanRecordBytes() >= bytes)?.park())
+      trim(exclude, 0);
+  }
+
+  function isContainer(value) {
+    return value && typeof value === "object" && loro.isContainer(value);
   }
 
   class Root {
@@ -68,12 +84,9 @@ function createDocPool(
     _withHandle(run) {
       const doc = this._doc;
       if (!doc) throw new Error("Freed handle");
-      return doc._withRaw((raw) => {
+      return doc._withRaw(() => {
         if (this._epoch !== doc._epoch) {
-          const names = (doc._roots[this._method] ??= new Map());
-          if (!names.has(this._name))
-            names.set(this._name, raw[this._method](this._name));
-          this._handle = names.get(this._name);
+          this._handle = doc._getRootHandle(this._method, this._name);
           this._epoch = doc._epoch;
         }
         return run(this._handle, doc);
@@ -89,110 +102,82 @@ function createDocPool(
     get length() {
       return this._withHandle((h) => h.length);
     }
-    _write(method, a, b) {
-      return this._withHandle((h, doc) => {
-        doc._dirty = true;
-        return h[method](a, b);
-      });
-    }
   }
-  class Text extends Root {
-    insert(i, s) {
-      return this._write("insert", i, s);
-    }
-    delete(i, n) {
-      return this._write("delete", i, n);
-    }
-    insertUtf8(i, s) {
-      return this._write("insertUtf8", i, s);
-    }
-    deleteUtf8(i, n) {
-      return this._write("deleteUtf8", i, n);
-    }
-    push(s) {
-      return this._write("push", s);
-    }
-    toString() {
-      return this._withHandle((h) => h.toString());
-    }
-    toDelta() {
-      return this._withHandle((h) => h.toDelta());
-    }
-    slice(i, j) {
-      return this._withHandle((h) => h.slice(i, j));
-    }
-    sliceDelta(i, j) {
-      return this._withHandle((h) => h.sliceDelta(i, j));
-    }
-    sliceDeltaUtf8(i, j) {
-      return this._withHandle((h) => h.sliceDeltaUtf8(i, j));
-    }
-    iter(f) {
-      return this._withHandle((h) => h.iter(f));
-    }
-    charAt(i) {
-      return this._withHandle((h) => h.charAt(i));
-    }
-    getCursor(i, side) {
-      return this._withHandle((h) => h.getCursor(i, side));
-    }
-    getEditorOf(i) {
-      return this._withHandle((h) => h.getEditorOf(i));
-    }
-    convertPos(i, a, b) {
-      return this._withHandle((h) => h.convertPos(i, a, b));
-    }
-  }
+  class Text extends Root {}
+  installRootMethods(Text, {
+    write: ["insert", "delete", "insertUtf8", "deleteUtf8", "push"],
+    read: [
+      "toString",
+      "toDelta",
+      "slice",
+      "sliceDelta",
+      "sliceDeltaUtf8",
+      "iter",
+      "charAt",
+      "getCursor",
+      "getEditorOf",
+      "convertPos",
+    ],
+  });
   class List extends Root {
-    insert(i, v) {
-      return this._write("insert", i, v);
-    }
-    delete(i, n) {
-      return this._write("delete", i, n);
-    }
     toArray() {
       return this._withHandle((h, doc) => {
         const values = h.toArray();
-        if (values.some(isContainer)) doc._pinned = true;
+        if (values.some(isContainer)) doc._pin();
         return values;
       });
     }
   }
+  installRootMethods(List, { write: ["insert", "delete"] });
   class MapRoot extends Root {
-    set(k, v) {
-      return this._write("set", k, v);
-    }
-    delete(k) {
-      return this._write("delete", k);
-    }
     get(k) {
       return this._withHandle((h, doc) => {
         const value = h.get(k);
-        if (isContainer(value)) doc._pinned = true;
+        if (isContainer(value)) doc._pin();
         return value;
       });
     }
   }
-
-  function isContainer(value) {
-    return value && typeof value === "object" && loro.isContainer(value);
-  }
+  installRootMethods(MapRoot, { write: ["set", "delete"] });
 
   class ResidentDoc {
     constructor() {
       if (closed) throw new Error("Closed pool");
-      this._raw = null;
-      this._roots = null;
+      // Explicit lifecycle state machine:
+      // - `{ tag: "unopened" }`
+      // - `{ tag: "resident", raw, roots, snapshot: { record, size, clean } | null }`
+      // - `{ tag: "parked", record, size, peer }`
+      // - `{ tag: "freed" }`
+      this._state = { tag: "unopened" };
       this._subs = null;
       this._busy = 0;
       this._used = 0;
       this._epoch = 0;
-      this._record = null;
-      this._dirty = true;
-      this._peer = undefined;
-      this._freed = false;
+      this._writeVersion = 0;
       this._pinned = false;
       this._maybePending = false;
+    }
+    _markDirty() {
+      if (this._state.tag === "resident" && this._state.snapshot) {
+        this._state.snapshot.clean = false;
+      }
+      this._writeVersion++;
+    }
+    _pin() {
+      this._pinned = true;
+    }
+    _isBusy() {
+      return this._busy > 0;
+    }
+    _cleanRecordBytes() {
+      return this._state.tag === "resident" && this._state.snapshot?.clean
+        ? this._state.snapshot.size
+        : 0;
+    }
+    _getRootHandle(method, name) {
+      const names = (this._state.roots[method] ??= new Map());
+      if (!names.has(name)) names.set(name, this._state.raw[method](name));
+      return names.get(name);
     }
     getText(k) {
       return new Text(this, "getText", k);
@@ -204,121 +189,174 @@ function createDocPool(
       return new List(this, "getList", k);
     }
     _check() {
-      if (this._freed || closed) throw new Error("Closed document");
+      if (this._state.tag === "freed" || closed)
+        throw new Error("Closed document");
     }
     // All calls that can reenter JS must keep the document resident.
     // Only the outermost synchronous return or throw permits eviction again.
-    _withRaw(run) {
-      const raw = this._acquire();
+    _guardBusy(run) {
       this._busy++;
       try {
-        return run(raw);
+        return run();
       } finally {
         this._busy--;
       }
     }
+    _withRaw(run) {
+      const raw = this._acquire();
+      return this._guardBusy(() => run(raw));
+    }
     _acquire() {
       this._check();
       this._used = ++tick;
-      if (this._raw) return this._raw;
+      if (this._state.tag === "resident") return this._state.raw;
       // Reopening an evicted document allocates the same contiguous input
       // as an explicit import. Make room before reading a large record.
-      if (this._record?.size >= large) makeRoom(this, this._record.size);
+      // Evicting other docs calls `raw.free()`, which may synchronously fire
+      // pending event callbacks and mutate this doc's state; re-check below.
+      if (this._state.tag === "parked" && this._state.size >= large)
+        makeRoom(this, this._state.size);
       trim(null, capacity - 1);
+      this._check();
+      if (this._state.tag === "resident") return this._state.raw;
+      const prev = this._state;
       const raw = new loro.LoroDoc();
       try {
-        if (this._record !== null) {
-          const result = raw.import(storage.get(this._record));
+        if (prev.tag === "parked") {
+          const result = raw.import(storage.get(prev.record));
           if (result.pending) throw new Error("Incomplete snapshot on reload");
-          raw.setPeerId(this._peer);
+          raw.setPeerId(prev.peer);
           stats.reopens++;
         }
         if (this._subs)
           for (const sub of this._subs)
             sub.stop = raw.subscribeLocalUpdates(sub.f);
       } catch (err) {
+        // Clear any partially registered unsubscribe closures before freeing
+        // `raw` so later teardown never invokes a closure on a freed WASM doc.
+        if (this._subs) {
+          for (const sub of this._subs) sub.stop = null;
+        }
         raw.free();
         throw err;
       }
-      this._roots = Object.create(null);
-      this._raw = raw;
+      this._state = {
+        tag: "resident",
+        raw,
+        roots: Object.create(null),
+        snapshot:
+          prev.tag === "parked"
+            ? { record: prev.record, size: prev.size, clean: true }
+            : null,
+      };
       hot.add(this);
       stats.opens++;
       stats.high = Math.max(stats.high, hot.size);
       return raw;
     }
-    _release() {
-      if (!this._raw) return;
+    _detachHandles(roots) {
       if (this._subs)
         for (const sub of this._subs) {
-          sub.stop();
+          sub.stop?.();
           sub.stop = null;
         }
-      for (const key in this._roots)
-        for (const h of this._roots[key].values()) h.free();
-      this._roots = null;
-      this._epoch++;
-      this._raw.free();
-      this._raw = null;
-      hot.delete(this);
+      for (const key in roots)
+        for (const h of roots[key].values()) h.free();
     }
-    _dropRecord() {
-      if (this._record === null) return;
+    _releaseRecord(record) {
+      if (record === null) return;
       records.unregister(this);
-      storage.release(this._record);
-      this._record = null;
+      storage.release(record);
     }
     _store(snapshot) {
       // Write a new slot before releasing the previous version. The caller
       // owns the exported array and can change it as soon as export returns.
       const next = storage.put(snapshot);
-      this._dropRecord();
-      this._record = next;
+      const prevRecord = this._state.snapshot?.record ?? null;
+      this._releaseRecord(prevRecord);
+      this._state.snapshot = {
+        record: next,
+        size: snapshot.length,
+        clean: true,
+      };
       records.register(this, next, this);
+    }
+    _isSnapshotEligible(raw) {
+      return (
+        !this._pinned && !raw.getPendingTxnLength() && !raw.isDetached()
+      );
     }
     _canPark() {
       if (
-        !this._raw ||
+        this._state.tag !== "resident" ||
         this._busy ||
-        this._pinned ||
-        this._raw.getPendingTxnLength() ||
-        this._raw.isDetached()
+        !this._isSnapshotEligible(this._state.raw)
       )
         return false;
       // Normal snapshots omit updates that lack a dependency. Keep the doc
       // live until they resolve. Errors on import may also leave such updates.
       if (this._maybePending) {
-        if (this._raw.exportPendingUpdates()) return false;
+        if (this._state.raw.exportPendingUpdates()) return false;
         this._maybePending = false;
       }
       return true;
     }
     park() {
       if (!this._canPark()) return false;
-      return this._withRaw((raw) => {
-        this._peer = raw.peerIdStr;
-        if (this._dirty) {
+      // Guard `_busy` directly without calling `_acquire()` so a failed disk
+      // write does not bump `_used` and promote the victim to MRU.
+      return this._guardBusy(() => {
+        const { raw, roots } = this._state;
+        const peer = raw.peerIdStr;
+        if (!this._state.snapshot?.clean) {
           // Never discard a live document until the new record is complete.
           this._store(raw.export({ mode: "snapshot" }));
-          this._dirty = false;
         }
-        this._release();
+        const { record, size } = this._state.snapshot;
+        // Complete all JS state transitions before `raw.free()`, which may
+        // synchronously flush pending events and reenter user JS callbacks.
+        this._detachHandles(roots);
+        this._state = { tag: "parked", record, size, peer };
+        this._epoch++;
+        hot.delete(this);
         stats.evictions++;
+        raw.free();
         return true;
       });
     }
     free() {
+      if (this._state.tag === "freed") return;
       if (this._busy)
         throw new Error("Cannot free a document during a callback");
-      this._release();
-      this._subs = null;
-      if (!closed) this._dropRecord();
-      this._freed = true;
+      this._guardBusy(() => {
+        const prev = this._state;
+        let rawToFree = null;
+        let recordToDrop = null;
+        if (prev.tag === "resident") {
+          this._detachHandles(prev.roots);
+          this._epoch++;
+          hot.delete(this);
+          rawToFree = prev.raw;
+          recordToDrop = prev.snapshot?.record ?? null;
+        } else if (prev.tag === "parked") {
+          recordToDrop = prev.record;
+        }
+        this._subs = null;
+        if (!closed) this._releaseRecord(recordToDrop);
+        this._state = { tag: "freed" };
+        if (rawToFree) rawToFree.free();
+      });
     }
     subscribeLocalUpdates(f) {
       this._check();
       if (typeof f !== "function") throw new TypeError("Expected a callback");
-      const sub = { f, stop: this._raw?.subscribeLocalUpdates(f) };
+      const sub = {
+        f,
+        stop:
+          this._state.tag === "resident"
+            ? this._state.raw.subscribeLocalUpdates(f)
+            : null,
+      };
       // Most documents have one listener. An array preserves registration
       // order on reload without allocating a Set for every cold document.
       if (!this._subs) this._subs = [sub];
@@ -333,65 +371,48 @@ function createDocPool(
         sub.stop = null;
       };
     }
-    commit(options) {
-      return this._withRaw((raw) => raw.commit(options));
-    }
     export(options) {
       return this._withRaw((raw) => {
         // At capacity, reuse a full snapshot requested by the application.
-        // Only accept an ordinary snapshot option. Getters, partial exports
-        // and calls which could commit edits take the regular path.
+        // Only accept a plain `{ mode: "snapshot" }` object with no extra keys,
+        // getters, or pending edits.
         if (
           hot.size < capacity ||
           this._busy !== 1 ||
-          !this._dirty ||
-          this._pinned ||
+          this._state.snapshot?.clean ||
           this._maybePending ||
+          !this._isSnapshotEligible(raw) ||
           !options ||
+          typeof options !== "object" ||
+          Object.keys(options).length !== 1 ||
           Object.getOwnPropertyDescriptor(options, "mode")?.value !==
-            "snapshot" ||
-          raw.getPendingTxnLength()
+            "snapshot"
         )
           return raw.export(options);
 
-        // Reentrant writes set _dirty again. Never replace the backing record
-        // with an older version, even if a nested callback commits its edits.
-        let cached = false;
-        this._dirty = false;
-        try {
-          const bytes = raw.export({ mode: "snapshot" });
-          if (bytes.length >= large && !this._dirty) {
-            try {
-              this._store(bytes);
-              cached = true;
-            } catch {
-              // A full disk must not prevent the caller from saving. Keep
-              // the doc dirty so a later park will retry or report failure.
-            }
+        // Snapshot `_writeVersion` before exporting so a reentrant write
+        // cannot let an older snapshot mark the doc clean.
+        const versionBefore = this._writeVersion;
+        const bytes = raw.export({ mode: "snapshot" });
+        if (bytes.length >= large && this._writeVersion === versionBefore) {
+          try {
+            this._store(bytes);
+          } catch {
+            // A full disk must not prevent the caller from saving. Keep
+            // the doc dirty so a later park will retry or report failure.
           }
-          return bytes;
-        } finally {
-          if (!cached) this._dirty = true;
         }
+        return bytes;
       });
-    }
-    import(data) {
-      return this._load("import", data);
-    }
-    importUpdateBatch(data) {
-      return this._load("importUpdateBatch", data);
-    }
-    importBatch(data) {
-      return this._load("importBatch", data);
     }
     _load(method, data) {
       this._check();
       // A large fresh contiguous input buffer can require memory.grow even
       // with many free pages. Release inactive docs before allocating it.
-      if (method === "import" && data.length >= large)
+      if (method === "import" && data?.length >= large)
         makeRoom(this, data.length);
       return this._withRaw((raw) => {
-        this._dirty = true;
+        this._markDirty();
         try {
           const result = raw[method](data);
           if (result.pending) this._maybePending = true;
@@ -409,11 +430,18 @@ function createDocPool(
       return this._withRaw((raw) => raw.peerId);
     }
     unwrap() {
+      const raw = this._acquire();
       this._pinned = true;
-      return this._acquire();
+      return raw;
     }
   }
+  for (const method of ["import", "importUpdateBatch", "importBatch"]) {
+    ResidentDoc.prototype[method] = function (data) {
+      return this._load(method, data);
+    };
+  }
   for (const method of [
+    "commit",
     "exportPendingUpdates",
     "version",
     "oplogVersion",
@@ -445,9 +473,9 @@ function createDocPool(
     close() {
       if (closed) return;
       for (const d of hot)
-        if (d._busy) throw new Error("Cannot close pool during a callback");
-      for (const d of hot) d.free();
+        if (d._isBusy()) throw new Error("Cannot close pool during a callback");
       closed = true;
+      for (const d of [...hot]) d.free();
       storage.close();
     },
   };

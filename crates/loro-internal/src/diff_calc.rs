@@ -325,150 +325,166 @@ impl DiffCalculator {
         };
 
         loro_common::debug!("replay_base: {:?} mode={:?}", &replay_base, calc_mode);
-        #[cfg(feature = "low-memory")]
-        let mut can_scan_map_suffix = None;
+        let eligible_for_map_suffix_scan = is_once
+            && matches!(
+                origin_diff_mode,
+                DiffMode::Import | DiffMode::ImportGreaterUpdates
+            )
+            && !oplog.is_shallow()
+            && before.len() <= 256;
+        // Lazily check `has_history_cache` only if a Map container actually
+        // enters `DiffMode::Import`, avoiding its mutex on non-map diffs.
+        let mut allow_map_suffix_scan: Option<bool> = None;
         let mut affected_set = FxHashSet::default();
-        for item in iter {
-            let (change, (start_counter, end_counter), vv) = item?;
-            let mut visited = FxHashSet::default();
-            let change_peer = change.peer();
-            let before_peer_end = before.get(&change_peer).copied().unwrap_or(0);
-            let other_peers_include_before = {
-                let vv_ref = vv.borrow();
-                before.iter().all(|(&p, &end)| {
-                    p == change_peer || end <= 0 || vv_ref.get(&p).copied().unwrap_or(0) >= end
-                })
-            };
-            for_each_sliced_op_in_change(
-                &change,
-                start_counter,
-                end_counter,
-                &vv,
-                |idx| {
-                    changed_containers
-                        .as_ref()
-                        .is_none_or(|containers| containers.contains(&idx))
-                        && container_filter.is_none_or(|filter| filter(idx))
-                },
-                |vv, op| {
-                    let container = op.container;
-                    let depth = oplog.arena.get_depth(container);
-                    let (old_depth, calculator) = self.get_or_create_calc(container, depth);
-                    // checkout use the same diff_calculator, the depth of calculator is not updated
-                    // That may cause the container to be considered deleted
-                    if *old_depth != depth {
-                        *old_depth = depth;
-                    }
-
-                    if affected_set.insert(container) {
-                        // A container that also has ops in the concurrent old
-                        // history (a register, or the oplog would not have let
-                        // us replay from `before`) must resolve its values from
-                        // history instead of trusting the state's metadata.
-                        let container_mode = if concurrent_containers
+        let replay_res: loro_common::LoroResult<()> = (|| {
+            for item in iter {
+                let (change, (start_counter, end_counter), vv) = item?;
+                let mut visited = FxHashSet::default();
+                let change_peer = change.peer();
+                let before_peer_end = before.get(&change_peer).copied().unwrap_or(0);
+                let other_peers_include_before = {
+                    let vv_ref = vv.borrow();
+                    before.iter().all(|(&p, &end)| {
+                        p == change_peer || end <= 0 || vv_ref.get(&p).copied().unwrap_or(0) >= end
+                    })
+                };
+                for_each_sliced_op_in_change(
+                    &change,
+                    start_counter,
+                    end_counter,
+                    &vv,
+                    |idx| {
+                        changed_containers
                             .as_ref()
-                            .is_some_and(|set| set.contains(&container))
-                        {
-                            DiffMode::Import
-                        } else {
-                            calc_mode
-                        };
-                        // If an import already needs the full map index, only
-                        // collect keys. Avoid retaining incoming values as well.
-                        #[cfg(feature = "low-memory")]
-                        let container_mode = if container_mode == DiffMode::Import
-                            && matches!(calculator, ContainerDiffCalculator::Map(_))
-                            && !*can_scan_map_suffix.get_or_insert_with(|| {
-                                is_once
-                                    && matches!(
-                                        origin_diff_mode,
-                                        DiffMode::Import | DiffMode::ImportGreaterUpdates
-                                    )
-                                    && !oplog.is_shallow()
-                                    && before.len() <= 256
-                                    && !oplog.has_history_cache()
-                            }) {
-                            DiffMode::Checkout
-                        } else {
-                            container_mode
-                        };
-                        calculator.start_tracking(oplog, &replay_base, container_mode);
-                    }
-
-                    // A change whose version misses part of `before` is being
-                    // applied against a source state it never saw. When the
-                    // oplog proved which containers that missing history
-                    // touches, only those calculators lose their op context;
-                    // the others see exactly the state their ops were made in.
-                    let vv_includes_before = other_peers_include_before
-                        && (before_peer_end <= 0
-                            || vv.get(&change_peer).copied().unwrap_or(0) >= before_peer_end);
-                    if !vv_includes_before
-                        && concurrent_containers
-                            .as_ref()
-                            .is_none_or(|set| set.contains(&container))
-                    {
-                        calculator.mark_source_not_in_op_context();
-                    }
-
-                    // A replayed op concurrent with the replay base would
-                    // contradict the base's claimed criticality.
-                    debug_assert!(
-                        !replay_base_is_critical || vv.includes_vv(&replay_base),
-                        "op {}@{} is concurrent with a replay base claimed critical",
-                        op.counter,
-                        change_peer,
-                    );
-
-                    if calculator.ignores_ops_shared_by_both_versions() {
-                        let op_id = ID::new(change_peer, op.ctr_last());
-                        if before.includes_id(op_id) && after.includes_id(op_id) {
-                            return;
+                            .is_none_or(|containers| containers.contains(&idx))
+                            && container_filter.is_none_or(|filter| filter(idx))
+                    },
+                    |vv, op| {
+                        let container = op.container;
+                        let depth = oplog.arena.get_depth(container);
+                        let (old_depth, calculator) = self.get_or_create_calc(container, depth);
+                        // checkout use the same diff_calculator, the depth of calculator is not updated
+                        // That may cause the container to be considered deleted
+                        if *old_depth != depth {
+                            *old_depth = depth;
                         }
-                    }
 
-                    let checkout_vv = if visited.insert(container) {
-                        Some(vv)
-                    } else {
-                        // don't checkout if we have already checked out this container in this round
-                        None
-                    };
-                    calculator.apply_change(oplog, RichOp::new_by_change(&change, op), checkout_vv);
-                },
-            );
+                        if affected_set.insert(container) {
+                            // A container that also has ops in the concurrent old
+                            // history (a register, or the oplog would not have let
+                            // us replay from `before`) must resolve its values from
+                            // history instead of trusting the state's metadata.
+                            let container_mode = if concurrent_containers
+                                .as_ref()
+                                .is_some_and(|set| set.contains(&container))
+                            {
+                                DiffMode::Import
+                            } else {
+                                calc_mode
+                            };
+                            if let ContainerDiffCalculator::Map(map) = calculator {
+                                let track_mode = match container_mode {
+                                    DiffMode::Checkout => MapTrackMode::KeysOnly,
+                                    DiffMode::Import => {
+                                        let allow =
+                                            *allow_map_suffix_scan.get_or_insert_with(|| {
+                                                eligible_for_map_suffix_scan
+                                                    && !oplog.has_history_cache()
+                                            });
+                                        if allow {
+                                            MapTrackMode::ImportCandidates
+                                        } else {
+                                            MapTrackMode::KeysOnly
+                                        }
+                                    }
+                                    DiffMode::Linear => MapTrackMode::DirectLinear,
+                                    DiffMode::ImportGreaterUpdates => {
+                                        MapTrackMode::DirectGreaterUpdates
+                                    }
+                                };
+                                map.start_tracking_mode(track_mode);
+                            } else {
+                                calculator.start_tracking(oplog, &replay_base, container_mode);
+                            }
+                        }
+
+                        // A change whose version misses part of `before` is being
+                        // applied against a source state it never saw. When the
+                        // oplog proved which containers that missing history
+                        // touches, only those calculators lose their op context;
+                        // the others see exactly the state their ops were made in.
+                        let vv_includes_before = other_peers_include_before
+                            && (before_peer_end <= 0
+                                || vv.get(&change_peer).copied().unwrap_or(0) >= before_peer_end);
+                        if !vv_includes_before
+                            && concurrent_containers
+                                .as_ref()
+                                .is_none_or(|set| set.contains(&container))
+                        {
+                            calculator.mark_source_not_in_op_context();
+                        }
+
+                        // A replayed op concurrent with the replay base would
+                        // contradict the base's claimed criticality.
+                        debug_assert!(
+                            !replay_base_is_critical || vv.includes_vv(&replay_base),
+                            "op {}@{} is concurrent with a replay base claimed critical",
+                            op.counter,
+                            change_peer,
+                        );
+
+                        if calculator.ignores_ops_shared_by_both_versions() {
+                            let op_id = ID::new(change_peer, op.ctr_last());
+                            if before.includes_id(op_id) && after.includes_id(op_id) {
+                                return;
+                            }
+                        }
+
+                        let checkout_vv = if visited.insert(container) {
+                            Some(vv)
+                        } else {
+                            // don't checkout if we have already checked out this container in this round
+                            None
+                        };
+                        calculator.apply_change(
+                            oplog,
+                            RichOp::new_by_change(&change, op),
+                            checkout_vv,
+                        );
+                    },
+                );
+            }
+
+            // Resolve map values together (bounded suffix scan first, history cache
+            // fallback otherwise) before delivering child notifications in depth order.
+            self.resolve_map_diffs(
+                &affected_set,
+                oplog,
+                before,
+                before_frontiers,
+                after,
+                after_frontiers,
+            )
+        })();
+        if let Err(err) = replay_res {
+            for idx in affected_set {
+                if let Some(entry) = self.calculators.get_mut(&idx) {
+                    entry.inner.1.finish_this_round();
+                }
+            }
+            return Err(err);
         }
-
-        // One suffix scan resolves every importing map or none of them.
-        // Keep that decision local to this round, even for retained calculators.
-        #[cfg(feature = "low-memory")]
-        let imports_resolved =
-            can_scan_map_suffix == Some(true) && self.resolve_recent_map_imports(oplog, before)?;
-        #[cfg(not(feature = "low-memory"))]
-        let imports_resolved = false;
 
         // Because we need to get correct `bring_back` value that indicates container is created during this round of diff calc,
         // we need to iterate from parents to children. i.e. from smaller depth to larger depth.
         let mut new_containers = FxHashSet::default();
         let mut container_id_to_depth = FxHashMap::default();
         let round_tick = self.next_access_tick();
-        let mut maps = SmallVec::<[(ContainerIdx, MapDelta); 1]>::new();
         let mut all: Vec<(Option<NonZeroU32>, ContainerIdx)> = affected_set
             .into_iter()
             .map(|x| {
                 let entry = self.calculators.get_mut(&x).unwrap();
                 entry.last_used_tick = round_tick;
-                if let ContainerDiffCalculator::Map(map) = &mut entry.inner.1 {
-                    if map.current_mode == DiffMode::Checkout
-                        || (map.current_mode == DiffMode::Import && !imports_resolved)
-                    {
-                        maps.push((
-                            x,
-                            MapDelta {
-                                updated: std::mem::take(&mut map.changed),
-                            },
-                        ));
-                    }
-                }
                 (entry.inner.0, x)
             })
             .collect();
@@ -481,35 +497,6 @@ impl DiffCalculator {
             replay_base_vv: &replay_base,
             replay_base_is_critical,
         };
-        // Resolve map values together, before delivering child notifications
-        // in depth order. Frontier lookups also read cold history blocks.
-        if !maps.is_empty() {
-            use crate::history_cache::VersionLamportBound;
-            let from = VersionLamportBound {
-                vv: before,
-                max_lamport: max_lamport_for_frontiers(oplog, before_frontiers),
-            };
-            let to = VersionLamportBound {
-                vv: after,
-                max_lamport: max_lamport_for_frontiers(oplog, after_frontiers),
-            };
-            oplog.with_history_cache(|h| {
-                for (idx, _) in &maps {
-                    h.ensure_shallow_map_seeded(*idx);
-                }
-                h.get_checkout_index()
-                    .map
-                    .resolve_winners(&mut maps, from, to, oplog);
-            });
-            for (idx, delta) in maps {
-                let ContainerDiffCalculator::Map(map) =
-                    &mut self.calculators.get_mut(&idx).unwrap().inner.1
-                else {
-                    unreachable!()
-                };
-                map.changed = delta.updated;
-            }
-        }
         while !all.is_empty() {
             // sort by depth and lamport, ensure we iterate from top to bottom
             loro_common::compact_sort::sort_by_key(&mut all, |x| x.0);
@@ -635,36 +622,99 @@ impl DiffCalculator {
     }
 }
 
-#[cfg(feature = "low-memory")]
 impl DiffCalculator {
+    /// Resolve map diffs for all affected map calculators in this round.
+    ///
+    /// Maps tracking `ImportCandidates` try a bounded cold-suffix scan first so
+    /// monotonic imports avoid building the full map history index. Any maps
+    /// still unresolved (plus `KeysOnly` checkout maps) are resolved together
+    /// through `MapHistoryCache::resolve_winners`.
+    fn resolve_map_diffs(
+        &mut self,
+        affected: &FxHashSet<ContainerIdx>,
+        oplog: &OpLog,
+        before: &VersionVector,
+        before_frontiers: &Frontiers,
+        after: &VersionVector,
+        after_frontiers: &Frontiers,
+    ) -> loro_common::LoroResult<()> {
+        let mut earliest: Option<Lamport> = None;
+        let mut has_import_candidates = false;
+        for &idx in affected {
+            let Some(calc) = self.calculators.get(&idx) else {
+                continue;
+            };
+            if let ContainerDiffCalculator::Map(map) = &calc.inner.1 {
+                if let Some(map_earliest) = map.earliest_import_candidate_lamport() {
+                    has_import_candidates = true;
+                    earliest =
+                        Some(earliest.map_or(map_earliest, |x: Lamport| x.min(map_earliest)));
+                } else if map.has_import_candidates_mode() {
+                    has_import_candidates = true;
+                }
+            }
+        }
+
+        let imports_resolved = has_import_candidates
+            && earliest.is_some_and(|e| e < Lamport::MAX)
+            && self.resolve_recent_map_imports(earliest.unwrap(), oplog, before)?;
+
+        let mut maps = SmallVec::<[(ContainerIdx, MapDelta); 1]>::new();
+        for &idx in affected {
+            let entry = self.calculators.get_mut(&idx).unwrap();
+            if let ContainerDiffCalculator::Map(map) = &mut entry.inner.1 {
+                if let Some(delta) = map.resolve_or_take_for_history_cache(imports_resolved) {
+                    maps.push((idx, delta));
+                }
+            }
+        }
+        if maps.is_empty() {
+            return Ok(());
+        }
+
+        use crate::history_cache::VersionLamportBound;
+        let from = VersionLamportBound {
+            vv: before,
+            max_lamport: max_lamport_for_frontiers(oplog, before_frontiers),
+        };
+        let to = VersionLamportBound {
+            vv: after,
+            max_lamport: max_lamport_for_frontiers(oplog, after_frontiers),
+        };
+        oplog.with_history_cache(|h| {
+            for (idx, _) in &maps {
+                h.ensure_shallow_map_seeded(*idx);
+            }
+            h.get_checkout_index()
+                .map
+                .resolve_winners(&mut maps, from, to, oplog);
+        });
+        for (idx, delta) in maps {
+            let ContainerDiffCalculator::Map(map) =
+                &mut self.calculators.get_mut(&idx).unwrap().inner.1
+            else {
+                unreachable!()
+            };
+            map.set_resolved_delta(delta);
+        }
+        Ok(())
+    }
+
     /// A monotonic import only adds writes. A key changes winner iff the
     /// highest incoming (lamport, peer) beats every old write to the same
     /// key. Looking at live state is not sufficient because deleted roots
     /// and dead maps may no longer have their winning metadata.
     ///
     /// Each peer's lamport grows by at least one per counter. Starting at
-    /// its last *old* counter, scan only the suffix that can tie or beat
-    /// the earliest incoming candidate. Check the bound before modifying
-    /// any calculator and fall back to the full index for wide windows.
+    /// its last *old* counter, stream only the cold suffix that can tie or beat
+    /// the earliest incoming candidate (without pinning cold blocks in
+    /// `mem_parsed_kv`). Fall back to the full index for wide windows.
     fn resolve_recent_map_imports(
         &mut self,
+        earliest: Lamport,
         oplog: &OpLog,
         before: &VersionVector,
     ) -> loro_common::LoroResult<bool> {
-        let mut earliest = None;
-        for calc in self.calculators.values() {
-            if let ContainerDiffCalculator::Map(map) = &calc.inner.1 {
-                if map.current_mode == DiffMode::Import {
-                    for write in map.changed.values().flatten() {
-                        earliest =
-                            Some(earliest.map_or(write.lamp, |x: Lamport| x.min(write.lamp)));
-                    }
-                }
-            }
-        }
-        let Some(earliest) = earliest else {
-            return Ok(false);
-        };
         oplog.check_history_parsable()?;
         let mut spans = Vec::new();
         let mut remaining = 8192u32;
@@ -686,32 +736,33 @@ impl DiffCalculator {
             spans.push(IdSpan::new(peer, end - count as Counter, end));
         }
         for span in spans {
-            for change in oplog.change_store().try_iter_changes(span)? {
-                for op in change.ops.iter() {
-                    if op.counter < span.counter.start || op.counter >= span.counter.end {
-                        continue;
+            oplog
+                .change_store()
+                .visit_cold_span_changes(span, |change| {
+                    let start = change
+                        .ops
+                        .binary_search_by(|op| op.ctr_last().cmp(&span.counter.start))
+                        .unwrap_or_else(|e| e);
+                    for op in &change.ops.vec()[start..] {
+                        if op.counter >= span.counter.end {
+                            break;
+                        }
+                        if op.counter < span.counter.start {
+                            continue;
+                        }
+                        let InnerContent::Map(old) = &op.content else {
+                            continue;
+                        };
+                        let Some(calc) = self.calculators.get_mut(&op.container) else {
+                            continue;
+                        };
+                        let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 else {
+                            continue;
+                        };
+                        let old_lamp = RichOp::new_by_change(change, op).lamport();
+                        map.suppress_candidate_if_beaten(&old.key, old_lamp, change.peer());
                     }
-                    let InnerContent::Map(old) = &op.content else {
-                        continue;
-                    };
-                    let Some(calc) = self.calculators.get_mut(&op.container) else {
-                        continue;
-                    };
-                    let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 else {
-                        continue;
-                    };
-                    if map.current_mode != DiffMode::Import {
-                        continue;
-                    }
-                    let Some(Some(incoming)) = map.changed.get(&old.key) else {
-                        continue;
-                    };
-                    let old_lamp = RichOp::new_by_change(&change, op).lamport();
-                    if (old_lamp, change.peer()) >= (incoming.lamp, incoming.peer) {
-                        map.changed.remove(&old.key);
-                    }
-                }
-            }
+                })?;
         }
         Ok(true)
     }
@@ -964,44 +1015,163 @@ fn replay_container_ops(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapTrackMode {
+    /// Collect only touched keys; values are resolved via `MapHistoryCache`.
+    KeysOnly,
+    /// Collect highest incoming `(lamport, peer)` per key for a bounded cold
+    /// suffix scan; falls back to `MapHistoryCache` if the window is too wide.
+    ImportCandidates,
+    /// Directly accumulate winning writes for linear forward diffs.
+    DirectLinear,
+    /// Directly accumulate winning writes for strictly greater updates.
+    DirectGreaterUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectMapMode {
+    Linear,
+    ImportGreaterUpdates,
+}
+
+/// Phase-explicit state machine for [`MapDiffCalculator`].
+///
+/// Unresolved tracking states (`KeysOnly`, `ImportCandidates`) must transition
+/// through `DiffCalculator::resolve_map_diffs` into `Resolved` before
+/// `calculate_diff` is called; direct modes (`Direct`) bypass history-cache
+/// resolution.
+#[derive(Debug, Default)]
+enum MapCalcState {
+    #[default]
+    Idle,
+    KeysOnly(FxHashSet<InternalString>),
+    ImportCandidates(FxHashMap<InternalString, MapValue>),
+    Direct {
+        mode: DirectMapMode,
+        updated: FxHashMap<InternalString, Option<MapValue>>,
+    },
+    Resolved(MapDelta),
+}
+
 #[derive(Debug)]
 pub(crate) struct MapDiffCalculator {
-    /// In `ImportGreaterUpdates`/`Linear` this holds the resolved new value per key.
-    ///
-    /// In `Checkout` and ordinary `Import` the values come from the history
-    /// cache. Low-memory imports also keep candidate winners for a bounded
-    /// suffix scan. Only the key set matters on fallback: a key that no op in the
-    /// replayed span writes has the same ops on both sides and therefore the
-    /// same winner, so it cannot appear in the diff. Restricting the history
-    /// cache lookup to these keys keeps map diffing proportional to the update
-    /// instead of to the size of the map.
-    changed: FxHashMap<InternalString, Option<MapValue>>,
-    current_mode: DiffMode,
+    state: MapCalcState,
 }
 
 impl MapDiffCalculator {
     fn new() -> Self {
         Self {
-            changed: Default::default(),
-            current_mode: DiffMode::Checkout,
+            state: MapCalcState::Idle,
         }
+    }
+
+    fn start_tracking_mode(&mut self, mode: MapTrackMode) {
+        self.state = match mode {
+            MapTrackMode::KeysOnly => MapCalcState::KeysOnly(Default::default()),
+            MapTrackMode::ImportCandidates => MapCalcState::ImportCandidates(Default::default()),
+            MapTrackMode::DirectLinear => MapCalcState::Direct {
+                mode: DirectMapMode::Linear,
+                updated: Default::default(),
+            },
+            MapTrackMode::DirectGreaterUpdates => MapCalcState::Direct {
+                mode: DirectMapMode::ImportGreaterUpdates,
+                updated: Default::default(),
+            },
+        };
+    }
+
+    fn has_import_candidates_mode(&self) -> bool {
+        matches!(self.state, MapCalcState::ImportCandidates(_))
+    }
+
+    fn earliest_import_candidate_lamport(&self) -> Option<Lamport> {
+        let MapCalcState::ImportCandidates(candidates) = &self.state else {
+            return None;
+        };
+        candidates.values().map(|write| write.lamp).min()
+    }
+
+    fn suppress_candidate_if_beaten(
+        &mut self,
+        key: &InternalString,
+        old_lamp: Lamport,
+        peer: PeerID,
+    ) {
+        let MapCalcState::ImportCandidates(candidates) = &mut self.state else {
+            return;
+        };
+        if let Some(incoming) = candidates.get(key) {
+            if (old_lamp, peer) >= (incoming.lamp, incoming.peer) {
+                candidates.remove(key);
+            }
+        }
+    }
+
+    /// Finalize this map after the bounded suffix scan (`imports_resolved`).
+    /// Returns `Some(delta)` when the map still needs `MapHistoryCache`
+    /// resolution (leaving the calculator in `Idle` until `set_resolved_delta`
+    /// transitions it to `Resolved`), or `None` when already resolved / direct.
+    fn resolve_or_take_for_history_cache(&mut self, imports_resolved: bool) -> Option<MapDelta> {
+        match std::mem::take(&mut self.state) {
+            MapCalcState::KeysOnly(keys) => Some(MapDelta {
+                updated: keys.into_iter().map(|k| (k, None)).collect(),
+            }),
+            MapCalcState::ImportCandidates(candidates) => {
+                let updated = candidates.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                if imports_resolved {
+                    self.state = MapCalcState::Resolved(MapDelta { updated });
+                    None
+                } else {
+                    Some(MapDelta { updated })
+                }
+            }
+            other @ (MapCalcState::Idle
+            | MapCalcState::Direct { .. }
+            | MapCalcState::Resolved(_)) => {
+                self.state = other;
+                None
+            }
+        }
+    }
+
+    fn set_resolved_delta(&mut self, delta: MapDelta) {
+        debug_assert!(matches!(self.state, MapCalcState::Idle));
+        self.state = MapCalcState::Resolved(delta);
     }
 }
 
 impl DiffCalculatorMemory for MapDiffCalculator {
     fn estimated_bytes(&self) -> usize {
-        self.changed.capacity()
-            * (std::mem::size_of::<InternalString>() + std::mem::size_of::<Option<MapValue>>() + 8)
-            + self
-                .changed
-                .values()
-                .filter_map(|v| v.as_ref().and_then(|mv| mv.value.as_ref()))
-                .map(LoroValue::estimated_extra_heap_bytes)
-                .sum::<usize>()
+        match &self.state {
+            MapCalcState::Idle => 0,
+            MapCalcState::KeysOnly(keys) => {
+                keys.capacity() * (std::mem::size_of::<InternalString>() + 8)
+            }
+            MapCalcState::ImportCandidates(candidates) => {
+                candidates.capacity()
+                    * (std::mem::size_of::<InternalString>() + std::mem::size_of::<MapValue>() + 8)
+                    + candidates
+                        .values()
+                        .filter_map(|mv| mv.value.as_ref())
+                        .map(LoroValue::estimated_extra_heap_bytes)
+                        .sum::<usize>()
+            }
+            MapCalcState::Direct { updated, .. } | MapCalcState::Resolved(MapDelta { updated }) => {
+                updated.capacity()
+                    * (std::mem::size_of::<InternalString>()
+                        + std::mem::size_of::<Option<MapValue>>()
+                        + 8)
+                    + updated
+                        .values()
+                        .filter_map(|v| v.as_ref().and_then(|mv| mv.value.as_ref()))
+                        .map(LoroValue::estimated_extra_heap_bytes)
+                        .sum::<usize>()
+            }
+        }
     }
 
     fn release_transient_memory(&mut self, _idx: ContainerIdx) {
-        *self = Self::new();
+        self.state = MapCalcState::Idle;
     }
 }
 
@@ -1012,8 +1182,12 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         _vv: &crate::VersionVector,
         mode: DiffMode,
     ) {
-        self.changed.clear();
-        self.current_mode = mode;
+        let track_mode = match mode {
+            DiffMode::Checkout | DiffMode::Import => MapTrackMode::KeysOnly,
+            DiffMode::Linear => MapTrackMode::DirectLinear,
+            DiffMode::ImportGreaterUpdates => MapTrackMode::DirectGreaterUpdates,
+        };
+        self.start_tracking_mode(track_mode);
     }
 
     fn apply_change(
@@ -1023,36 +1197,51 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         _vv: Option<&crate::VersionVector>,
     ) {
         let map = op.raw_op().content.as_map().unwrap();
-        if self.current_mode == DiffMode::Checkout
-            || (!cfg!(feature = "low-memory") && self.current_mode == DiffMode::Import)
-        {
-            // The value is resolved from the history cache; only record which
-            // keys this span could have changed.
-            if !self.changed.contains_key(&map.key) {
-                self.changed.insert(map.key.clone(), None);
-            }
-            return;
-        }
-
         let lamp = op.lamport();
-        if let Some(Some(old)) = self.changed.get(&map.key) {
-            if (old.lamp, old.peer) > (lamp, op.peer) {
-                return;
+        match &mut self.state {
+            MapCalcState::KeysOnly(keys) => {
+                if !keys.contains(&map.key) {
+                    keys.insert(map.key.clone());
+                }
+            }
+            MapCalcState::ImportCandidates(candidates) => {
+                if let Some(old) = candidates.get(&map.key) {
+                    if (old.lamp, old.peer) > (lamp, op.peer) {
+                        return;
+                    }
+                }
+                candidates.insert(
+                    map.key.clone(),
+                    MapValue {
+                        value: map.value.clone(),
+                        peer: op.peer,
+                        lamp,
+                    },
+                );
+            }
+            MapCalcState::Direct { updated, .. } => {
+                if let Some(Some(old)) = updated.get(&map.key) {
+                    if (old.lamp, old.peer) > (lamp, op.peer) {
+                        return;
+                    }
+                }
+                updated.insert(
+                    map.key.clone(),
+                    Some(MapValue {
+                        value: map.value.clone(),
+                        peer: op.peer,
+                        lamp,
+                    }),
+                );
+            }
+            MapCalcState::Idle | MapCalcState::Resolved(_) => {
+                unreachable!("MapDiffCalculator::apply_change called outside tracking phase")
             }
         }
-        self.changed.insert(
-            map.key.clone(),
-            Some(MapValue {
-                value: map.value.clone(),
-                peer: op.peer,
-                lamp,
-            }),
-        );
     }
 
     fn finish_this_round(&mut self) {
-        self.changed.clear();
-        self.current_mode = DiffMode::Checkout;
+        self.state = MapCalcState::Idle;
     }
 
     fn calculate_diff(
@@ -1062,23 +1251,25 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         _info: DiffCalcVersionInfo,
         on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        match self.current_mode {
-            DiffMode::Checkout | DiffMode::Import => {
-                let updated = std::mem::take(&mut self.changed);
-                for write in updated.values().flatten() {
+        match std::mem::take(&mut self.state) {
+            MapCalcState::Resolved(delta) => {
+                for write in delta.updated.values().flatten() {
                     if let Some(LoroValue::Container(id)) = &write.value {
                         on_new_container(id);
                     }
                 }
-                (InternalDiff::Map(MapDelta { updated }), DiffMode::Checkout)
+                (InternalDiff::Map(delta), DiffMode::Checkout)
             }
-            DiffMode::ImportGreaterUpdates | DiffMode::Linear => {
-                let changed = std::mem::take(&mut self.changed);
-                let mode = self.current_mode;
-                // Reset this field to avoid we use `has_all` to cache the diff calc and use it next round
-                // (In the next round we need to use the checkout mode)
-                self.current_mode = DiffMode::Checkout;
-                (InternalDiff::Map(MapDelta { updated: changed }), mode)
+            MapCalcState::Direct { mode, updated } => {
+                let diff_mode = match mode {
+                    DirectMapMode::Linear => DiffMode::Linear,
+                    DirectMapMode::ImportGreaterUpdates => DiffMode::ImportGreaterUpdates,
+                };
+                (InternalDiff::Map(MapDelta { updated }), diff_mode)
+            }
+            MapCalcState::Idle => (InternalDiff::Map(MapDelta::new()), DiffMode::Checkout),
+            MapCalcState::KeysOnly(_) | MapCalcState::ImportCandidates(_) => {
+                unreachable!("MapDiffCalculator::calculate_diff called before resolve_map_diffs")
             }
         }
     }
@@ -2108,16 +2299,17 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                         );
                     }
                     InnerListOp::StyleEnd => {
-                        let (style_op, pos) = match last_style_start.take() {
-                            Some((style_op, pos)) => (style_op, pos),
-                            None => {
-                                let Some((style_op, pos)) = Self::style_for_end_anchor(oplog, &op)
-                                else {
-                                    panic!("Unhandled checkout case")
-                                };
-
-                                (Arc::new(style_op), pos as u32)
-                            }
+                        let matches_last = last_style_start.as_ref().is_some_and(|(s, _)| {
+                            s.peer == op.peer && s.cnt == op.id_start().counter - 1
+                        });
+                        let (style_op, pos) = if matches_last {
+                            last_style_start.take().unwrap()
+                        } else {
+                            let Some((style_op, pos)) = Self::style_for_end_anchor(oplog, &op)
+                            else {
+                                panic!("Unhandled checkout case")
+                            };
+                            (Arc::new(style_op), pos as u32)
                         };
                         assert_eq!(style_op.peer, op.peer);
                         assert_eq!(style_op.cnt, op.id_start().counter - 1);
@@ -2351,6 +2543,7 @@ struct MovableListInner {
 impl DiffCalculatorTrait for MovableListDiffCalculator {
     fn start_tracking(&mut self, _oplog: &OpLog, vv: &crate::VersionVector, mode: DiffMode) {
         self.list.source_not_in_op_context = false;
+        self.inner.changed_elements.clear();
         if self.list.reset_if_needed(vv) {
             self.inner.move_id_to_elem_id.clear();
         }
@@ -2699,7 +2892,6 @@ fn assert_single_map_value_diff(
     assert_eq!(value, Some(expected));
 }
 
-#[cfg(all(test, feature = "low-memory"))]
 #[test]
 fn checkout_lamport_bound_leaves_cold_endpoints_unparsed() {
     use crate::{cursor::PosType, LoroDoc};
@@ -2726,10 +2918,10 @@ fn checkout_lamport_bound_leaves_cold_endpoints_unparsed() {
     assert_eq!(doc.memory_stats().change_cache_bytes, before);
 }
 
-#[cfg(all(test, feature = "low-memory"))]
 #[test]
-fn recent_map_import_matches_full_index_for_ties_deletion_and_children() {
+fn recent_map_import_matches_full_index_and_falls_back_on_wide_window() {
     use crate::{loro::ExportMode, LoroDoc, MapHandler};
+    // 1. Bounded suffix scan: ties, deletions, child containers, and cold-cache preservation.
     for (a, b) in [(1, 2), (2, 1)] {
         let base = LoroDoc::new_auto_commit();
         base.set_peer_id(99).unwrap();
@@ -2771,13 +2963,16 @@ fn recent_map_import_matches_full_index_for_ties_deletion_and_children() {
         assert_eq!(m.get_last_editor("equal"), Some(2));
         assert_eq!(m.get("race"), (a < b).then(|| 2.into()));
         assert_eq!(m.get("child"), indexed.get_map("m").get("child"));
+        // Suffix scan must not have pinned peer 99's cold base block in `mem_parsed_kv`.
+        assert!(cold
+            .oplog()
+            .lock()
+            .change_store()
+            .unparsed_block_bytes(ID::new(99, 0))
+            .is_some());
     }
-}
 
-#[cfg(all(test, feature = "low-memory"))]
-#[test]
-fn recent_map_import_falls_back_for_a_wide_lamport_window() {
-    use crate::{loro::ExportMode, LoroDoc};
+    // 2. Wide lamport window (> 8192): falls back to full history cache.
     let left = LoroDoc::new_auto_commit();
     left.set_peer_id(1).unwrap();
     let right = LoroDoc::new_auto_commit();

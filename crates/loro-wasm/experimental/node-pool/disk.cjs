@@ -28,6 +28,7 @@ class TemporaryStorage {
     }
     files.register(this, this.fd, this);
     this._free = new Map();
+    this._released = new WeakSet();
     this._end = 0;
     this.stats = {
       fileBytes: 0,
@@ -38,6 +39,7 @@ class TemporaryStorage {
     };
   }
   put(bytes) {
+    if (this.fd === null) throw new Error("Closed storage");
     const size = bytes.length;
     // A few reusable size classes for short notes. Large documents grow
     // in smaller steps to limit padding while keeping the number of bins bounded.
@@ -55,7 +57,7 @@ class TemporaryStorage {
         i += n;
       }
     } catch (e) {
-      if (reuse !== undefined) this.release({ off, block });
+      if (reuse !== undefined) this._returnBlock(off, block);
       throw e;
     }
     this._end = Math.max(this._end, off + block);
@@ -64,7 +66,10 @@ class TemporaryStorage {
     this.stats.writtenBytes += size;
     return { off, size, block };
   }
-  get({ off, size }) {
+  get(record) {
+    if (this.fd === null) throw new Error("Closed storage");
+    if (this._released.has(record)) throw new Error("Released storage record");
+    const { off, size } = record;
     const bytes = new Uint8Array(size);
     for (let i = 0; i < size; ) {
       const n = fs.readSync(this.fd, bytes, i, size - i, off + i);
@@ -75,17 +80,23 @@ class TemporaryStorage {
     this.stats.readBytes += size;
     return bytes;
   }
-  release({ off, block }) {
+  _returnBlock(off, block) {
     const list = this._free.get(block);
     if (list) list.push(off);
     else this._free.set(block, [off]);
   }
+  release(record) {
+    if (this.fd === null || !record || this._released.has(record)) return;
+    this._released.add(record);
+    this._returnBlock(record.off, record.block);
+  }
   close() {
     if (this.fd === null) return;
-    files.unregister(this);
-    fs.closeSync(this.fd);
-    this._free.clear();
+    const fd = this.fd;
     this.fd = null;
+    this._free.clear();
+    files.unregister(this);
+    fs.closeSync(fd);
   }
 }
 module.exports = { TemporaryStorage };

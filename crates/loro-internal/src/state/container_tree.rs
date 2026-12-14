@@ -141,7 +141,6 @@ impl DocState {
                 .get_or_create_mut(idx)
                 .as_richtext_state_mut()
                 .ok_or_else(|| err("Missing text state"))?
-                .inner_mut()
                 .get_richtext_value()
         } else {
             match value {

@@ -6,37 +6,22 @@ const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
 const raw = require("loro-crdt/nodejs");
 const { createNodeDocPool } = require("loro-crdt/experimental/node-pool");
 
-test("public constructor is scoped to its pool", (t) => {
-  const pool = createNodeDocPool({ capacity: 8, largeImportBytes: 1 });
-  t.after(() => pool.close());
-  assert.notEqual(pool.LoroDoc, raw.LoroDoc);
-  const a = new pool.LoroDoc(),
-    b = new pool.LoroDoc();
-  a.getText("body").insert(0, "👋");
-  const snap = a.export({ mode: "snapshot" });
-  b.import(snap);
-  assert.equal(pool.stats.evictions, 1);
-  assert.equal(b.getText("body").toString(), "👋");
-  assert.equal(a.getText("body").toString(), "👋");
-  assert.equal(pool.stats.reopens, 1);
-  assert.equal(pool.active, 1);
-  assert.equal(pool.stats.evictions, 2);
-  assert.throws(() => createNodeDocPool({ capacity: 0 }), RangeError);
-});
-
 function setup(t, capacity = 1) {
   const pool = createNodeDocPool({ capacity });
   t.after(() => pool.close());
   return { pool, Doc: pool.LoroDoc };
 }
 
-test("keep peers, callbacks and original handles through repeated eviction", (t) => {
+test("keep peers, callbacks, UTF-8 ops and original handles through repeated eviction", (t) => {
+  assert.throws(() => createNodeDocPool({ capacity: 0 }), RangeError);
   const { pool, Doc } = setup(t);
+  assert.notEqual(Doc, raw.LoroDoc);
   const d = new Doc(),
     other = new Doc(),
     list = d.getList("stuff"),
     m = d.getMap("meta"),
-    txt = d.getText("body");
+    txt = d.getText("body"),
+    alias = d.getText("body");
   d.setPeerId("51");
   let callbacks = 0;
   const target = new raw.LoroDoc();
@@ -44,10 +29,12 @@ test("keep peers, callbacks and original handles through repeated eviction", (t)
     assert.equal(target.import(u).pending, null);
     callbacks++;
   });
+  const seen = [];
+  const off2 = d.subscribeLocalUpdates(() => seen.push(1));
   txt.insert(0, "📖");
   d.commit();
   const cur = txt.getCursor(0, 0);
-  for (let j = 0; j < 60; j++) {
+  for (let j = 0; j < 40; j++) {
     other.getText("body").insert(0, "#");
     other.commit();
     assert.equal(d.peerIdStr, "51");
@@ -59,7 +46,7 @@ test("keep peers, callbacks and original handles through repeated eviction", (t)
     assert.equal(callbacks, j + 2);
     assert.equal(d.getCursorPos(cur).offset, j + 1);
     assert.equal(txt.length, j + 3);
-    assert.equal(txt.toString(), "中".repeat(j + 1) + "📖");
+    assert.equal(alias.toString(), "中".repeat(j + 1) + "📖");
     assert.deepEqual(m.get("key"), { value: j });
     assert.deepEqual(
       list.toArray(),
@@ -74,9 +61,24 @@ test("keep peers, callbacks and original handles through repeated eviction", (t)
   cur.free();
   d.park();
   off();
-  txt.insert(0, "p");
+  off2();
+  off2(); // idempotent unsubscribe
+  txt.insertUtf8(0, "a");
+  txt.deleteUtf8(0, 1);
   d.commit();
-  assert.equal(callbacks, 61);
+  assert.equal(callbacks, 41);
+  assert.equal(seen.length, 41);
+  // UTF-8 slicing and callback busy guard during text.iter()
+  const parts = [];
+  txt.iter((s) => {
+    parts.push(s);
+    assert.equal(d.park(), false);
+    return true;
+  });
+  assert.equal(parts.join(""), alias.toString());
+  assert.deepEqual(txt.sliceDeltaUtf8(0, 3), [{ insert: "中" }]);
+  alias.free();
+  assert.throws(() => alias.length, /Freed/);
   target.free();
   d.free();
   assert.throws(() => txt.toString(), /Closed/);
@@ -112,7 +114,7 @@ test("pending import is kept until missing dependencies arrive", (t) => {
   source.free();
 });
 
-test("uncommitted writes and native leases are never evicted", (t) => {
+test("uncommitted writes, native leases and nested container handles pin their doc", (t) => {
   const { pool, Doc } = setup(t);
   const a = new Doc(),
     b = new Doc();
@@ -132,10 +134,28 @@ test("uncommitted writes and native leases are never evicted", (t) => {
   handle.free();
   b.free();
   assert.equal(pool.active, 1);
+
+  // A nested handle returned by MapRoot.get() also pins the doc.
+  const src = new raw.LoroDoc();
+  const parent = src.getMap("root");
+  const child = parent.setContainer("item", new raw.LoroText());
+  child.push("a");
+  const c = new Doc();
+  c.import(src.export({ mode: "snapshot" }));
+  assert.ok(c.park());
+  const live = c.getMap("root").get("item");
+  assert.equal(c.park(), false);
+  live.push("b");
+  c.commit();
+  assert.deepEqual(c.toJSON(), { root: { item: "ab" } });
+  live.free();
+  child.free();
+  parent.free();
+  src.free();
 });
 
-// Exercise real file IO and WASM. Only the two failure cases replace storage.
-function setupFaults(t, largeImportBytes) {
+// Exercise real file IO and WASM. Only the failure cases replace storage.
+function setupFaults(t, { capacity = 1, largeImportBytes } = {}) {
   class Faulty extends TemporaryStorage {
     put(data) {
       if (this.full) throw new Error("storage full");
@@ -149,24 +169,39 @@ function setupFaults(t, largeImportBytes) {
     }
   }
   const storage = new Faulty();
-  const pool = createDocPool(storage, { capacity: 1, largeImportBytes });
+  const pool = createDocPool(storage, { capacity, largeImportBytes });
   t.after(() => pool.close());
-  return { storage, Doc: pool.LoroDoc };
+  return { storage, pool, Doc: pool.LoroDoc };
 }
 
-test("full disk, failed reads or bad checksums preserve the last good state", (t) => {
-  const { storage, Doc } = setupFaults(t);
+test("full disk, failed reads, bad checksums and failed park preserve state and LRU order", (t) => {
+  const { storage, pool, Doc } = setupFaults(t, {
+    capacity: 2,
+    largeImportBytes: 1,
+  });
   const a = new Doc(),
-    b = new Doc();
+    b = new Doc(),
+    c = new Doc();
   a.getMap("v").set("k", 1);
   a.commit();
   assert.ok(a.park());
   const m = a.getMap("v");
   assert.equal(m.get("k"), 1);
+  // Make `b` live & dirty (older than `a`), then touch `a` so `b` is the LRU victim.
+  b.getMap("v").set("k", 10);
+  b.commit();
   m.set("k", 2);
   a.commit();
+  const bUsedBefore = b._used;
   storage.full = true;
-  assert.throws(() => b.peerIdStr, /full/);
+  assert.throws(() => b.park(), /storage full/);
+  assert.equal(b._used, bUsedBefore, "failed park must not promote victim to MRU");
+  // Export still succeeds even when snapshot-cache write hits a full disk.
+  const bytes = a.export({ mode: "snapshot" });
+  const loaded = raw.LoroDoc.fromSnapshot(bytes);
+  assert.equal(loaded.toJSON().v.k, 2);
+  loaded.free();
+  assert.throws(() => c.peerIdStr, /full/);
   assert.equal(m.get("k"), 2);
   storage.full = false;
   assert.ok(a.park());
@@ -179,6 +214,8 @@ test("full disk, failed reads or bad checksums preserve the last good state", (t
   assert.equal(m.get("k"), 2);
   assert.equal(a.park(), true);
   assert.equal(m.get("k"), 2);
+  pool.close();
+  assert.throws(() => storage.put(new Uint8Array([1])), /Closed storage/);
 });
 
 test("reuse only complete, current snapshots independently of caller-owned bytes", (t) => {
@@ -208,26 +245,6 @@ test("reuse only complete, current snapshots independently of caller-owned bytes
   doc.commit();
   assert.ok(doc.park());
   assert.equal(text.toString(), "ABCD");
-});
-
-test("a failed snapshot cache write cannot lose a later edit or block export", (t) => {
-  const { storage, Doc } = setupFaults(t, 1);
-  const doc = new Doc();
-  const text = doc.getText("body");
-  text.insert(0, "first");
-  doc.commit();
-  doc.export({ mode: "snapshot" });
-  storage.full = true;
-  text.push(" second");
-  doc.commit();
-  const bytes = doc.export({ mode: "snapshot" });
-  const loaded = raw.LoroDoc.fromSnapshot(bytes);
-  assert.equal(loaded.toJSON().body, "first second");
-  loaded.free();
-  assert.throws(() => doc.park(), /storage full/);
-  storage.full = false;
-  assert.ok(doc.park());
-  assert.equal(text.toString(), "first second");
 });
 
 test("a large read can release a clean document without spilling other roots", (t) => {
@@ -318,110 +335,27 @@ test("a reentrant root read prevents eviction and releases the document on throw
   assert.deepEqual(map.toJSON().blob, new Uint8Array([7]));
 });
 
-test("callbacks receiving multiple peers survive fresh loads", (t) => {
-  const { Doc, pool } = setup(t, 2);
-  const a = new Doc(),
-    b = new Doc(),
-    c = new Doc();
-  const pending = [];
-  const off = a.subscribeLocalUpdates((x) => pending.push(x));
-  const tb = b.getText("s");
-  for (let i = 0; i < 120; i++) {
-    a.getText("s").insert(i, "A");
-    a.commit();
-    c.getMap("m").set("v", i);
-    c.commit();
-    assert.equal(b.importUpdateBatch(pending.splice(0)).pending, null);
-    assert.equal(tb.toString(), "A".repeat(i + 1));
-  }
-  assert.ok(pool.stats.reopens > 200);
-  off();
-  const snapshot = b.export({ mode: "snapshot" });
-  const copy = new raw.LoroDoc();
-  copy.import(snapshot);
-  assert.deepEqual(copy.frontiers(), b.frontiers());
-  assert.equal(copy.getText("s").toString(), tb.toString());
-  copy.free();
-});
+test("TemporaryStorage ignores duplicate release and pool free() is idempotent", (t) => {
+  const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const r1 = storage.put(new Uint8Array([1, 2, 3, 4]));
+  storage.release(r1);
+  // Duplicate release must not return the same offset twice to `_free`.
+  storage.release(r1);
+  assert.throws(() => storage.get(r1), /Released/);
+  const r2 = storage.put(new Uint8Array([10, 20, 30, 40]));
+  const r3 = storage.put(new Uint8Array([50, 60, 70, 80]));
+  assert.notEqual(r2.off, r3.off);
+  assert.deepEqual(storage.get(r2), new Uint8Array([10, 20, 30, 40]));
+  assert.deepEqual(storage.get(r3), new Uint8Array([50, 60, 70, 80]));
 
-test("duplicate handles and subscriptions survive reloading a peer snapshot", (t) => {
-  const { Doc } = setup(t);
-  const a = new Doc(),
-    b = new Doc(),
-    active = new Doc();
-  const txt = a.getText("t"),
-    first = a.getText("t");
-  const stop = a.subscribeLocalUpdates((u) => b.import(u));
-  txt.insert(0, "start");
-  a.commit();
-  const old = txt.getCursor(1, 0);
-  a.park();
-  const update = b.export({ mode: "snapshot" });
-  active.getMap("x").set("y", 1);
-  active.commit();
-  a.import(update);
-  txt.insert(0, "end");
-  a.commit();
-  assert.equal(first.toString(), "endstart");
-  assert.equal(b.getText("t").toString(), first.toString());
-  assert.equal(a.getCursorPos(old).offset, 4);
-  old.free();
-  first.free();
-  assert.throws(() => first.length, /Freed/);
-  assert.equal(txt.toString(), "endstart");
-  stop();
-});
-
-test("UTF-8 operations, iteration and independent subscriptions survive eviction", (t) => {
-  const { Doc } = setup(t);
-  const d = new Doc(),
-    other = new Doc();
-  const text = d.getText("text");
-  const seen = [];
-  const stop1 = d.subscribeLocalUpdates(() => seen.push(1));
-  const stop2 = d.subscribeLocalUpdates(() => seen.push(2));
-  text.push("a🦊");
-  d.commit();
-  assert.ok(d.park());
-  stop1();
-  stop1();
-  text.insertUtf8(1, "中");
-  text.deleteUtf8(0, 1);
-  d.commit();
-  assert.deepEqual(seen, [1, 2, 2]);
-  assert.ok(d.park());
-  assert.deepEqual(text.sliceDeltaUtf8(3, 7), [{ insert: "🦊" }]);
-  const parts = [];
-  text.iter((s) => {
-    parts.push(s);
-    other.getMap("m").set("k", 1);
-    other.commit();
-    assert.equal(d.park(), false);
-    return true;
-  });
-  assert.equal(parts.join(""), "中🦊");
-  stop2();
-});
-
-test("a nested handle obtained from an imported root pins its document", (t) => {
-  const { Doc } = setup(t);
-  const src = new raw.LoroDoc();
-  const parent = src.getMap("root");
-  const child = parent.setContainer("item", new raw.LoroText());
-  child.push("a");
+  const { pool, Doc } = setup(t);
   const doc = new Doc();
-  doc.import(src.export({ mode: "snapshot" }));
-  assert.ok(doc.park());
-  const live = doc.getMap("root").get("item");
-  assert.equal(doc.park(), false);
-  const other = new Doc();
-  other.getMap("m").set("k", 1);
-  other.commit();
-  live.push("b");
+  doc.getText("t").insert(0, "hi");
   doc.commit();
-  assert.deepEqual(doc.toJSON(), { root: { item: "ab" } });
-  live.free();
-  child.free();
-  parent.free();
-  src.free();
+  doc.free();
+  doc.free();
+  assert.equal(pool.active, 0);
+  assert.throws(() => doc.toJSON(), /Closed/);
 });

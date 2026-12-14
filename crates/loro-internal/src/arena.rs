@@ -114,13 +114,49 @@ struct ArenaContainers {
     creator_resolver: Option<Arc<CreatorResolver>>,
 }
 
+/// String arena paired with its `op_tail_oversized` flag inside one `Arc`, so
+/// forked arenas sharing a `StrArena` share the exact same flag and every
+/// rollback/shrink keeps it in sync.
+#[derive(Default)]
+struct SharedStrArena {
+    arena: Mutex<StrArena>,
+    /// Set whenever `StrArena::alloc_op` pushes `op_tail` to or past
+    /// `OP_TAIL_BYTES`, so `finish_txn_storage` only locks `arena` when needed.
+    op_tail_oversized: std::sync::atomic::AtomicBool,
+}
+
+impl SharedStrArena {
+    #[inline]
+    fn lock(&self) -> crate::sync::MutexGuard<'_, StrArena> {
+        self.arena.lock()
+    }
+
+    #[inline]
+    fn note_op_tail_oversized(&self) {
+        self.op_tail_oversized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_op_tail_oversized(&self) {
+        self.op_tail_oversized
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn take_op_tail_oversized(&self) -> bool {
+        self.op_tail_oversized
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 #[derive(Default)]
 struct InnerSharedArena {
     // Container metadata is a single consistency domain. Keep it under one
     // mutex so container id/index/parent/depth updates cannot acquire locks in
     // inconsistent orders.
     containers: RwLock<ArenaContainers>,
-    str: Arc<Mutex<StrArena>>,
+    str: Arc<SharedStrArena>,
     /// The owning document's statistics flag; see [`crate::loro::DocStatsDirty`].
     /// The arena changes without the document's locks (handlers register
     /// containers, the creator resolver parses changes), so its writers mark it.
@@ -492,6 +528,7 @@ impl SharedArena {
             }
         }
 
+        self.inner.str.clear_op_tail_oversized();
         self.str_write().rollback(checkpoint.str);
     }
 
@@ -500,6 +537,7 @@ impl SharedArena {
     }
 
     pub(crate) fn rollback_str(&self, checkpoint: StrArenaCheckpoint) {
+        self.inner.str.clear_op_tail_oversized();
         self.str_write().rollback(checkpoint);
     }
 
@@ -640,9 +678,13 @@ impl SharedArena {
             })
             .map(|(i, id)| ContainerIdx::from_index_and_type(i as u32, id.container_type()))
             .collect();
-        for idx in discarded {
-            containers.parents.remove(&idx);
-            containers.depth[idx.to_index() as usize] = None;
+        if !discarded.is_empty() {
+            for idx in discarded {
+                containers.parents.remove(&idx);
+            }
+            // Clear all cached depths (including mergeable descendants whose
+            // own ContainerID is Root) so no stale depth survives reuse.
+            containers.depth.fill(None);
         }
     }
 
@@ -834,7 +876,6 @@ impl SharedArena {
     }
 
     #[inline]
-    #[cfg(feature = "low-memory")]
     pub(crate) fn convert_txn_op(&self, op: &RawOp, start_counter: Counter) -> Op {
         // A transaction only needs an owning slice. Keep these writes out
         // of the permanently indexed strings used by legacy decoders.
@@ -843,9 +884,12 @@ impl SharedArena {
             pos,
         }) = &op.content
         {
-            let slice = self
+            let (slice, oversized) = self
                 .str_write()
                 .alloc_op(str, ID::new(op.id.peer, start_counter));
+            if oversized {
+                self.inner.str.note_op_tail_oversized();
+            }
             return Op {
                 counter: op.id.counter,
                 container: op.container,
@@ -859,12 +903,9 @@ impl SharedArena {
         self.convert_raw_op(op)
     }
 
-    #[cfg(feature = "low-memory")]
-    pub(crate) fn finish_txn_storage(&self, atoms: usize) {
-        // One scalar uses at most four bytes. Avoid touching the arena on
-        // the common short edit path.
-        if atoms >= str_arena::OP_TAIL_BYTES / 4 {
-            self.str_write().finish_large_transaction()
+    pub(crate) fn finish_txn_storage(&self) {
+        if self.inner.str.take_op_tail_oversized() {
+            self.str_write().finish_large_transaction();
         }
     }
 
@@ -1068,6 +1109,7 @@ impl SharedArena {
             c.top_level_root_c_idx.shrink_to_fit();
             c.top_level_roots_by_name.shrink_to_fit();
         }
+        self.inner.str.clear_op_tail_oversized();
         self.str_write().shrink_spare_capacity();
     }
 }

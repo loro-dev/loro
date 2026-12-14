@@ -27,9 +27,12 @@ const REFAULT_COOLDOWN_EPOCHS: u64 = 16;
 const MAX_REFAULT_TRACKED: usize = 512;
 
 /// Bounded FIFO-evicting `ContainerIdx -> u64` epoch table.
+/// Each insert gets a monotonic `seq` so tombstones left by `remove()`/`retain()`
+/// can never alias a later re-insert of the same `idx` at the same `epoch`.
 struct BoundedEpochMap<const CAP: usize> {
-    map: FxHashMap<ContainerIdx, u64>,
+    map: FxHashMap<ContainerIdx, (u64, u64)>,
     order: VecDeque<(ContainerIdx, u64)>,
+    next_seq: u64,
 }
 
 impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
@@ -37,54 +40,57 @@ impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
+            next_seq: 1,
         }
     }
 }
 
 impl<const CAP: usize> BoundedEpochMap<CAP> {
     fn upsert(&mut self, idx: ContainerIdx, epoch: u64, keep_max: bool) {
-        let stored = if let Some(existing) = self.map.get_mut(&idx) {
+        let seq = self.next_seq;
+        if let Some((existing_epoch, existing_seq)) = self.map.get_mut(&idx) {
             let next = if keep_max {
-                (*existing).max(epoch)
+                (*existing_epoch).max(epoch)
             } else {
                 epoch
             };
-            if next == *existing {
+            if next == *existing_epoch {
                 return;
             }
-            *existing = next;
-            next
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *existing_epoch = next;
+            *existing_seq = seq;
         } else {
             while self.map.len() >= CAP {
-                let Some((old_idx, old_epoch)) = self.order.pop_front() else {
+                let Some((old_idx, old_seq)) = self.order.pop_front() else {
                     break;
                 };
-                if self.map.get(&old_idx).copied() == Some(old_epoch) {
+                if self.map.get(&old_idx).map(|&(_, s)| s) == Some(old_seq) {
                     self.map.remove(&old_idx);
                 }
             }
-            self.map.insert(idx, epoch);
-            epoch
-        };
-        self.order.push_back((idx, stored));
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.map.insert(idx, (epoch, seq));
+        }
+        self.order.push_back((idx, seq));
         if self.order.len() > CAP * 2 {
             self.order
-                .retain(|(i, e)| self.map.get(i).copied() == Some(*e));
+                .retain(|(i, s)| self.map.get(i).map(|&(_, cur)| cur) == Some(*s));
         }
     }
 
     #[inline]
     fn get(&self, idx: &ContainerIdx) -> Option<u64> {
-        self.map.get(idx).copied()
+        self.map.get(idx).map(|&(epoch, _)| epoch)
     }
 
     #[inline]
     fn remove(&mut self, idx: &ContainerIdx) -> Option<u64> {
-        self.map.remove(idx)
+        self.map.remove(idx).map(|(epoch, _)| epoch)
     }
 
-    fn retain(&mut self, f: impl FnMut(&ContainerIdx, &mut u64) -> bool) {
-        self.map.retain(f);
+    fn retain(&mut self, mut f: impl FnMut(&ContainerIdx, &mut u64) -> bool) {
+        self.map.retain(|idx, (epoch, _)| f(idx, epoch));
     }
 
     fn clear(&mut self) {
@@ -185,11 +191,6 @@ pub(crate) struct InnerStore {
     value_cache_queue: VecDeque<ContainerIdx>,
     /// Approximate heap bytes currently held by wrappers tracked in `value_cache_queue`.
     value_cache_bytes: usize,
-    /// True once the value cache or cold-state demotion has evicted at least one
-    /// wrapper since the last full KV scan. While this is set, `load_state == AllLoaded`
-    /// no longer implies `store` contains every entry in `kv`, so `load_all()`
-    /// must re-scan `kv` instead of short-circuiting.
-    evicted_since_full_load: bool,
     /// Clock hand for three-pass cold state demotion (`demote_cold_states`).
     demote_clock_hand: usize,
     /// Whether `self.arena` already has a KV parent resolver pointing at `self.kv`.
@@ -213,7 +214,21 @@ pub(crate) struct InnerStore {
 enum LoadState {
     Lazy,
     RootsLoaded,
-    AllLoaded,
+    /// `complete == true` means every KV entry is currently resident in `pages`;
+    /// once any wrapper is evicted, `complete` becomes `false` so `load_all()`
+    /// re-scans `kv`.
+    AllLoaded {
+        complete: bool,
+    },
+}
+
+impl LoadState {
+    #[inline]
+    fn mark_evicted(&mut self) {
+        if let Self::AllLoaded { complete } = self {
+            *complete = false;
+        }
+    }
 }
 
 impl std::fmt::Debug for InnerStore {
@@ -367,20 +382,29 @@ impl InnerStore {
             })
     }
 
-    fn iter_pages_mut(
+    fn iter_pages_mut_inner(
         pages: &mut [Option<Box<StorePage>>],
+        invalidate_stats: bool,
     ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
         pages
             .iter_mut()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(|(base, page)| {
-                page.cached_state_bytes.set(None);
+            .flat_map(move |(base, page)| {
+                if invalidate_stats {
+                    page.cached_state_bytes.set(None);
+                }
                 page.slots
                     .iter_mut()
                     .enumerate()
                     .filter_map(move |(offset, entry)| entry.as_mut().map(|c| (base + offset, c)))
             })
+    }
+
+    fn iter_pages_mut(
+        pages: &mut [Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        Self::iter_pages_mut_inner(pages, true)
     }
 
     fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
@@ -462,10 +486,7 @@ impl InnerStore {
         }
     }
 
-    fn load_entry_mut(
-        &mut self,
-        idx: ContainerIdx,
-    ) -> Option<(&mut ContainerWrapper, ContainerCreationContext<'_>)> {
+    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
         if !self.ensure_entry_loaded(idx) {
             return None;
         }
@@ -473,16 +494,21 @@ impl InnerStore {
         let ctx = Self::make_ctx(&self.config, &self.peer);
         let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
         entry.set_last_access_epoch(epoch);
-        Some((entry, ctx))
-    }
-
-    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
-        let (entry, ctx) = self.load_entry_mut(idx)?;
+        let dropped = entry.decode_state(idx, ctx).unwrap();
+        self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
         Some(entry.get_state_mut(idx, ctx))
     }
 
     pub(crate) fn get_container(&mut self, idx: ContainerIdx) -> Option<&State> {
-        let (entry, ctx) = self.load_entry_mut(idx)?;
+        if !self.ensure_entry_loaded(idx) {
+            return None;
+        }
+        let epoch = self.access_epoch;
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        entry.set_last_access_epoch(epoch);
+        let dropped = entry.decode_state(idx, ctx).unwrap();
+        self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
         Some(entry.get_state(idx, ctx))
     }
 
@@ -800,7 +826,7 @@ impl InnerStore {
                     }
                     // `pages` may no longer mirror `kv`: a full enumeration has
                     // to re-scan `kv` even in `AllLoaded` mode.
-                    self.evicted_since_full_load = true;
+                    self.load_state.mark_evicted();
                 }
             }
         }
@@ -811,19 +837,25 @@ impl InnerStore {
 
     /// Copy only resident overrides. Cloning the KV isolates this read from
     /// reentrant writes without decoding the whole graph under a lock.
-    #[cfg(feature = "low-memory")]
     pub(crate) fn snapshot_for_large_read(
         &mut self,
         read: crate::SnapshotRead<'_>,
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
-        use crate::SnapshotRead;
+        use crate::state::OverlayEntry;
+        const CACHED_READ_THRESHOLD_BYTES: usize = 256 * 1024;
+        const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
+        const CONTAINER_READ_MAX_OVERLAY: usize = 8 * 1024;
         let cache = matches!(
             read,
-            SnapshotRead::Cached | SnapshotRead::Incremental { .. }
+            crate::SnapshotRead::Cached | crate::SnapshotRead::Incremental { .. }
         );
         // Small documents are cheaper on the usual fast path. Avoid copying
         // a large mutable state to service a potentially tiny container read.
-        let threshold = if cache { 256 * 1024 } else { 1024 * 1024 };
+        let threshold = if cache {
+            CACHED_READ_THRESHOLD_BYTES
+        } else {
+            LARGE_READ_THRESHOLD_BYTES
+        };
         // A replica bootstrapped from incremental updates can have a
         // large resident graph and no encoded state at all. Its dirty
         // wrappers already form a complete overlay. Never flush, commit
@@ -836,15 +868,12 @@ impl InnerStore {
         // A large number of *clean* wrappers is common just after export.
         // Only modified ones need an overlay. Watch their count rather than
         // rejecting a read based on sparsely occupied store pages.
-        const MAX_OVERLAY: usize = 8 * 1024;
-        // A whole-document read will visit the graph anyway. Falling
-        // back to an eager snapshot there could load all the cold data.
-        if matches!(read, SnapshotRead::Container)
-            && self.live_pages > MAX_OVERLAY / PAGE_SIZE
+        if matches!(read, crate::SnapshotRead::Container)
+            && self.live_pages > CONTAINER_READ_MAX_OVERLAY / PAGE_SIZE
             && self
                 .iter_entries()
                 .filter(|(_, entry)| !entry.is_flushed())
-                .nth(MAX_OVERLAY)
+                .nth(CONTAINER_READ_MAX_OVERLAY)
                 .is_some()
         {
             return Ok(None);
@@ -854,7 +883,7 @@ impl InnerStore {
         // After a flush or a new KV generation even entries with an old
         // stamp may be requested by the consumer. Keep their values then.
         let already_rendered = match read {
-            SnapshotRead::Incremental {
+            crate::SnapshotRead::Incremental {
                 previous,
                 already_rendered,
             } if epoch
@@ -868,22 +897,26 @@ impl InnerStore {
         };
         let stamp = cache.then(|| std::sync::Arc::new(()));
         let ctx = Self::make_ctx(&self.config, &self.peer);
-        for (slot, entry) in Self::iter_pages_mut(&mut self.pages) {
-            if entry.is_flushed() {
+        // Only dirty wrappers are read or stamped here; no wrapper transitions
+        // to/from materialized `State`, so page state byte caches stay valid.
+        for (slot, entry) in Self::iter_pages_mut_inner(&mut self.pages, false) {
+            let Some(marker) = entry.dirty_read_stamp(stamp.as_ref()) else {
                 continue;
-            }
+            };
             let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
             let id = self.arena.get_container_id(idx).unwrap();
-            let marker = stamp.as_ref().map(|s| entry.read_stamp(s));
-            let shallow = if already_rendered
-                .zip(marker.as_ref())
-                .is_some_and(|(f, stamp)| f(&id, stamp))
+            let value = if let Some(s) = marker
+                .as_ref()
+                .filter(|s| already_rendered.is_some_and(|f| f(&id, s)))
             {
-                None
+                OverlayEntry::AlreadyRendered(s.clone())
             } else {
-                Some(entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?)
+                OverlayEntry::Value {
+                    value: entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?,
+                    stamp: marker,
+                }
             };
-            overlay.insert(id, (shallow, marker));
+            overlay.insert(id, value);
         }
         let kv = self.kv.clone();
         kv.set_block_cache(SharedBlockCache::for_snapshot_read(1024 * 1024));
@@ -999,7 +1032,7 @@ impl InnerStore {
             |bytes, ctx| {
                 let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
                 let parent = container.parent().cloned();
-                container.decode_state(idx, ctx)?;
+                let _ = container.decode_state(idx, ctx)?;
                 let ids = container.try_get_state().unwrap().get_child_containers();
                 Ok((parent, ids))
             },
@@ -1091,8 +1124,15 @@ impl InnerStore {
     pub(crate) fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
         self.load_all();
         let ctx = Self::make_ctx(&self.config, &self.peer);
+        let value_cache_bytes = &mut self.value_cache_bytes;
+        let value_cache_queue = &mut self.value_cache_queue;
         Self::iter_pages_mut(&mut self.pages).map(move |(slot, c)| {
             let idx = ContainerIdx::from_index_and_type(slot as u32, c.kind());
+            let dropped = c.decode_state(idx, ctx).unwrap();
+            *value_cache_bytes = value_cache_bytes.saturating_sub(dropped);
+            if *value_cache_bytes == 0 {
+                value_cache_queue.clear();
+            }
             c.get_state_mut(idx, ctx)
         })
     }
@@ -1125,6 +1165,15 @@ impl InnerStore {
     }
 
     pub(crate) fn flush(&mut self) {
+        // Containers created inside an active rollback journal must stay out of
+        // `self.kv` so `remove_created()` can drop them cleanly on rollback.
+        let journal_set: Option<FxHashSet<ContainerIdx>> = (!self.created_journal_stack.is_empty())
+            .then(|| {
+                self.created_journal_stack
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect()
+            });
         let deleted = self.config.deleted_root_containers.lock();
         let mut updates = Vec::new();
         let mut deleted_roots = Vec::new();
@@ -1141,10 +1190,13 @@ impl InnerStore {
                     continue;
                 };
                 let idx = ContainerIdx::from_index_and_type((base + offset) as u32, c.kind());
+                if journal_set.as_ref().is_some_and(|set| set.contains(&idx)) {
+                    continue;
+                }
                 let cid = arena.get_container_id(idx).unwrap();
                 if cid.is_root() && deleted.contains(&cid) && c.is_deleted_root_value_cleared() {
                     deleted_roots.push(cid.to_bytes());
-                    c.set_flushed(true);
+                    c.mark_flushed();
                     continue;
                 }
 
@@ -1154,7 +1206,7 @@ impl InnerStore {
 
                 let cid: Bytes = cid.to_bytes().into();
                 let value = c.encode();
-                c.set_flushed(true);
+                c.mark_flushed();
                 updates.push((cid, value));
             }
         }
@@ -1181,7 +1233,6 @@ impl InnerStore {
         self.live_pages = 0;
         self.value_cache_queue.clear();
         self.value_cache_bytes = 0;
-        self.evicted_since_full_load = false;
         self.demote_clock_hand = 0;
         self.demote_epoch = 0;
         self.access_epoch = 1;
@@ -1234,7 +1285,7 @@ impl InnerStore {
     }
 
     pub fn load_all(&mut self) {
-        if self.load_state == LoadState::AllLoaded && !self.evicted_since_full_load {
+        if self.load_state == (LoadState::AllLoaded { complete: true }) {
             return;
         }
 
@@ -1259,8 +1310,7 @@ impl InnerStore {
             }
         });
 
-        self.evicted_since_full_load = false;
-        self.load_state = LoadState::AllLoaded;
+        self.load_state = LoadState::AllLoaded { complete: true };
     }
 
     pub fn load_root_containers(&mut self) -> LoadAllFlag {
@@ -1350,12 +1400,11 @@ impl InnerStore {
             pages: Vec::new(),
             live_pages: 0,
             kv,
-            load_state: LoadState::AllLoaded,
+            load_state: LoadState::AllLoaded { complete: true },
             config,
             peer,
             value_cache_queue: VecDeque::new(),
             value_cache_bytes: 0,
-            evicted_since_full_load: false,
             demote_clock_hand: 0,
             parent_resolver_installed: false,
             created_journal_stack: Vec::new(),
@@ -1630,7 +1679,7 @@ impl InnerStore {
                     .map_or(0, StorePage::overhead_bytes);
                 let page_freed = page_overhead_before.saturating_sub(page_overhead_after);
                 let freed = entry_bytes.saturating_add(page_freed);
-                self.evicted_since_full_load = true;
+                self.load_state.mark_evicted();
                 reclaimed = reclaimed.saturating_add(freed);
                 cur_bytes = cur_bytes.saturating_sub(freed);
                 self.demote_clock_hand = (slot + 1) % total_slots;

@@ -4,16 +4,15 @@ use loro_common::OrderedMap;
 pub use loro_kv_store::compress::CompressionType;
 #[cfg(not(target_arch = "wasm32"))]
 pub use loro_kv_store::FileKvStore;
-pub use loro_kv_store::{MemKvConfig, MemKvStore, SharedBlockCache};
+pub use loro_kv_store::{
+    MemKvConfig, MemKvStore, ReadCursor, ReadRevision, SharedBlockCache, SnapshotSlice,
+    SnapshotSource, SnapshotWriter,
+};
 use std::ops::Bound;
 use std::sync::Arc;
 
-#[cfg(feature = "low-memory")]
-pub use loro_kv_store::{mem_store::ReadRevision, SnapshotSlice, SnapshotSource, SnapshotWriter};
-
 pub(crate) enum SnapshotInput {
     Owned(Bytes),
-    #[cfg(feature = "low-memory")]
     External(SnapshotSlice),
 }
 
@@ -27,7 +26,6 @@ impl SnapshotInput {
     pub(crate) fn import(self, store: &mut dyn KvStore) -> Result<(), String> {
         match self {
             Self::Owned(data) => store.import_all(data),
-            #[cfg(feature = "low-memory")]
             Self::External(data) => store.import_snapshot_slice(data),
         }
     }
@@ -35,8 +33,7 @@ impl SnapshotInput {
     pub(crate) fn into_bytes(self) -> Bytes {
         match self {
             Self::Owned(data) => data,
-            #[cfg(feature = "low-memory")]
-            Self::External(data) => data.load(0..data.len()),
+            Self::External(data) => data.load_all(),
         }
     }
 }
@@ -65,24 +62,25 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool;
     fn size(&self) -> usize;
     fn export_all(&mut self) -> Bytes;
-    #[cfg(feature = "low-memory")]
+    #[doc(hidden)]
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         vec![self.export_all().into()]
     }
     fn import_all(&mut self, bytes: Bytes) -> Result<(), String>;
-    #[cfg(feature = "low-memory")]
+    #[doc(hidden)]
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
-        self.import_all(bytes.load(0..bytes.len()))
+        self.import_all(bytes.load_all())
     }
-    /// Like [`Self::import_all`], but for callers that already guarantee the
-    /// blob's integrity via an outer checksum, so per-block checksums may be
-    /// skipped. The default falls back to the checked [`Self::import_all`]; only
-    /// override it where the fast path is safe (e.g. SsTable-backed stores).
+    /// Like [`Self::import_all`], but skips per-block checksum and structural
+    /// validation. Only safe for trusted bytes produced by this crate (or after
+    /// inner blocks have already been validated); an outer envelope checksum
+    /// alone is insufficient because malformed inner blocks can panic on lazy
+    /// reads. The default falls back to the checked [`Self::import_all`].
     fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all(bytes)
     }
-    #[cfg(feature = "low-memory")]
-    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
+    #[doc(hidden)]
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
         None
     }
     fn clone_store(&self) -> Arc<Mutex<dyn KvStore>>;
@@ -104,8 +102,11 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn set_block_cache(&mut self, _cache: SharedBlockCache) {}
     fn flush(&mut self) {}
     /// Optionally compress pending writes without merging old tables.
-    #[cfg(feature = "low-memory")]
-    fn seal_buffer(&mut self, _writer: Option<SnapshotWriter>) {}
+    #[doc(hidden)]
+    fn seal_buffer(&mut self) {}
+    /// Ensure this store is backed by a paged table using `writer`.
+    #[doc(hidden)]
+    fn seal_to_paged(&mut self, _writer: SnapshotWriter) {}
     /// The first failure to write spilled tables to disk since the previous call.
     /// Such tables stay in memory; only out-of-core backends report anything.
     fn take_spill_error(&mut self) -> Option<String> {
@@ -207,6 +208,10 @@ macro_rules! impl_kv_store_backend {
                 Box::new(self.empty_like())
             }
 
+            fn read_epoch(&mut self) -> Option<ReadRevision> {
+                Some(<$ty>::read_epoch(self))
+            }
+
             $($($extra)*)?
         }
     };
@@ -251,6 +256,26 @@ impl KvStore for SharedKvStore {
     fn take_spill_error(&mut self) -> Option<String> {
         self.0.lock().take_spill_error()
     }
+
+    fn export_segments(&mut self) -> Vec<SnapshotSlice> {
+        self.0.lock().export_segments()
+    }
+
+    fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
+        self.0.lock().import_snapshot_slice(bytes)
+    }
+
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
+        self.0.lock().read_epoch()
+    }
+
+    fn seal_buffer(&mut self) {
+        self.0.lock().seal_buffer()
+    }
+
+    fn seal_to_paged(&mut self, writer: SnapshotWriter) {
+        self.0.lock().seal_to_paged(writer)
+    }
 }
 
 fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
@@ -270,25 +295,17 @@ fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
 }
 
 impl_kv_store_backend!(MemKvStore, {
-    #[cfg(feature = "low-memory")]
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         MemKvStore::export_segments(self)
     }
-    #[cfg(feature = "low-memory")]
-    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
-        Some(MemKvStore::read_epoch(self))
-    }
-    #[cfg(feature = "low-memory")]
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         MemKvStore::import_snapshot_slice(self, bytes)
     }
-    #[cfg(feature = "low-memory")]
-    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
-        if let Some(write) = writer {
-            self.seal_to_writer(write);
-        } else {
-            MemKvStore::seal_buffer(self);
-        }
+    fn seal_buffer(&mut self) {
+        MemKvStore::seal_buffer(self);
+    }
+    fn seal_to_paged(&mut self, writer: SnapshotWriter) {
+        MemKvStore::seal_to_paged(self, writer);
     }
 });
 
@@ -344,36 +361,47 @@ mod default_binary_format {
 
     pub fn import(store: &mut impl super::KvStore, bytes: bytes::Bytes) -> Result<(), String> {
         let mut bytes: &[u8] = &bytes;
-        let mut last_key = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
 
         while !bytes.is_empty() {
             // Read the key
             let mut key = Vec::new();
-            if last_key.is_empty() {
-                let key_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-                let key_len = key_len as usize;
-                key.extend_from_slice(&bytes[..key_len]);
-                bytes = &bytes[key_len..];
-            } else {
-                let common_prefix_len = bytes[0] as usize;
-                bytes = &bytes[1..];
-                key.extend_from_slice(&last_key[..common_prefix_len]);
-                let suffix_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-                let suffix_len = suffix_len as usize;
-                key.extend_from_slice(&bytes[..suffix_len]);
-                bytes = &bytes[suffix_len..];
+            match &last_key {
+                None => {
+                    let key_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
+                    let key_len = usize::try_from(key_len).map_err(|_| "invalid key length")?;
+                    let key_bytes = bytes.get(..key_len).ok_or("truncated key")?;
+                    key.extend_from_slice(key_bytes);
+                    bytes = &bytes[key_len..];
+                }
+                Some(prev) => {
+                    let common_prefix_len = bytes[0] as usize;
+                    bytes = &bytes[1..];
+                    let prefix = prev
+                        .get(..common_prefix_len)
+                        .ok_or("invalid common prefix length")?;
+                    key.extend_from_slice(prefix);
+                    let suffix_len =
+                        leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
+                    let suffix_len =
+                        usize::try_from(suffix_len).map_err(|_| "invalid key suffix length")?;
+                    let suffix = bytes.get(..suffix_len).ok_or("truncated key suffix")?;
+                    key.extend_from_slice(suffix);
+                    bytes = &bytes[suffix_len..];
+                }
             }
 
             // Read the value
             let value_len = leb128::read::unsigned(&mut bytes).map_err(|e| e.to_string())?;
-            let value_len = value_len as usize;
-            let value = Bytes::copy_from_slice(&bytes[..value_len]);
+            let value_len = usize::try_from(value_len).map_err(|_| "invalid value length")?;
+            let value_bytes = bytes.get(..value_len).ok_or("truncated value")?;
+            let value = Bytes::copy_from_slice(value_bytes);
             bytes = &bytes[value_len..];
 
             // Store the key-value pair
             store.set(&key, value);
 
-            last_key = key;
+            last_key = Some(key);
         }
 
         Ok(())

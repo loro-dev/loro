@@ -52,7 +52,7 @@ macro_rules! impl_wasm_container_common {
     (
         $ty:ident,
         handler = $handler:path,
-        $(read_cache = $cache_ty:ty,)?
+        $(read_cache $(=> $rc:tt)?,)?
         kind = $kind_str:literal => $kind_ty:ty,
         attached = $attached_ty:ty,
         subscribe = $sub_mode:ident
@@ -60,13 +60,7 @@ macro_rules! impl_wasm_container_common {
     ) => {
         impl $ty {
             pub(crate) fn from_handler(handler: $handler) -> Self {
-                Self {
-                    handler,
-                    $(
-                        #[cfg(feature = "low-memory")]
-                        read_cache: <$cache_ty>::default(),
-                    )?
-                }
+                impl_wasm_container_common!(@init Self, handler $(, read_cache $(=> $rc)?)?)
             }
         }
 
@@ -116,6 +110,16 @@ macro_rules! impl_wasm_container_common {
         $( impl_wasm_container_common!(@extra $ty, $extra $(= $extra_ty)?); )*
     };
 
+    (@init $ty:ident, $handler:ident, read_cache) => {
+        $ty {
+            handler: $handler,
+            read_cache: Default::default(),
+        }
+    };
+    (@init $ty:ident, $handler:ident) => {
+        $ty { handler: $handler }
+    };
+
     (@subscribe $ty:ident, skip_ts) => {
         #[wasm_bindgen]
         impl $ty {
@@ -156,17 +160,12 @@ macro_rules! impl_wasm_container_common {
             /// Get the JSON representation of the container, resolving child containers recursively.
             #[wasm_bindgen(js_name = "toJSON")]
             pub fn to_json(&self) -> crate::JsResult<wasm_bindgen::JsValue> {
-                crate::to_json::handler_to_json_js_value(
-                    &self.handler,
-                    #[cfg(feature = "low-memory")]
-                    &self.read_cache,
-                )
+                crate::to_json::handler_to_json_js_value(&self.handler, &self.read_cache)
             }
 
             /// Override automatic caching for this attached handle. Results are
             /// independent. Disable or free the handle to drop its private cache.
             /// The document and other handles have independent settings.
-            #[cfg(feature = "low-memory")]
             #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
             pub fn set_json_cache_enabled(&self, enabled: bool) {
                 self.read_cache.set_enabled(enabled)
@@ -257,11 +256,7 @@ macro_rules! delegate_wasm {
 }
 
 mod container_tree;
-#[cfg(all(
-    feature = "low-memory",
-    target_arch = "wasm32",
-    not(target_feature = "atomics")
-))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod paged_snapshot;
 mod to_json;
 
@@ -579,7 +574,6 @@ struct RootEventSubState {
 
 #[wasm_bindgen]
 pub struct LoroDoc {
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
     doc: LoroDocInner,
     root_event_sub: Arc<Mutex<Option<RootEventSubState>>>,
@@ -877,48 +871,64 @@ fn with_js_str_checked<R>(arg: JsStrArg, f: impl FnOnce(&str) -> R) -> JsResult<
     Ok(f(&text))
 }
 
-fn js_u8_byte_len(val: &JsValue) -> usize {
-    if let Some(u8_arr) = val.dyn_ref::<Uint8Array>() {
-        return u8_arr.byte_length() as usize;
-    }
-    if let Some(buf) = val.dyn_ref::<js_sys::ArrayBuffer>() {
-        return buf.byte_length() as usize;
-    }
-    Uint8Array::new(val).byte_length() as usize
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn normalize_u8_view(val: &JsValue) -> JsResult<(Uint8Array, usize)> {
+    paged_snapshot::normalize_u8_view(val)
 }
 
-fn js_u8_to_bytes_checked(
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn normalize_u8_view(val: &JsValue) -> JsResult<(Uint8Array, usize)> {
+    let view = match val.dyn_ref::<Uint8Array>() {
+        Some(u8_arr) => u8_arr.clone(),
+        None => Uint8Array::new(val),
+    };
+    let len = view.byte_length() as usize;
+    Ok((view, len))
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+fn read_u8_view(view: &Uint8Array, len: usize) -> Result<Vec<u8>, loro_internal::LoroError> {
+    paged_snapshot::read_u8_view(view, len)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn read_u8_view(view: &Uint8Array, _len: usize) -> Result<Vec<u8>, loro_internal::LoroError> {
+    Ok(view.to_vec())
+}
+
+fn u8_view_to_bytes_checked(
     doc: &LoroDocInner,
-    val: &JsValue,
+    view: &Uint8Array,
+    len: usize,
 ) -> Result<Bytes, loro_internal::LoroError> {
-    if let Some(u8_arr) = val.dyn_ref::<Uint8Array>() {
-        let len = u8_arr.byte_length() as usize;
-        doc.preflight_external_import_alloc(len)?;
-        return Ok(Bytes::from(u8_arr.to_vec()));
-    }
-    let u8_arr = Uint8Array::new(val);
-    let len = u8_arr.byte_length() as usize;
     doc.preflight_external_import_alloc(len)?;
-    Ok(Bytes::from(u8_arr.to_vec()))
+    Ok(Bytes::from(read_u8_view(view, len)?))
 }
 
-fn js_binary_array_info(data: JsBinaryArray) -> JsResult<(Array, usize, usize)> {
+/// Extract and normalize every element of `data` once up front (with zero Rust
+/// locks held) so streaming batch loaders never re-index the input array or
+/// invoke user JS getters/proxies under `txn` lock or `BatchImportGuard`.
+fn normalize_js_binary_array(data: JsBinaryArray) -> JsResult<(Vec<(Uint8Array, usize)>, usize)> {
     let array: Array = data.dyn_into()?;
     let len = array.length() as usize;
+    let mut views = Vec::with_capacity(len);
     let mut total_bytes = 0usize;
     for i in 0..len {
-        let item = array.get(i as u32);
-        let u8_len = js_u8_byte_len(&item);
-        total_bytes = total_bytes.saturating_add(u8_len);
+        let item = Reflect::get(&array, &JsValue::from(i as u32))?;
+        let (view, byte_len) = normalize_u8_view(&item)?;
+        total_bytes = total_bytes.saturating_add(byte_len);
+        views.push((view, byte_len));
     }
-    Ok((array, len, total_bytes))
+    Ok((views, total_bytes))
 }
 
-fn js_binary_array_to_bytes_checked(doc: &LoroDocInner, array: &Array) -> JsResult<Vec<Bytes>> {
-    let len = array.length();
-    let mut out = Vec::with_capacity(len as usize);
-    for i in 0..len {
-        out.push(js_u8_to_bytes_checked(doc, &array.get(i))?);
+fn normalized_views_to_bytes_checked(
+    doc: &LoroDocInner,
+    views: &[(Uint8Array, usize)],
+) -> JsResult<Vec<Bytes>> {
+    let mut out = Vec::with_capacity(views.len());
+    for (view, len) in views {
+        out.push(u8_view_to_bytes_checked(doc, view, *len)?);
     }
     Ok(out)
 }
@@ -982,18 +992,14 @@ fn parse_style_config(value: &JsValue) -> JsResult<StyleConfig> {
 #[allow(clippy::type_complexity)]
 fn make_streaming_batch_loaders<'a, M>(
     doc: &'a LoroDocInner,
-    array: &'a Array,
-    len: usize,
+    views: Vec<(Uint8Array, usize)>,
     mut on_key: impl FnMut(LoroResult<BatchBlobSortKey>) -> JsResult<M>,
 ) -> JsResult<Vec<(M, impl FnOnce() -> LoroResult<Bytes> + 'a)>> {
     let mut decode = BatchBlobSortKey::decoder();
-    let mut blobs = Vec::with_capacity(len);
-    for i in 0..len {
-        let item = array.get(i as u32);
-        let key = on_key(js_u8_to_bytes_checked(doc, &item).and_then(&mut decode))?;
-        blobs.push((key, move || {
-            js_u8_to_bytes_checked(doc, &array.get(i as u32))
-        }));
+    let mut blobs = Vec::with_capacity(views.len());
+    for (view, byte_len) in views {
+        let key = on_key(u8_view_to_bytes_checked(doc, &view, byte_len).and_then(&mut decode))?;
+        blobs.push((key, move || u8_view_to_bytes_checked(doc, &view, byte_len)));
     }
     Ok(blobs)
 }
@@ -1511,13 +1517,13 @@ delegate_wasm!(LoroDoc {
     /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
     #[wasm_bindgen(js_name = "reclaimMemory")]
     fn reclaim_memory(&self) -> f64 => {
-        self.forget_json();
+        self.read_cache.clear();
         self.doc.reclaim_memory() as f64
     };
     /// Reclaim memory and throw `MemoryLimitExceededError` if usage still exceeds `maxDocBytes`.
     #[wasm_bindgen(js_name = "tryReclaimToBudget")]
     fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> => {
-        self.forget_json();
+        self.read_cache.clear();
         Ok(doc_memory_stats_to_js(&self.doc.try_reclaim_to_budget()?)?.into())
     };
     /// Get the shallow json format of the document state.
@@ -1525,7 +1531,7 @@ delegate_wasm!(LoroDoc {
     fn get_shallow_value(&self) -> JsResult<JsLoroRootShallowValue> => Ok(JsValue::from(self.doc.get_value()).into());
     /// Get the json format of the entire document state.
     #[wasm_bindgen(js_name = "toJSON")]
-    fn to_json(&self) -> JsResult<JsValue> => self.read_json();
+    fn to_json(&self) -> JsResult<JsValue> => to_json::to_json_js_value(&self.doc, None, &self.read_cache);
     /// Debug the size of the history
     #[wasm_bindgen(js_name = "debugHistory")]
     fn debug_history(&self) => {
@@ -1577,30 +1583,11 @@ fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
 }
 
 impl LoroDoc {
-    fn read_json(&self) -> JsResult<JsValue> {
-        to_json::to_json_js_value(
-            &self.doc,
-            None,
-            #[cfg(feature = "low-memory")]
-            &self.read_cache,
-        )
-    }
-
-    fn forget_json(&self) {
-        #[cfg(feature = "low-memory")]
-        self.read_cache.clear();
-    }
-
     fn from_inner(doc: LoroDocInner) -> Self {
-        #[cfg(all(
-            feature = "low-memory",
-            target_arch = "wasm32",
-            not(target_feature = "atomics")
-        ))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         doc.oplog().lock().set_history_writer(paged_snapshot::store);
         Self {
             doc,
-            #[cfg(feature = "low-memory")]
             read_cache: Default::default(),
             root_event_sub: Arc::new(Mutex::new(None)),
         }
@@ -1622,7 +1609,6 @@ impl LoroDoc {
     /// Override automatic caching for repeated large document reads.
     /// Each toJSON() result is still mutable and independent. Reclaiming
     /// memory drops the cache. Pass false to prevent caching on this handle.
-    #[cfg(feature = "low-memory")]
     #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
     pub fn set_json_cache_enabled(&self, enabled: bool) {
         self.read_cache.set_enabled(enabled)
@@ -1672,11 +1658,7 @@ impl LoroDoc {
     }
 
     /// Create a loro document from the snapshot.
-    #[cfg(not(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    )))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: Vec<u8>) -> JsResult<LoroDoc> {
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot))?;
@@ -1687,11 +1669,7 @@ impl LoroDoc {
     /// Create a Loro document from the snapshot. In single-threaded WASM,
     /// compressed snapshots of 4 MiB or more use a private JS backing
     /// buffer. Small snapshots keep the contiguous WASM fast path.
-    #[cfg(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    ))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: &Uint8Array) -> JsResult<LoroDoc> {
         let doc = paged_snapshot::open_auto(snapshot)?;
@@ -1704,11 +1682,7 @@ impl LoroDoc {
     /// Pass true only for a whole, transferable ArrayBuffer you own. This
     /// detaches all views of the buffer, even if decoding subsequently fails.
     /// Requires ArrayBuffer.prototype.transferToFixedLength for transfer.
-    #[cfg(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    ))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     #[wasm_bindgen(js_name = "fromSnapshotPaged")]
     pub fn from_snapshot_paged(snapshot: &Uint8Array, transfer: Option<bool>) -> JsResult<LoroDoc> {
         let doc = paged_snapshot::open_paged(snapshot, transfer.unwrap_or(false))?;
@@ -1903,15 +1877,6 @@ impl LoroDoc {
         })
     }
 
-    #[cfg(not(feature = "low-memory"))]
-    /// Export the document based on the specified ExportMode.
-    pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
-        let export_mode = js_to_export_mode(mode)
-            .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
-        Ok(self.doc.export(export_mode)?)
-    }
-
-    #[cfg(feature = "low-memory")]
     /// Export the document based on the specified ExportMode.
     pub fn export(&self, mode: JsExportMode) -> JsResult<js_sys::Uint8Array> {
         let export_mode = js_to_export_mode(mode)
@@ -1999,7 +1964,8 @@ impl LoroDoc {
 
     /// Import snapshot or updates into current doc.
     pub fn import(&self, update_or_snapshot: JsUint8Array) -> JsResult<JsImportStatus> {
-        let bytes = js_u8_to_bytes_checked(&self.doc, &update_or_snapshot.into())?;
+        let (view, len) = normalize_u8_view(&update_or_snapshot.into())?;
+        let bytes = u8_view_to_bytes_checked(&self.doc, &view, len)?;
         let status = self.doc.import_bytes(bytes)?;
         Ok(import_status_to_js_value(status)?.into())
     }
@@ -2007,14 +1973,13 @@ impl LoroDoc {
     /// Import a batch of updates or snapshots.
     #[wasm_bindgen(js_name = "importBatch")]
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
-        let (array, len, total_bytes) = js_binary_array_info(data)?;
-        let status = if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |key| {
-                key.map_err(Into::into)
-            })?;
+        let (views, total_bytes) = normalize_js_binary_array(data)?;
+        let status = if views.len() > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
+            let blobs =
+                make_streaming_batch_loaders(&self.doc, views, |key| key.map_err(Into::into))?;
             self.doc.import_batch_with_loaders(blobs, false)?
         } else {
-            let blobs = js_binary_array_to_bytes_checked(&self.doc, &array)?;
+            let blobs = normalized_views_to_bytes_checked(&self.doc, &views)?;
             self.doc.import_batch_bytes(blobs)?
         };
         Ok(import_status_to_js_value(status)?.into())
@@ -2023,15 +1988,16 @@ impl LoroDoc {
     /// Import a batch of updates or snapshots and report what happened to each of them.
     #[wasm_bindgen(js_name = "importBatchDetailed")]
     pub fn import_batch_detailed(&self, data: JsBinaryArray) -> JsResult<JsImportBatchDetail> {
-        let (array, len, total_bytes) = js_binary_array_info(data)?;
-        let detail = if len == 0 {
+        let (views, total_bytes) = normalize_js_binary_array(data)?;
+        let detail = if views.is_empty() {
             self.doc.import_batch_detailed_bytes(Vec::new())?
-        } else if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, Ok)?;
+        } else if views.len() > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
+            let blobs = make_streaming_batch_loaders(&self.doc, views, Ok)?;
             self.doc.import_batch_detailed_with_loaders(blobs, false)?
         } else {
-            let blobs: Vec<_> = (0..len)
-                .map(|i| js_u8_to_bytes_checked(&self.doc, &array.get(i as u32)))
+            let blobs: Vec<_> = views
+                .iter()
+                .map(|(view, len)| u8_view_to_bytes_checked(&self.doc, view, *len))
                 .collect();
             self.doc
                 .import_batch_detailed_with_blob_results(blobs, false)?
@@ -2974,14 +2940,13 @@ impl LoroText {
 #[wasm_bindgen]
 pub struct LoroMap {
     handler: MapHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMap,
     handler = MapHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "Map" => JsMapStr,
     attached = JsLoroMapOrUndefined,
     subscribe = skip_ts,
@@ -3195,14 +3160,13 @@ macro_rules! impl_wasm_list_common {
 #[wasm_bindgen]
 pub struct LoroList {
     handler: ListHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroList,
     handler = ListHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "List" => JsListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3225,14 +3189,13 @@ delegate_wasm!(LoroList {
 #[wasm_bindgen]
 pub struct LoroMovableList {
     handler: MovableListHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMovableList,
     handler = MovableListHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "MovableList" => JsMovableListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3299,7 +3262,6 @@ impl LoroMovableList {
 #[wasm_bindgen]
 pub struct LoroTree {
     handler: TreeHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
@@ -3486,7 +3448,7 @@ impl LoroTreeNode {
 impl_wasm_container_common!(
     LoroTree,
     handler = TreeHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "Tree" => JsTreeStr,
     attached = JsLoroTreeOrUndefined,
     subscribe = skip_ts,

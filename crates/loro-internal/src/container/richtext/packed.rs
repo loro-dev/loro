@@ -5,16 +5,21 @@ use super::richtext_state::{
     impl_additive_btree, unicode_to_utf8_index, EntityRangeInfo, EntityRanges, PosCache, PosType,
     RichtextStateChunk,
 };
+use crate::utils::utf16::split_at_chars;
 use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
     BTree, Cursor, LeafIndex, LengthFinder,
 };
-use loro_common::{FxHashMap, IdFull, PeerID, ID};
+use loro_common::{FxHashMap, FxHashSet, IdFull, PeerID, ID};
 use std::ops::Range;
 
 const MAX_CHARS: usize = 1024;
 const MAX_RUNS: usize = 96;
 const STEP: usize = MAX_CHARS / 2;
+
+// Page stores `chars`, `utf16`, and byte offsets in `u16`. A page can hold at
+// most `MAX_CHARS + STEP` scalars before splitting, each at most 4 UTF-8 bytes.
+const _: () = assert!((MAX_CHARS + STEP) * 4 <= u16::MAX as usize);
 
 // All operations in one contiguous sequence have the same peer and the
 // same difference between Lamport timestamp and counter. Intern that pair
@@ -71,6 +76,27 @@ impl Sources {
         let (peer, bias) = self.sources[run.source as usize];
         IdFull::new(peer, run.counter, bias.wrapping_add(run.counter as u32))
     }
+
+    fn can_fit(&self, ids: impl Iterator<Item = IdFull>) -> bool {
+        let cap = (u16::MAX as usize) + 1;
+        let remaining = cap - self.sources.len();
+        let mut extra = FxHashSet::default();
+        for id in ids {
+            let key = (id.peer, id.lamport.wrapping_sub(id.counter as u32));
+            if !self.index.contains_key(&key) && extra.insert(key) && extra.len() > remaining {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct RunSlice<'a> {
+    page: &'a Page,
+    id_full: IdFull,
+    entity_start: usize,
+    chars: usize,
+    byte_range: Range<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,6 +168,11 @@ impl Page {
             return end;
         }
         let mut here = self.cursor;
+        debug_assert!(
+            self.text.is_char_boundary(here.bytes as usize)
+                && here.chars <= self.chars
+                && here.utf16 <= self.utf16
+        );
         let at = here.units(unit);
         if at == pos {
             return here;
@@ -378,13 +409,7 @@ pub(crate) struct PackedText {
 
 impl PackedText {
     pub fn len(&self, ty: PosType) -> usize {
-        let c = self.tree.root_cache();
-        (match ty {
-            PosType::Bytes => c.bytes,
-            PosType::Utf16 => c.utf16_len,
-            PosType::Event => c.event_len(),
-            _ => c.entity_len,
-        }) as usize
+        self.tree.root_cache().get_len(ty) as usize
     }
     /// Return the scalar offset for the op and the event offset for
     /// subscribers. The caller has already checked the bounds in `unit`.
@@ -413,8 +438,81 @@ impl PackedText {
         }
         self.tree.query::<LengthFinder>(&pos).unwrap().cursor
     }
-    pub fn register(&mut self, id: IdFull) -> bool {
-        self.sources.get(id).is_some()
+    /// Apply a plain-text delta atomically. Returns `false` without mutating
+    /// `self` if the delta contains any style anchor or would overflow the
+    /// `u16` source table, so the caller can promote to `Rich` cleanly.
+    pub(crate) fn try_apply_delta(
+        &mut self,
+        richtext: &loro_delta::DeltaRope<RichtextStateChunk, ()>,
+        mut out: Option<&mut crate::event::TextDiff>,
+    ) -> bool {
+        let mut non_empty_text = 0usize;
+        for item in richtext.iter() {
+            match item {
+                loro_delta::DeltaItem::Retain { .. } => {}
+                loro_delta::DeltaItem::Replace { value, .. } => match value {
+                    RichtextStateChunk::Text(t) => {
+                        if t.unicode_len() > 0 {
+                            non_empty_text += 1;
+                        }
+                    }
+                    _ => return false,
+                },
+            }
+        }
+        let max_sources = (u16::MAX as usize) + 1;
+        if self.sources.sources.len().saturating_add(non_empty_text) > max_sources {
+            let ids = richtext.iter().filter_map(|item| match item {
+                loro_delta::DeltaItem::Replace {
+                    value: RichtextStateChunk::Text(t),
+                    ..
+                } if t.unicode_len() > 0 => Some(t.id_full()),
+                _ => None,
+            });
+            if !self.sources.can_fit(ids) {
+                return false;
+            }
+        }
+
+        let (mut at, mut event) = (0, 0);
+        for e in richtext.iter() {
+            match e {
+                loro_delta::DeltaItem::Retain { len, .. } => at += len,
+                loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                    let RichtextStateChunk::Text(t) = value else {
+                        unreachable!()
+                    };
+                    let n = t.unicode_len() as usize;
+                    if let Some(ans) = out.as_deref_mut() {
+                        if n == 0 && *delete == 0 {
+                            continue;
+                        }
+                        let start = self.entity_index_to_event_index(at);
+                        if start > event {
+                            ans.push_retain(start - event, Default::default());
+                        }
+                        if *delete != 0 {
+                            ans.push_delete(self.entity_index_to_event_index(at + delete) - start);
+                        }
+                        if n > 0 {
+                            ans.push_insert(
+                                crate::utils::string_slice::StringSlice::from(t.bytes().clone()),
+                                Default::default(),
+                            );
+                        }
+                        event = start + t.event_len() as usize;
+                    }
+                    if *delete != 0 {
+                        self.delete(at, *delete);
+                    }
+                    if n > 0 {
+                        assert!(self.insert(at, t.as_str(), n, t.id_full()));
+                        at += n;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn insert(&mut self, mut pos: usize, mut s: &str, mut n: usize, id: IdFull) -> bool {
@@ -425,14 +523,7 @@ impl PackedText {
         let mut counter = id.counter;
         while n > 0 {
             let take = n.min(STEP);
-            let b = if take == n {
-                s.len()
-            } else if n == s.len() {
-                take
-            } else {
-                s.char_indices().nth(take).unwrap().0
-            };
-            let (part, rest) = s.split_at(b);
+            let (part, rest) = split_at_chars(s, n, take);
             let run = Run {
                 counter,
                 source,
@@ -472,48 +563,79 @@ impl PackedText {
             self.cache = live.then_some((c.leaf, pos - c.offset));
         }
     }
-    pub fn delete_ranges(&mut self, from: usize, to: usize) -> EntityRanges {
-        let mut out = EntityRanges::new();
+    /// Walk runs covering entity range `[from, to)` in page order, maintaining
+    /// a running byte/utf16 offset per page so non-ASCII pages stay O(page_bytes).
+    /// Returns the `(leaf, base_entity_offset)` of the first visited leaf.
+    fn for_each_run_in_range(
+        &self,
+        from: usize,
+        to: usize,
+        mut visit: impl FnMut(RunSlice<'_>),
+    ) -> Option<(LeafIndex, usize)> {
+        let mut first_leaf = None;
         let mut at = from;
         while at < to {
             let c = self.find(at, false);
-            if at == from {
-                self.cache = Some((c.leaf, at - c.offset))
+            if first_leaf.is_none() {
+                first_leaf = Some((c.leaf, at - c.offset));
             }
             let page = self.tree.get_elem(c.leaf).unwrap();
             let (i, mut off) = page.at(c.offset);
-            let mut offset = c.offset;
+            let ascii = page.text.len() == page.chars as usize;
+            let mut byte_pos = if ascii { c.offset } else { page.byte(c.offset) };
             for &r in &page.runs[i..] {
-                let len = (to - at).min(r.len as usize - off);
-                let event_len = if cfg!(feature = "wasm") && page.chars != page.utf16 {
-                    (page.locate(offset + len, PosType::Entity).utf16
-                        - page.locate(offset, PosType::Entity).utf16) as usize
+                let take = (to - at).min(r.len as usize - off);
+                let byte_end = if ascii {
+                    byte_pos + take
                 } else {
-                    len
+                    byte_pos + unicode_to_utf8_index(&page.text[byte_pos..], take).unwrap()
                 };
-                let id = self.sources.id(r).id().inc(off as i32);
-                match out.last_mut() {
-                    Some(x) if x.id_start.inc(x.entity_len() as i32) == id => {
-                        x.entity_end += len;
-                        x.event_len += event_len;
-                    }
-                    _ => out.push(EntityRangeInfo {
-                        id_start: id,
-                        entity_start: at,
-                        entity_end: at + len,
-                        event_len,
-                    }),
-                }
-                at += len;
+                visit(RunSlice {
+                    page,
+                    id_full: self.sources.id(r).inc(off as i32),
+                    entity_start: at,
+                    chars: take,
+                    byte_range: byte_pos..byte_end,
+                });
+                at += take;
                 if at == to {
-                    return out;
+                    return first_leaf;
                 }
                 off = 0;
-                offset += len;
+                byte_pos = byte_end;
             }
+        }
+        first_leaf
+    }
+
+    pub fn delete_ranges(&mut self, from: usize, to: usize) -> EntityRanges {
+        let mut out = EntityRanges::new();
+        let first_leaf = self.for_each_run_in_range(from, to, |run| {
+            let event_len = if cfg!(feature = "wasm") && run.page.chars != run.page.utf16 {
+                count_utf16(&run.page.text[run.byte_range.clone()], run.chars)
+            } else {
+                run.chars
+            };
+            let id = run.id_full.id();
+            match out.last_mut() {
+                Some(x) if x.id_start.inc(x.entity_len() as i32) == id => {
+                    x.entity_end += run.chars;
+                    x.event_len += event_len;
+                }
+                _ => out.push(EntityRangeInfo {
+                    id_start: id,
+                    entity_start: run.entity_start,
+                    entity_end: run.entity_start + run.chars,
+                    event_len,
+                }),
+            }
+        });
+        if first_leaf.is_some() {
+            self.cache = first_leaf;
         }
         out
     }
+
     pub fn id_position(&self, id: ID, event: bool) -> Option<usize> {
         let mut index = 0;
         for page in self.tree.iter() {
@@ -527,7 +649,7 @@ impl PackedText {
                     return Some(
                         index
                             + if event && cfg!(feature = "wasm") && page.chars != page.utf16 {
-                                page.text[..page.byte(offset)].encode_utf16().count()
+                                page.locate(offset, PosType::Entity).utf16 as usize
                             } else {
                                 offset
                             },
@@ -614,28 +736,14 @@ impl PackedText {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut at = start;
-        let end = start + n;
-        while at < end {
-            let c = self.find(at, false);
-            let p = self.tree.get_elem(c.leaf).unwrap();
-            let (i, mut off) = p.at(c.offset);
-            let mut offset = c.offset;
-            for &r in &p.runs[i..] {
-                let take = (end - at).min(r.len as usize - off);
-                let s = &p.text[p.byte(offset)..p.byte(offset + take)];
-                out.push(RichtextStateChunk::new_text(
-                    append_only_bytes::BytesSlice::from_bytes(s.as_bytes()),
-                    self.sources.id(r).inc(off as i32),
-                ));
-                at += take;
-                if at == end {
-                    return out;
-                }
-                off = 0;
-                offset += take;
-            }
-        }
+        self.for_each_run_in_range(start, start + n, |run| {
+            out.push(RichtextStateChunk::new_text(
+                append_only_bytes::BytesSlice::from_bytes(
+                    &run.page.text.as_bytes()[run.byte_range],
+                ),
+                run.id_full,
+            ));
+        });
         out
     }
     pub fn estimated_bytes(&self) -> usize {
@@ -681,14 +789,7 @@ impl PackedBuilder {
                 self.flush()
             }
             let take = n.min(MAX_CHARS - self.page.rle_len());
-            let bytes = if take == n {
-                s.len()
-            } else if n == s.len() {
-                take
-            } else {
-                s.char_indices().nth(take).unwrap().0
-            };
-            let (part, rest) = s.split_at(bytes);
+            let (part, rest) = split_at_chars(s, n, take);
             self.page.insert(
                 self.page.rle_len(),
                 part,
@@ -795,11 +896,7 @@ impl PackedText {
         if pos >= n || n == self.len(PosType::Entity) || self.position(pos, t).1 {
             return Ok(());
         }
-        Err(if t == PosType::Bytes {
-            loro_common::LoroError::UTF8InUnicodeCodePoint { pos }
-        } else {
-            loro_common::LoroError::UTF16InUnicodeCodePoint { pos }
-        })
+        Err(t.boundary_error(pos))
     }
     pub(crate) fn get_stable_position_at_event_index(&self, i: usize, t: PosType) -> Option<ID> {
         if i >= self.len(t) {
@@ -849,6 +946,22 @@ impl PackedText {
         b: usize,
         t: PosType,
     ) -> loro_common::LoroResult<Vec<(String, crate::delta::StyleMeta)>> {
+        if b < a {
+            return Err(loro_common::LoroError::EndIndexLessThanStartIndex { start: a, end: b });
+        }
+        if a == b {
+            return Ok(Vec::new());
+        }
+        let len = self.len(t);
+        if b > len {
+            return Err(loro_common::LoroError::OutOfBound {
+                pos: b,
+                len,
+                info: format!("Position: {b}, Len: {len}").into_boxed_str(),
+            });
+        }
+        self.validate_boundary(a, t)?;
+        self.validate_boundary(b, t)?;
         Ok(vec![(self.range_string(a, b, t), Default::default())])
     }
     pub(crate) fn to_text_delta(&self) -> Vec<crate::handler::TextDelta> {
@@ -891,6 +1004,17 @@ mod tests {
         for page in p.tree.iter() {
             assert_eq!(page.text.chars().count(), page.rle_len());
             assert_eq!(page.text.encode_utf16().count(), page.utf16 as usize);
+            assert!(page.text.is_char_boundary(page.cursor.bytes as usize));
+            assert_eq!(
+                page.text[..page.cursor.bytes as usize].chars().count(),
+                page.cursor.chars as usize
+            );
+            assert_eq!(
+                page.text[..page.cursor.bytes as usize]
+                    .encode_utf16()
+                    .count(),
+                page.cursor.utf16 as usize
+            );
             assert_eq!(
                 page.runs.iter().map(|r| r.len as usize).sum::<usize>(),
                 page.rle_len()

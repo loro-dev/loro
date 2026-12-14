@@ -15,7 +15,6 @@ pub mod diff_calc;
 pub mod handler;
 pub mod sync;
 pub use state::container_tree;
-#[cfg(feature = "low-memory")]
 pub use state::{SnapshotRead, SnapshotReader, SnapshotValue};
 
 use crate::sync::{AtomicBool, AtomicUsize};

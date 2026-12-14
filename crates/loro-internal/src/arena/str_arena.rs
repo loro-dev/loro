@@ -4,16 +4,13 @@ use append_only_bytes::{AppendOnlyBytes, BytesSlice};
 
 use crate::container::richtext::richtext_state::unicode_to_utf8_index;
 const INDEX_INTERVAL: u32 = 128;
-#[cfg(feature = "low-memory")]
-pub(super) const OP_TAIL_BYTES: usize = 128 * 1024;
+const OP_TAIL_BYTES: usize = 128 * 1024;
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct StrArena {
     bytes: AppendOnlyBytes,
     // Owning op slices do not need an ever-growing document-wide string index.
-    #[cfg(feature = "low-memory")]
     op_tail: AppendOnlyBytes,
-    #[cfg(feature = "low-memory")]
     op_transaction: Option<loro_common::ID>,
     unicode_indexes: Vec<Index>,
     len: Index,
@@ -66,15 +63,18 @@ impl StrArena {
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
-        let bytes = self.bytes_len();
-        #[cfg(feature = "low-memory")]
-        let bytes = bytes.saturating_add(self.op_tail.len());
-        bytes
+        self.bytes_len().saturating_add(self.op_tail.len())
     }
+    fn reset_op_tail(&mut self) {
+        self.op_tail = AppendOnlyBytes::new();
+        self.op_transaction = None;
+    }
+
     // Outstanding slices keep a sealed slab alive. Discarding the writable
     // handle never invalidates a committed operation, an undo step or an event.
-    #[cfg(feature = "low-memory")]
-    pub(super) fn alloc_op(&mut self, text: &str, start_id: loro_common::ID) -> BytesSlice {
+    // Returns `(slice, oversized)` where `oversized` reports whether `op_tail`
+    // has reached `OP_TAIL_BYTES` and should be released at transaction end.
+    pub(super) fn alloc_op(&mut self, text: &str, start_id: loro_common::ID) -> (BytesSlice, bool) {
         // Only roll the slab at a transaction boundary. Leave room for a
         // burst of adjacent writes: growing an AppendOnlyBytes changes its
         // backing allocation and splits otherwise mergeable event inserts.
@@ -90,14 +90,13 @@ impl StrArena {
         }
         let start = self.op_tail.len();
         self.op_tail.push_str(text);
-        self.op_tail.slice(start..)
+        let oversized = self.op_tail.len() >= OP_TAIL_BYTES;
+        (self.op_tail.slice(start..), oversized)
     }
 
-    #[cfg(feature = "low-memory")]
     pub(super) fn finish_large_transaction(&mut self) {
         if self.op_tail.len() >= OP_TAIL_BYTES {
-            self.op_tail = AppendOnlyBytes::new();
-            self.op_transaction = None;
+            self.reset_op_tail();
         }
     }
 
@@ -208,11 +207,7 @@ impl StrArena {
     }
 
     pub(crate) fn rollback(&mut self, checkpoint: StrArenaCheckpoint) {
-        #[cfg(feature = "low-memory")]
-        {
-            self.op_tail = AppendOnlyBytes::new();
-            self.op_transaction = None;
-        }
+        self.reset_op_tail();
         if checkpoint.bytes_len == 0 {
             *self = Self::default();
             return;
@@ -239,6 +234,7 @@ impl StrArena {
                 self.bytes = shrunk;
             }
         }
+        self.reset_op_tail();
         self.unicode_indexes.shrink_to_fit();
     }
 }
@@ -314,27 +310,34 @@ mod test {
         assert_eq!(slice.deref(), "二34567八九零一".as_bytes());
     }
 
-    #[cfg(feature = "low-memory")]
     #[test]
     fn crossing_op_buffer_limit_keeps_adjacent_inserts_mergeable() {
         use loro_common::ID;
         let mut arena = StrArena::default();
-        let prefix = arena.alloc_op(&"x".repeat(super::OP_TAIL_BYTES - 4), ID::new(11, 0));
+        let (prefix, prefix_oversized) =
+            arena.alloc_op(&"x".repeat(super::OP_TAIL_BYTES - 4), ID::new(11, 0));
+        assert!(!prefix_oversized);
         let start = ID::new(12, 0);
-        let a = arena.alloc_op("中", start);
-        let b = arena.alloc_op("🦊", start);
+        let (a, _) = arena.alloc_op("中", start);
+        let (b, _) = arena.alloc_op("🦊", start);
         assert!(a.can_merge(&b));
-        let next = arena.alloc_op("!", ID::new(12, 2));
+        let (next, _) = arena.alloc_op("!", ID::new(12, 2));
         assert!(!prefix.can_merge(&a));
         assert_eq!(next.as_ref(), b"!");
         assert_eq!(arena.storage_bytes(), 8);
         assert_eq!(prefix.len(), super::OP_TAIL_BYTES - 4);
         assert_eq!(a.as_ref(), "中".as_bytes());
         assert_eq!(b.as_ref(), "🦊".as_bytes());
-        let big = arena.alloc_op(&"z".repeat(super::OP_TAIL_BYTES), ID::new(12, 3));
+        let (big, big_oversized) =
+            arena.alloc_op(&"z".repeat(super::OP_TAIL_BYTES), ID::new(12, 3));
+        assert!(big_oversized);
         arena.finish_large_transaction();
         assert_eq!(arena.storage_bytes(), 0);
         assert_eq!(big.len(), super::OP_TAIL_BYTES);
+        let (small, _) = arena.alloc_op("retained", ID::new(12, 4));
+        arena.shrink_spare_capacity();
+        assert_eq!(arena.storage_bytes(), 0);
+        assert_eq!(small.as_ref(), b"retained");
     }
 
     #[test]
