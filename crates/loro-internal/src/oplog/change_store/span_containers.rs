@@ -47,7 +47,7 @@ impl SpanContainers {
     }
 
     fn refresh(&mut self, revision: &ReadRevision) -> bool {
-        let Some(changes) = revision.changes_since(&self.cursor) else {
+        let Some(changes) = revision.changes_since_cursor(&self.cursor) else {
             return false;
         };
         if changes.is_empty() {

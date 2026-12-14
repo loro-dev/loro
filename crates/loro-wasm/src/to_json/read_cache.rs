@@ -487,7 +487,7 @@ impl ReadCache {
         let changes = lease
             .saved
             .as_ref()
-            .and_then(|x| epoch.changes_since(&x.epoch))
+            .and_then(|x| epoch.changes_since_cursor(&x.epoch))
             .and_then(|keys| {
                 keys.iter()
                     .map(|k| ContainerID::try_from_bytes(k).ok())

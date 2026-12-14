@@ -888,7 +888,7 @@ impl InnerStore {
                 already_rendered,
             } if epoch
                 .as_ref()
-                .and_then(|e| e.changes_since(previous))
+                .and_then(|e| e.changes_since_cursor(previous))
                 .is_some_and(|keys| keys.is_empty()) =>
             {
                 Some(already_rendered)

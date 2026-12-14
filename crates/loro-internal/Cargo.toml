@@ -1,6 +1,6 @@
 [package]
 name = "loro-internal"
-version = "1.21.0"
+version = "1.21.1"
 edition = "2021"
 license = "MIT"
 description = "Loro internal library. Do not use it directly as it's not stable."
@@ -22,7 +22,7 @@ loro-common = { path = "../loro-common", version = "1.21.0" }
 fractional_index = { path = "../fractional_index", features = [
     "serde",
 ], version = "1.18.0", package = "loro_fractional_index" }
-loro-kv-store = { path = "../kv-store", version = "1.21.0" }
+loro-kv-store = { path = "../kv-store", version = "1.21.1" }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -86,6 +86,8 @@ doctest = false
 bench = false
 
 [features]
+# Compatibility feature. Low-memory storage is always enabled.
+low-memory = ["loro-kv-store/low-memory"]
 # "wasm" will use utf-16 index by default when using text related stuff; But it'll use utf-8 encoding internally.
 wasm = ["wasm-bindgen", "js-sys", "loro-common/wasm"]
 # whether to use list slice instead of raw str in text container

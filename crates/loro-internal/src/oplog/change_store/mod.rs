@@ -1677,7 +1677,7 @@ impl ChangeStore {
     }
 
     pub(crate) fn seal_buffer(&self) {
-        self.external_kv.lock().seal_buffer();
+        self.external_kv.lock().seal_buffer(None);
     }
 
     pub(crate) fn seal_to_paged(&self, writer: SnapshotWriter) {

@@ -102,11 +102,12 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn set_block_cache(&mut self, _cache: SharedBlockCache) {}
     fn flush(&mut self) {}
     /// Optionally compress pending writes without merging old tables.
-    #[doc(hidden)]
-    fn seal_buffer(&mut self) {}
+    fn seal_buffer(&mut self, _writer: Option<SnapshotWriter>) {}
     /// Ensure this store is backed by a paged table using `writer`.
     #[doc(hidden)]
-    fn seal_to_paged(&mut self, _writer: SnapshotWriter) {}
+    fn seal_to_paged(&mut self, writer: SnapshotWriter) {
+        self.seal_buffer(Some(writer));
+    }
     /// The first failure to write spilled tables to disk since the previous call.
     /// Such tables stay in memory; only out-of-core backends report anything.
     fn take_spill_error(&mut self) -> Option<String> {
@@ -269,8 +270,8 @@ impl KvStore for SharedKvStore {
         self.0.lock().read_epoch()
     }
 
-    fn seal_buffer(&mut self) {
-        self.0.lock().seal_buffer()
+    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
+        self.0.lock().seal_buffer(writer)
     }
 
     fn seal_to_paged(&mut self, writer: SnapshotWriter) {
@@ -301,8 +302,12 @@ impl_kv_store_backend!(MemKvStore, {
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         MemKvStore::import_snapshot_slice(self, bytes)
     }
-    fn seal_buffer(&mut self) {
-        MemKvStore::seal_buffer(self);
+    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
+        if let Some(writer) = writer {
+            self.seal_to_writer(writer);
+        } else {
+            MemKvStore::seal_buffer(self);
+        }
     }
     fn seal_to_paged(&mut self, writer: SnapshotWriter) {
         MemKvStore::seal_to_paged(self, writer);

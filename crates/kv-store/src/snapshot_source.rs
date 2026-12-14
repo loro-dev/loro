@@ -289,7 +289,7 @@ impl SnapshotSlice {
 
     /// Compute XXH32 over `range`, hashing contiguous sources directly and
     /// streaming non-contiguous sources through a bounded scratch buffer.
-    pub fn checksum(&self, range: Range<usize>, seed: u32) -> u32 {
+    pub fn checksum_range(&self, range: Range<usize>, seed: u32) -> u32 {
         assert!(range.start <= range.end && range.end <= self.len);
         if let Some(data) = self.contiguous() {
             return xxhash_rust::xxh32::xxh32(&data[range], seed);
@@ -298,21 +298,15 @@ impl SnapshotSlice {
             return xxhash_rust::xxh32::xxh32(&[], seed);
         }
         let mut scratch = vec![0; range.len().min(Self::DEFAULT_CHUNK_SIZE)];
-        self.checksum_with_scratch(range, seed, &mut scratch)
+        self.checksum(range, seed, &mut scratch)
     }
 
     /// Streaming XXH32 reusing a caller-owned scratch buffer.
-    pub(crate) fn checksum_with_scratch(
-        &self,
-        range: Range<usize>,
-        seed: u32,
-        scratch: &mut [u8],
-    ) -> u32 {
-        assert!(range.start <= range.end && range.end <= self.len);
+    pub fn checksum(&self, range: Range<usize>, seed: u32, scratch: &mut [u8]) -> u32 {
+        assert!(!scratch.is_empty() && range.start <= range.end && range.end <= self.len);
         if let Some(data) = self.contiguous() {
             return xxhash_rust::xxh32::xxh32(&data[range], seed);
         }
-        assert!(!scratch.is_empty());
         let mut hasher = xxhash_rust::xxh32::Xxh32::new(seed);
         self.read_chunks(range, scratch, |bytes| hasher.update(bytes));
         hasher.digest()
@@ -424,7 +418,7 @@ mod tests {
         live.set(b"a", Bytes::from_static(b"new"));
         live.seal_buffer();
         live.set(b"d", Bytes::from(vec![7; 512 * 1024]));
-        live.seal_to_paged(|s| Arc::new(Writable(Bytes::copy_from_slice(s))));
+        live.seal_to_writer(|s| Arc::new(Writable(Bytes::copy_from_slice(s))));
         assert_eq!(live.ss_table_count(), 1);
         let prior = live.export_segments();
         assert_eq!(prior.len(), 1);
@@ -563,11 +557,11 @@ mod tests {
         let tail = snapshot.slice(3..snapshot.len() - 2);
         assert_eq!(tail.load_all(), whole.slice(3..whole.len() - 2));
         assert_eq!(
-            tail.checksum_with_scratch(0..tail.len(), 17, &mut [0u8; 97]),
+            tail.checksum(0..tail.len(), 17, &mut [0u8; 97]),
             xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
         );
         assert_eq!(
-            tail.checksum(0..tail.len(), 17),
+            tail.checksum_range(0..tail.len(), 17),
             xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
         );
         let mut reopened = store();

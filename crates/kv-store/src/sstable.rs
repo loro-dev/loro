@@ -1660,7 +1660,7 @@ impl SsTable {
                 let range = Self::block_range_in(&meta, meta_offset, i);
                 if range.len() > scratch.len() {
                     let body_end = range.end - SIZE_OF_U32;
-                    if bytes.checksum_with_scratch(range.start..body_end, XXH_SEED, &mut scratch)
+                    if bytes.checksum(range.start..body_end, XXH_SEED, &mut scratch)
                         != bytes.read_u32_le(body_end)
                     {
                         return Err(LoroError::DecodeChecksumMismatchError);
