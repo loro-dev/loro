@@ -265,6 +265,11 @@ pub(crate) struct ChangesBlock {
     parsed_bytes: ParsedBytesCache,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ChangesBlock>() <= 120);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<ChangesBlock>() <= 72);
+
 impl ChangesBlock {
     pub(super) fn new(change: Change, estimated_size: usize) -> Self {
         let atom_len = change.atom_len();

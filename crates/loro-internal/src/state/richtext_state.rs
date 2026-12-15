@@ -117,6 +117,11 @@ pub struct RichtextState {
     version_id: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TextStorage>() <= 256);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<TextStorage>() <= 160);
+
 struct Pos {
     entity_index: usize,
     event_index: usize,

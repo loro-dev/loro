@@ -129,6 +129,11 @@ pub(crate) struct BlockMeta {
     pub(crate) keys: BlockKeyRange,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<BlockMeta>() <= 80);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<BlockMeta>() <= 48);
+
 impl BlockMeta {
     #[inline]
     pub(crate) fn is_large(&self) -> bool {

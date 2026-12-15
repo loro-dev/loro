@@ -52,8 +52,6 @@ jobs:
         with:
           deno-version: v2.x
       - name: Test Rust release version preparation
-        run: deno test --no-lock --node-modules-dir=none --allow-read --allow-write --allow-env scripts/cargo-release.test.ts
-      - name: Test Rust release version preparation
         run: deno test --node-modules-dir=none --allow-read --allow-write --allow-env scripts/cargo-release.test.ts
       - name: Setup Node.js 22.x
         uses: actions/setup-node@v4
@@ -91,8 +89,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test packaged loro-delta with registry dependencies
         run: bash scripts/test-delta-published-deps.sh
-      # - name: Clippy Check
-      #   run: cargo clippy --all-features -- -Dwarnings
+      - name: Static memory & repo guardrails
+        run: node scripts/check-memory-guardrails.mjs
+      - name: Clippy Check (native + wasm32)
+        run: |
+          rustup component add clippy
+          CLIPPY_FLAGS="-A clippy::all -D clippy::correctness -D clippy::suspicious -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unused_must_use"
+          cargo clippy --no-deps -p loro-kv-store -p loro-internal -p loro -p loro-wasm --lib -- $CLIPPY_FLAGS
+          cargo clippy --no-deps --target wasm32-unknown-unknown -p loro-wasm -- $CLIPPY_FLAGS
       - name: Run rust tests
         run: GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }} deno task test-all
       - name: Prune WASM release target before cache save
