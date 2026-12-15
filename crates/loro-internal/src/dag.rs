@@ -2347,4 +2347,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn meet_drain_keeps_uncovered_sibling_of_redundant_predecessor() {
+        for trimmed in [false, true] {
+            let deps = if trimmed {
+                ID::new(10, 0).into()
+            } else {
+                Frontiers::default()
+            };
+            let root = node(9, 0, 1, 1, deps);
+            let x = node(4, 0, 1, 2, root.id.into());
+            let w = node(2, 0, 1, 2, root.id.into());
+            let z = node(3, 0, 1, 3, x.id.into());
+            let r = node(4, 1, 1, 4, Frontiers::from([z.id, w.id]));
+            let left = Frontiers::from(z.id);
+            let right = Frontiers::from(r.id);
+            let dag = TestDag::new([root, x, w, z, r], right.clone());
+
+            // After meeting at z, r's implicit predecessor x and explicit
+            // parent w tie on lamport. Peer 4 wins the tie, so the current
+            // tip x is covered by z. Only the drained tip w proves that
+            // replay from z would miss concurrency.
+            for (from, to) in [(&left, &right), (&right, &left)] {
+                let (meet, mode) = dag.find_meet_and_mode(from, to);
+                assert!(matches!(meet, MeetAsBase::NeedsCriticalRetreat));
+                assert_eq!(mode, DiffMode::Checkout);
+            }
+        }
+    }
 }
