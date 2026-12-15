@@ -305,8 +305,11 @@ type ∈ {A（红，来自 L）, B（蓝，来自 R）, Shared（紫）}，tips 
    两者 type 不同 ⟹ t := Shared；tips 取并集（**去重**——不去重会指数爆炸，
    这是本次 review 修复的性能 bug）。
 2. **会合**：若 t = Shared：ans 收进 id_last(n)；continue（不展开）。
-3. **死亡（队空）**：若堆已空：记录 unmatched（tips 非空记 tips，
-   否则记 id_last(n) 自身）；break。
+3. **死亡（对侧已空）**：若堆中已无对侧颜色的条目（含堆空情形）：
+   若 t = A 则置 is_right_greater := false；
+   把当前条目与堆中剩余同色条目的 unmatched 全部记录（tips 非空记 tips，
+   否则记 id_last 自身）；break。
+   *（对侧既已清空，堆中剩余条目不可能再产生新的紫点，继续下山只会徒劳走到底。）*
 4. **偏序线索**：若 t = A（红队员在堆非空时被单独弹出，说明左侧有右侧
    尚未包含的操作）：is_right_greater := false。
 5. **对齐**（设堆顶为 o）：
