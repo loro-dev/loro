@@ -565,8 +565,68 @@ fn split_span_before(
     false
 }
 
+struct MeetQueue<'a> {
+    heap: BinaryHeap<(OrdIdSpan<'a>, NodeType, Vec<ID>)>,
+    a_count: usize,
+    b_count: usize,
+}
+
+impl<'a> MeetQueue<'a> {
+    fn new() -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            a_count: 0,
+            b_count: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, span: OrdIdSpan<'a>, node_type: NodeType, branch_tips: Vec<ID>) {
+        match node_type {
+            NodeType::A => self.a_count += 1,
+            NodeType::B => self.b_count += 1,
+            NodeType::Shared => unreachable!(),
+        }
+        self.heap.push((span, node_type, branch_tips));
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(OrdIdSpan<'a>, NodeType, Vec<ID>)> {
+        let item = self.heap.pop()?;
+        match item.1 {
+            NodeType::A => self.a_count -= 1,
+            NodeType::B => self.b_count -= 1,
+            NodeType::Shared => unreachable!(),
+        }
+        Some(item)
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<&(OrdIdSpan<'a>, NodeType, Vec<ID>)> {
+        self.heap.peek()
+    }
+
+    #[inline]
+    fn other_side_empty(&self, node_type: NodeType) -> bool {
+        match node_type {
+            NodeType::A => self.b_count == 0,
+            NodeType::B => self.a_count == 0,
+            NodeType::Shared => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn drain(
+        &mut self,
+    ) -> std::collections::binary_heap::Drain<'_, (OrdIdSpan<'a>, NodeType, Vec<ID>)> {
+        self.a_count = 0;
+        self.b_count = 0;
+        self.heap.drain()
+    }
+}
+
 fn push_meet_side<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
-    queue: &mut BinaryHeap<(OrdIdSpan<'a>, NodeType, Vec<ID>)>,
+    queue: &mut MeetQueue<'a>,
     side: &Frontiers,
     node_type: NodeType,
     get: &'a F,
@@ -577,7 +637,7 @@ fn push_meet_side<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
         } else {
             Vec::new()
         };
-        queue.push((span, node_type, branch_tips));
+        queue.push(span, node_type, branch_tips);
     }
     Ok(())
 }
@@ -1189,9 +1249,17 @@ where
     // split from its sibling paths. If the path dies without meeting the other
     // side, those tips tell us whether it was a real concurrent branch or merely
     // a redundant route into an ancestor we already found.
-    let mut queue: BinaryHeap<(OrdIdSpan, NodeType, Vec<ID>)> = BinaryHeap::new();
+    let mut queue = MeetQueue::new();
     push_meet_side(&mut queue, left, NodeType::A, get)?;
     push_meet_side(&mut queue, right, NodeType::B, get)?;
+
+    let mut record_unmatched = |node_id_last: ID, branch_tips: Vec<ID>| {
+        if branch_tips.is_empty() {
+            unmatched_branches.insert(node_id_last);
+        } else {
+            unmatched_branches.extend(branch_tips);
+        }
+    };
 
     while let Some((mut node, mut node_type, mut branch_tips)) = queue.pop() {
         while let Some((other_node, other_type, _)) = queue.peek() {
@@ -1222,11 +1290,19 @@ where
             continue;
         }
 
-        if queue.is_empty() {
-            if branch_tips.is_empty() {
-                unmatched_branches.insert(node.id_last());
-            } else {
-                unmatched_branches.extend(branch_tips);
+        // Once the opposite side has no entries left in the queue, no remaining
+        // entry can ever meet the other side to form a new `Shared` node.
+        // Without this check, a side with multiple queued entries (such as the
+        // two parents of a criss-cross sync round) would walk all the way down
+        // to counter 0 even though the other side is already exhausted.
+        if queue.other_side_empty(node_type) {
+            if node_type == NodeType::A {
+                is_right_greater = false;
+            }
+            record_unmatched(node.id_last(), branch_tips);
+            for (rem_node, rem_type, rem_tips) in queue.drain() {
+                debug_assert_eq!(rem_type, node_type);
+                record_unmatched(rem_node.id_last(), rem_tips);
             }
             break;
         }
@@ -1238,7 +1314,7 @@ where
 
         if let Some(other) = queue.peek() {
             if split_span_before(&mut node, &other.0, node_type != other.1) {
-                queue.push((node, node_type, branch_tips));
+                queue.push(node, node_type, branch_tips);
                 continue;
             }
         }
@@ -1252,7 +1328,7 @@ where
                     } else {
                         branch_tips.clone()
                     };
-                    queue.push((dep, node_type, child_branch_tips));
+                    queue.push(dep, node_type, child_branch_tips);
                 }
                 is_linear = false;
                 continue;
@@ -1271,11 +1347,7 @@ where
             // includes every branch whose operation positions may affect the diff.
             // In non-linear checkout mode, an earlier version in the causal past of
             // both sides is a valid conservative base even when it is not the meet.
-            if branch_tips.is_empty() {
-                unmatched_branches.insert(node.id_last());
-            } else {
-                unmatched_branches.extend(branch_tips);
-            }
+            record_unmatched(node.id_last(), branch_tips);
             continue;
         }
     }
@@ -2214,5 +2286,94 @@ mod tests {
         .unwrap();
         assert_eq!(base, root.id.into());
         assert!(lookups.get() < 64 * 20, "lookups={}", lookups.get());
+    }
+
+    #[test]
+    fn find_meet_and_mode_stops_in_o1_when_other_side_exhausted_on_criss_cross_dag() {
+        const ROUNDS: usize = 500;
+        for (peer_a, peer_b, len_b) in [
+            (1, 2, 5usize),
+            (2, 1, 5usize),
+            (1, 2, 1usize),
+            (2, 1, 1usize),
+        ] {
+            let mut nodes = Vec::with_capacity(ROUNDS * 2 + 2);
+            let mut a_head = node(peer_a, 0, 1, 0, Frontiers::default());
+            let mut b_head = node(peer_b, 0, len_b, 0, Frontiers::default());
+            nodes.push(a_head.clone());
+            nodes.push(b_head.clone());
+
+            let mut next_ctr_a: Counter = 1;
+            let mut next_ctr_b: Counter = len_b as Counter;
+            let mut next_lamport: Lamport = len_b as Lamport;
+
+            for _ in 0..ROUNDS {
+                let deps = Frontiers::from([a_head.id_last(), b_head.id_last()]);
+                let next_a = node(peer_a, next_ctr_a, 1, next_lamport, deps.clone());
+                let next_b = node(peer_b, next_ctr_b, len_b, next_lamport, deps);
+                next_ctr_a += 1;
+                next_ctr_b += len_b as Counter;
+                next_lamport += len_b as Lamport;
+                nodes.push(next_a.clone());
+                nodes.push(next_b.clone());
+                a_head = next_a;
+                b_head = next_b;
+            }
+
+            let merged = Frontiers::from([a_head.id_last(), b_head.id_last()]);
+            let dag = TestDag::new(nodes, merged.clone());
+
+            for left in [
+                Frontiers::from(a_head.id_last()),
+                Frontiers::from(b_head.id_last()),
+            ] {
+                let lookups = std::cell::Cell::new(0usize);
+                let (meet, mode) = _find_meet_and_mode(
+                    &|id| {
+                        lookups.set(lookups.get() + 1);
+                        Ok(dag.get(id))
+                    },
+                    &left,
+                    &merged,
+                )
+                .unwrap();
+                assert!(matches!(meet, MeetAsBase::NeedsCriticalRetreat));
+                assert_eq!(mode, DiffMode::Checkout);
+                assert!(
+                    lookups.get() < 50,
+                    "peers=({peer_a},{peer_b}) len_b={len_b} left={left:?} walked {} nodes on {ROUNDS}-round criss-cross DAG",
+                    lookups.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn meet_drain_keeps_uncovered_sibling_of_redundant_predecessor() {
+        for trimmed in [false, true] {
+            let deps = if trimmed {
+                ID::new(10, 0).into()
+            } else {
+                Frontiers::default()
+            };
+            let root = node(9, 0, 1, 1, deps);
+            let x = node(4, 0, 1, 2, root.id.into());
+            let w = node(2, 0, 1, 2, root.id.into());
+            let z = node(3, 0, 1, 3, x.id.into());
+            let r = node(4, 1, 1, 4, Frontiers::from([z.id, w.id]));
+            let left = Frontiers::from(z.id);
+            let right = Frontiers::from(r.id);
+            let dag = TestDag::new([root, x, w, z, r], right.clone());
+
+            // After meeting at z, r's implicit predecessor x and explicit
+            // parent w tie on lamport. Peer 4 wins the tie, so the current
+            // tip x is covered by z. Only the drained tip w proves that
+            // replay from z would miss concurrency.
+            for (from, to) in [(&left, &right), (&right, &left)] {
+                let (meet, mode) = dag.find_meet_and_mode(from, to);
+                assert!(matches!(meet, MeetAsBase::NeedsCriticalRetreat));
+                assert_eq!(mode, DiffMode::Checkout);
+            }
+        }
     }
 }
