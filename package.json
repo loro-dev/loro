@@ -20,6 +20,7 @@
     "ci-release-wasm-version": "pnpm changeset version && deno run -A ./scripts/sync-loro-version.ts && pnpm -C loro-js format CHANGELOG.md",
     "ci-release-wasm-publish": "pnpm release-wasm && pnpm --filter loro.js build && pnpm --filter @loro-dev/fractional-index build && node ./scripts/publish-wasm-packages.mjs",
     "check": "cargo clippy --all-features -- -Dwarnings",
+    "check-guardrails": "node ./scripts/check-memory-guardrails.mjs",
     "test-rsbuild": "pnpm --dir examples/test-rsbuild install --ignore-workspace --prefer-offline && pnpm --filter loro-test-rsbuild build",
     "test-esbuild": "pnpm --dir examples/test-esbuild install --ignore-workspace --prefer-offline && pnpm --filter loro-test-esbuild serve",
     "test-bundlers": "pnpm --dir examples/bundler-smoke-tests run test:fast",
