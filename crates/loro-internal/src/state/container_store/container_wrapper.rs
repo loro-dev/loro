@@ -130,6 +130,12 @@ pub(crate) struct ContainerWrapper {
     last_access_epoch: u64,
 }
 
+// Keep per-container store wrappers compact (one per resident container slot).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ContainerWrapper>() <= 96);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<ContainerWrapper>() <= 64);
+
 #[derive(Debug)]
 enum ContainerData {
     State {
