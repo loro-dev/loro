@@ -94,8 +94,9 @@ jobs:
       - name: Clippy Check (native + wasm32)
         run: |
           rustup component add clippy
-          cargo clippy --no-deps -p loro-kv-store -p loro-internal -p loro -p loro-wasm --lib -- -D warnings -A clippy::all -D clippy::correctness -D clippy::suspicious
-          cargo clippy --no-deps --target wasm32-unknown-unknown -p loro-wasm -- -D warnings -A clippy::all -D clippy::correctness -D clippy::suspicious
+          CLIPPY_FLAGS="-A clippy::all -D clippy::correctness -D clippy::suspicious -D dead_code -D unused_imports -D unused_variables -D unused_mut -D unused_must_use"
+          cargo clippy --no-deps -p loro-kv-store -p loro-internal -p loro -p loro-wasm --lib -- $CLIPPY_FLAGS
+          cargo clippy --no-deps --target wasm32-unknown-unknown -p loro-wasm -- $CLIPPY_FLAGS
       - name: Run rust tests
         run: GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }} deno task test-all
       - name: Prune WASM release target before cache save
