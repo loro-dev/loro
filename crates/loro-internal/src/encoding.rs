@@ -804,8 +804,8 @@ pub(crate) fn export_snapshot_at_inner(
     doc: &LoroDoc,
     frontiers: &Frontiers,
 ) -> Result<fast_snapshot::Snapshot, LoroEncodeError> {
-    check_target_version_reachable(doc, frontiers)?;
-    shallow_snapshot::encode_snapshot_at_inner(doc, frontiers)
+    let frontiers = resolve_target_version(doc, frontiers)?;
+    shallow_snapshot::encode_snapshot_at_inner(doc, &frontiers)
 }
 
 pub(crate) fn export_snapshot_at(
@@ -930,33 +930,34 @@ fn shallow_snapshot_sections(
     doc: &LoroDoc,
     f: &Frontiers,
 ) -> Result<fast_snapshot::Snapshot, LoroEncodeError> {
-    check_target_version_reachable(doc, f)?;
+    let f = resolve_target_version(doc, f)?;
     let (snapshot, _) = shallow_snapshot::export_shallow_snapshot_inner(
         doc,
-        f,
+        &f,
         shallow_snapshot::CachedShallowRoot::Prune,
     )?;
     Ok(snapshot)
 }
 
-pub(crate) fn check_target_version_reachable(
-    doc: &LoroDoc,
-    f: &Frontiers,
-) -> Result<(), LoroEncodeError> {
+/// Checks that the version to export is reachable and returns its minimal frontiers.
+///
+/// Callers may pass ids that are ancestors of other ids. They must not reach the
+/// snapshot: import rejects a head that is not the last op of its peer.
+fn resolve_target_version(doc: &LoroDoc, f: &Frontiers) -> Result<Frontiers, LoroEncodeError> {
     let oplog = doc.oplog.lock();
     if !oplog.dag.can_export_shallow_snapshot_on(f) {
         return Err(LoroEncodeError::FrontiersNotFound(format!("{f:?}")));
     }
 
-    Ok(())
+    Ok(crate::version::try_shrink_frontiers(f, &oplog.dag)?)
 }
 
 pub(crate) fn export_state_only_snapshot(
     doc: &LoroDoc,
     f: &Frontiers,
 ) -> Result<Vec<u8>, LoroEncodeError> {
-    check_target_version_reachable(doc, f)?;
-    let (snapshot, _) = shallow_snapshot::export_state_only_snapshot_inner(doc, f)?;
+    let f = resolve_target_version(doc, f)?;
+    let (snapshot, _) = shallow_snapshot::export_state_only_snapshot_inner(doc, &f)?;
     encode_snapshot_envelope(&snapshot)
 }
 
