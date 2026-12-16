@@ -5282,11 +5282,25 @@ fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> LoroResult<O
             if let InnerContent::List(InnerListOp::Delete(d)) = &op.content {
                 if d.id_start.to_span(d.atom_len()).contains(id) {
                     debug_assert!(op.counter >= change.id().counter);
-                    let op_lamport =
-                        change.lamport + (op.counter - change.id().counter) as loro_common::Lamport;
+                    // The atom of this op that deleted `id`. A forward span deletes its
+                    // targets from the left, so atom `k` deletes `id_start + k`; a reversed
+                    // one deletes them from the right, so atom `k` deletes
+                    // `id_start + (len - 1 - k)` (as `DeleteSpan::slice_with_id` slices).
+                    let offset = (id.counter - d.id_start.counter) as usize;
+                    let atom = if d.is_reversed() {
+                        d.atom_len() - 1 - offset
+                    } else {
+                        offset
+                    };
+                    let atom_counter = op.counter + atom as loro_common::Counter;
+                    let op_lamport = change.lamport
+                        + (atom_counter - change.id().counter) as loro_common::Lamport;
                     let key = (op_lamport, peer);
                     if best.is_none_or(|(bk, _)| key > bk) {
-                        best = Some((key, ID::new(peer, op.counter)));
+                        // The atom's own ID, so that the version just before the deletion
+                        // is the one before this atom, not before the op's first atom: a
+                        // shallow root may fall inside the op.
+                        best = Some((key, ID::new(peer, atom_counter)));
                     }
                 }
             }
