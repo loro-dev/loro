@@ -2298,9 +2298,9 @@ impl UndoManagerInner {
     fn finish_checkpoint(&mut self, latest_counter: Counter) {
         self.next_counter = latest_counter;
         if !self.redo_stack.is_empty() {
-            self.redo_stack.clear();
             self.provenance_stack_shrunk = true;
         }
+        self.redo_stack.clear();
         self.trim_undo_stack();
     }
 
@@ -2569,6 +2569,14 @@ impl UndoManagerInner {
         self.release_expired_remaps();
         if self.max_undo_bytes == usize::MAX {
             return;
+        }
+        if !self.processing_undo {
+            if self.undo_stack.is_empty() {
+                self.undo_stack.clear();
+            }
+            if self.redo_stack.is_empty() {
+                self.redo_stack.clear();
+            }
         }
         #[cfg(test)]
         if self.undo_stack.cached_bytes.is_none() || self.redo_stack.cached_bytes.is_none() {
@@ -3590,9 +3598,9 @@ impl UndoManager {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         if !inner.redo_stack.is_empty() {
-            inner.redo_stack.clear();
             inner.provenance_stack_shrunk = true;
         }
+        inner.redo_stack.clear();
         inner.release_expired_remaps();
     }
 
@@ -3601,9 +3609,9 @@ impl UndoManager {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         if !inner.undo_stack.is_empty() {
-            inner.undo_stack.clear();
             inner.provenance_stack_shrunk = true;
         }
+        inner.undo_stack.clear();
         inner.release_expired_remaps();
     }
 
@@ -5716,5 +5724,102 @@ mod recorded_inverse_tests {
         doc.get_map("rm").insert("other", 1).unwrap();
         doc.commit_then_renew();
         assert_eq!(undo.element_remap.lock().provenance.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn clearing_or_shrinking_drained_stacks_releases_empty_row_capacity() {
+        // Forward path: write n -> undo n -> redo n -> clear_undo + clear_redo ->
+        // tight budget + new edits must remain undoable.
+        for n in [32usize, 100, 512] {
+            let doc = LoroDoc::new_auto_commit();
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(n);
+            let map = doc.get_map("m");
+            for i in 0..n as i64 {
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+            }
+            for _ in 0..n {
+                assert!(undo.undo().unwrap());
+            }
+            for _ in 0..n {
+                assert!(undo.redo().unwrap());
+            }
+            undo.clear_undo();
+            undo.clear_redo();
+            assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
+            assert!(
+                undo.used_bytes() < 512,
+                "n={n}: drained stacks retained empty row capacity: {} B",
+                undo.used_bytes()
+            );
+
+            undo.set_max_undo_bytes(4096);
+            for i in 0..10i64 {
+                map.insert("fresh", i).unwrap();
+                doc.commit_then_renew();
+                assert!(
+                    undo.can_undo(),
+                    "n={n}: new edit {i} was not undoable under 4096 B budget (used={})",
+                    undo.used_bytes()
+                );
+            }
+            assert!(undo.undo().unwrap());
+        }
+
+        // Reverse path: write 512 -> undo 512 -> clear_redo + clear_undo ->
+        // tight budget + new edit immediately undoable.
+        {
+            let doc = LoroDoc::new_auto_commit();
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(512);
+            let map = doc.get_map("m");
+            for i in 0..512i64 {
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+            }
+            for _ in 0..512 {
+                assert!(undo.undo().unwrap());
+            }
+            undo.clear_redo();
+            undo.clear_undo();
+            assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
+            assert!(
+                undo.used_bytes() < 512,
+                "reverse path retained empty row capacity: {} B",
+                undo.used_bytes()
+            );
+
+            undo.set_max_undo_bytes(4096);
+            map.insert("fresh", 1).unwrap();
+            doc.commit_then_renew();
+            assert!(undo.can_undo());
+            assert!(undo.undo().unwrap());
+        }
+
+        // Budget tightening without explicit clear_undo also releases drained
+        // stack capacity so subsequent edits fit in budget.
+        {
+            let doc = LoroDoc::new_auto_commit();
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(512);
+            let map = doc.get_map("m");
+            for i in 0..512i64 {
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+            }
+            for _ in 0..512 {
+                assert!(undo.undo().unwrap());
+            }
+            undo.set_max_undo_bytes(4096);
+            assert!(undo.used_bytes() <= 4096);
+            map.insert("fresh", 1).unwrap();
+            doc.commit_then_renew();
+            assert!(undo.can_undo());
+            assert!(undo.undo().unwrap());
+        }
     }
 }
