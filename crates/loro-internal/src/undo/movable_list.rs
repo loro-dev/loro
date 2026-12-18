@@ -51,6 +51,14 @@ pub(crate) struct ElementRemap {
     /// until the undo manager has handed the copies their originals' remote
     /// changes (`Stack::copy_recorded_changes`).
     new_copies: Vec<(ContainerID, ContainerID)>,
+    /// Text `(container, style_key, max_written_end)` tuples touched by the
+    /// step that just applied, consumed right after commit to recheck coverage
+    /// against older overlapping style steps.
+    pending_text_style_rechecks: Vec<(
+        crate::container::idx::ContainerIdx,
+        loro_common::InternalString,
+        loro_common::Counter,
+    )>,
 }
 
 impl ElementRemap {
@@ -68,6 +76,12 @@ impl ElementRemap {
             + self.journal.capacity()
                 * std::mem::size_of::<(ContainerID, CompactIdLp, Option<CompactIdLp>)>()
             + self.new_copies.capacity() * std::mem::size_of::<(ContainerID, ContainerID)>()
+            + self.pending_text_style_rechecks.capacity()
+                * std::mem::size_of::<(
+                    crate::container::idx::ContainerIdx,
+                    loro_common::InternalString,
+                    loro_common::Counter,
+                )>()
     }
 
     pub(super) fn expire_ids_through(&mut self, lamport: loro_common::Lamport) {
@@ -79,20 +93,44 @@ impl ElementRemap {
         self.ids.shrink_to_fit();
         self.journal = Vec::new();
         self.new_copies = Vec::new();
+        self.pending_text_style_rechecks = Vec::new();
     }
 
     pub(super) fn needs_provenance_prune(&self) -> bool {
         self.provenance.needs_prune() || self.position_provenance.needs_prune()
     }
 
-    pub(super) fn has_guarded_provenance_styles(&self) -> bool {
-        self.provenance.has_guarded_styles() || self.position_provenance.has_guarded_styles()
+    pub(super) fn prune_provenance(
+        &mut self,
+        live_spans: &[(loro_common::Counter, loro_common::Counter)],
+    ) -> bool {
+        let values = self.provenance.prune(live_spans);
+        let positions = self.position_provenance.prune(live_spans);
+        values || positions
     }
 
-    pub(super) fn prune_provenance(&mut self, live: &super::provenance::LiveHistory<'_>) -> bool {
-        let values = self.provenance.prune(live);
-        let positions = self.position_provenance.prune(live);
-        values || positions
+    pub(crate) fn set_pending_text_style_rechecks(
+        &mut self,
+        touched: impl IntoIterator<
+            Item = (
+                crate::container::idx::ContainerIdx,
+                loro_common::InternalString,
+                loro_common::Counter,
+            ),
+        >,
+    ) {
+        self.pending_text_style_rechecks.clear();
+        self.pending_text_style_rechecks.extend(touched);
+    }
+
+    pub(crate) fn take_pending_text_style_rechecks(
+        &mut self,
+    ) -> Vec<(
+        crate::container::idx::ContainerIdx,
+        loro_common::InternalString,
+        loro_common::Counter,
+    )> {
+        std::mem::take(&mut self.pending_text_style_rechecks)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -101,6 +139,7 @@ impl ElementRemap {
         self.position_provenance = Provenance::default();
         self.journal = Vec::new();
         self.new_copies = Vec::new();
+        self.pending_text_style_rechecks = Vec::new();
     }
 
     pub(crate) fn note_copy(&mut self, original: ContainerID, copy: ContainerID) {

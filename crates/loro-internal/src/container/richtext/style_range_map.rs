@@ -1243,6 +1243,46 @@ impl StyleRangeMap {
         Some((start..end, active.op.info))
     }
 
+    /// Whether any active style op of `peer` for `key` with lamport in
+    /// `[first_lamport, last_lamport]` has an entity anchor span overlapping
+    /// `target_span`. Because CRDT anchor order is monotonic, two disjoint
+    /// spans can never share any future concurrent insert.
+    pub(super) fn has_active_style_overlapping(
+        &self,
+        key: &StyleKey,
+        peer: PeerID,
+        first_lamport: Lamport,
+        last_lamport: Lamport,
+        target_span: Range<usize>,
+        tree: &impl EntityTree,
+    ) -> bool {
+        if target_span.is_empty() || first_lamport > last_lamport {
+            return false;
+        }
+        let Some(map) = self.active_by_key.get(key) else {
+            return false;
+        };
+        let lo = StylePriority {
+            lamport: first_lamport,
+            peer,
+        };
+        let hi = StylePriority {
+            lamport: last_lamport,
+            peer,
+        };
+        for (_, active) in map.range(lo..=hi) {
+            if active.op.peer != peer {
+                continue;
+            }
+            let start = self.active_start_pos(active, tree);
+            let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
+            if start < target_span.end && target_span.start < end {
+                return true;
+            }
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn has_style(&self) -> bool {
         self.active_count > 0

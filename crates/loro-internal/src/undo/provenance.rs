@@ -97,49 +97,22 @@ struct RestoreLink {
     written_end: Counter,
     /// Once a later op or remote overwrite supersedes `written`, `written` can
     /// be dropped once no live step overlaps `[written_start, valid_until)` and
-    /// no older live step matching `older_style_guard` remains.
+    /// none of `pinned_by` remains on the stacks.
     valid_until: Option<Counter>,
-    /// When `Some(guard)`, `written` is a covered expandable text style whose
-    /// anchors remain in the tree, so an *older* live step (`end <= written_start`)
-    /// that may style `guard` pins `written` until that step leaves the stack.
-    /// Older steps that cannot style `guard` (unrelated maps, plain text edits,
-    /// other style keys) do not pin `written`.
-    older_style_guard: Option<TextStyleTargetKey>,
+    /// Older live steps whose anchor span actually overlapped `written` when
+    /// this expandable text style became covered (or conservatively could
+    /// overlap it). `None` for all non-expandable / disjoint / non-text entries.
+    pinned_by: Option<Box<[(Counter, Counter)]>>,
 }
 
-/// Live undo/redo stack summary used by [`Provenance::prune`].
-pub(super) struct LiveHistory<'a> {
-    /// Sorted, disjoint, non-empty `[start, end)` counter spans of all items on
-    /// `undo_stack` and `redo_stack`.
-    pub(super) spans: &'a [(Counter, Counter)],
-    /// Older/live steps that may style specific `(container, style_key)` pairs:
-    /// `(step_end, container, style_key)`.
-    pub(super) style_steps: &'a [(Counter, ContainerIdx, InternalString)],
-    /// Earliest `end` counter of any live step whose styled keys are unknown.
-    pub(super) earliest_unknown_style_end: Option<Counter>,
-    /// True when `container_remap` is non-empty, so a style step on an original
-    /// container may redirect to a remapped copy.
-    pub(super) match_any_container: bool,
-}
-
-impl LiveHistory<'_> {
-    fn pinned_by_older_style_step(
-        &self,
-        written_start: Counter,
-        guard: &TextStyleTargetKey,
-    ) -> bool {
-        if self
-            .earliest_unknown_style_end
-            .is_some_and(|end| end <= written_start)
-        {
-            return true;
-        }
-        self.style_steps.iter().any(|(end, container, key)| {
-            *end <= written_start
-                && key == &guard.style_key
-                && (self.match_any_container || *container == guard.container)
-        })
-    }
+/// An older live step on `undo_stack`/`redo_stack` that may style a text
+/// container touched by the step that just applied.
+#[derive(Clone, Debug)]
+pub(crate) struct OlderStyleStep {
+    pub(crate) span: (Counter, Counter),
+    pub(crate) lamports: Option<(Lamport, Lamport)>,
+    /// Specific `(container, style_key)` if known, or `None` for `Unknown`.
+    pub(crate) target: Option<(ContainerIdx, InternalString)>,
 }
 
 /// Whether the half-open interval `[start, end)` overlaps any interval in
@@ -161,8 +134,6 @@ pub(crate) struct Provenance {
     active_text_styles: FxHashMap<TextStyleTargetKey, SmallVec<[IdLp; 2]>>,
     /// Number of entries in `restored_from` with `valid_until.is_some()`.
     superseded_count: usize,
-    /// Number of superseded entries with `older_style_guard.is_some()`.
-    guarded_style_count: usize,
     /// True when at least one entry may still point to another key in
     /// `restored_from`.
     has_chains: bool,
@@ -171,6 +142,15 @@ pub(crate) struct Provenance {
 impl Provenance {
     pub(super) fn estimated_bytes(&self) -> usize {
         let links = self.restored_from.capacity() * std::mem::size_of::<(IdLp, RestoreLink)>();
+        let pinned: usize = self
+            .restored_from
+            .values()
+            .map(|l| {
+                l.pinned_by
+                    .as_ref()
+                    .map_or(0, |b| b.len() * std::mem::size_of::<(Counter, Counter)>())
+            })
+            .sum();
         let singles =
             self.latest_single.capacity() * std::mem::size_of::<(SingleTargetKey, IdLp)>();
         let text_table = self.active_text_styles.capacity()
@@ -186,7 +166,7 @@ impl Provenance {
                 }
             })
             .sum();
-        links + singles + text_table + text_spilled
+        links + pinned + singles + text_table + text_spilled
     }
 
     #[inline]
@@ -199,16 +179,11 @@ impl Provenance {
         !self.latest_single.is_empty()
     }
 
-    #[inline]
-    pub(super) fn has_guarded_styles(&self) -> bool {
-        self.guarded_style_count > 0
-    }
-
     fn mark_superseded(
         &mut self,
         op: IdLp,
         valid_until: Counter,
-        older_style_guard: Option<TextStyleTargetKey>,
+        pinned_by: Option<Box<[(Counter, Counter)]>>,
     ) {
         let Some(link) = self.restored_from.get_mut(&op) else {
             return;
@@ -216,15 +191,12 @@ impl Provenance {
         let valid_until = valid_until.max(link.written_end);
         if let Some(existing) = link.valid_until {
             link.valid_until = Some(existing.min(valid_until));
-            if older_style_guard.is_none() && link.older_style_guard.take().is_some() {
-                self.guarded_style_count -= 1;
+            if pinned_by.is_none() {
+                link.pinned_by = None;
             }
         } else {
             link.valid_until = Some(valid_until);
-            if older_style_guard.is_some() {
-                self.guarded_style_count += 1;
-            }
-            link.older_style_guard = older_style_guard;
+            link.pinned_by = pinned_by;
             self.superseded_count += 1;
         }
     }
@@ -255,11 +227,16 @@ impl Provenance {
 
     /// Re-check active text style restore ops on the `(text_container, style_key)`
     /// pairs touched by the undo/redo step that just applied. Any prior restore
-    /// op that now wins on zero text characters is marked superseded.
+    /// op that now wins on zero text characters is marked superseded, pinned
+    /// only by older live steps whose CRDT style anchor span overlaps it (or
+    /// conservatively when a step's style span is unknown / remapped).
     pub(crate) fn recheck_text_style_coverage(
         &mut self,
         state: &mut DocState,
+        peer: PeerID,
         touched: &[(ContainerIdx, InternalString, Counter)],
+        older_steps: &[OlderStyleStep],
+        match_any_container: bool,
     ) {
         for (container, style_key, written_end) in touched {
             let target = TextStyleTargetKey {
@@ -274,7 +251,9 @@ impl Provenance {
                 continue;
             }
             let key = StyleKey::Key(style_key.clone());
-            let mut superseded: SmallVec<[(IdLp, bool); 4]> = SmallVec::new();
+            let mut superseded: SmallVec<[(IdLp, Option<Box<[(Counter, Counter)]>>); 4]> =
+                SmallVec::new();
+            let restored_from = &self.restored_from;
             let _ = state.with_state_mut(*container, |container_state| {
                 let Some(richtext) = container_state.as_richtext_state_mut() else {
                     return;
@@ -285,11 +264,50 @@ impl Provenance {
                     match inner.style_op_coverage(&key, op_id) {
                         StyleOpCoverage::Winning => true,
                         StyleOpCoverage::Absent => {
-                            superseded.push((op_id, false));
+                            superseded.push((op_id, None));
                             false
                         }
-                        StyleOpCoverage::Covered { expandable } => {
-                            superseded.push((op_id, expandable));
+                        StyleOpCoverage::Covered { span, expandable } => {
+                            let pinned = if !expandable || older_steps.is_empty() {
+                                None
+                            } else {
+                                let written_start = restored_from
+                                    .get(&op_id)
+                                    .map_or(Counter::MAX, |l| l.written_start);
+                                let mut pins: SmallVec<[(Counter, Counter); 2]> = SmallVec::new();
+                                for step in older_steps {
+                                    if step.span.1 > written_start {
+                                        continue;
+                                    }
+                                    let overlaps = match &step.target {
+                                        None => true,
+                                        Some((step_c, step_k)) => {
+                                            if step_k != style_key {
+                                                false
+                                            } else if *step_c != *container {
+                                                match_any_container
+                                            } else {
+                                                match step.lamports {
+                                                    Some((first_lp, last_lp)) => inner
+                                                        .has_active_style_overlapping(
+                                                            &key,
+                                                            peer,
+                                                            first_lp,
+                                                            last_lp,
+                                                            span.clone(),
+                                                        ),
+                                                    None => true,
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if overlaps && !pins.contains(&step.span) {
+                                        pins.push(step.span);
+                                    }
+                                }
+                                (!pins.is_empty()).then(|| pins.into_vec().into_boxed_slice())
+                            };
+                            superseded.push((op_id, pinned));
                             false
                         }
                     }
@@ -298,24 +316,22 @@ impl Provenance {
             if ops.is_empty() {
                 self.active_text_styles.remove(&target);
             }
-            for (op_id, expandable) in superseded {
-                let guard = expandable.then(|| target.clone());
-                self.mark_superseded(op_id, *written_end, guard);
+            for (op_id, pinned) in superseded {
+                self.mark_superseded(op_id, *written_end, pinned);
             }
         }
     }
 
     /// Compress restore chains past intermediate hops that no live or future
     /// step can contain, and drop superseded entries whose lifetime no live
-    /// step overlaps (and which are not pinned by an older style step on the
-    /// same guarded style key).
+    /// step overlaps (and whose overlapping older style steps have left the
+    /// stacks).
     ///
     /// Returns `true` if any entry was removed.
-    pub(super) fn prune(&mut self, live: &LiveHistory<'_>) -> bool {
+    pub(super) fn prune(&mut self, live_spans: &[(Counter, Counter)]) -> bool {
         if self.restored_from.is_empty() || !self.needs_prune() {
             return false;
         }
-        let live_spans = live.spans;
         debug_assert!(live_spans
             .windows(2)
             .all(|w| w[0].0 < w[0].1 && w[0].1 <= w[1].0 && w[1].0 < w[1].1));
@@ -344,7 +360,6 @@ impl Provenance {
         let mut removed = false;
         if self.superseded_count > 0 {
             let superseded_count = &mut self.superseded_count;
-            let guarded_style_count = &mut self.guarded_style_count;
             self.restored_from.retain(|_, link| {
                 let Some(valid_until) = link.valid_until else {
                     return true;
@@ -352,11 +367,12 @@ impl Provenance {
                 if overlaps_any(live_spans, link.written_start, valid_until) {
                     return true;
                 }
-                if let Some(guard) = &link.older_style_guard {
-                    if live.pinned_by_older_style_step(link.written_start, guard) {
-                        return true;
-                    }
-                    *guarded_style_count -= 1;
+                if link
+                    .pinned_by
+                    .as_deref()
+                    .is_some_and(|pins| pins.iter().any(|&(s, e)| overlaps_any(live_spans, s, e)))
+                {
+                    return true;
                 }
                 *superseded_count -= 1;
                 removed = true;
@@ -370,7 +386,6 @@ impl Provenance {
             self.latest_single = FxHashMap::default();
             self.active_text_styles = FxHashMap::default();
             self.superseded_count = 0;
-            self.guarded_style_count = 0;
             self.has_chains = false;
         } else if removed {
             if self.restored_from.capacity() > 8
@@ -471,14 +486,11 @@ impl Provenance {
                 written_start,
                 written_end,
                 valid_until: None,
-                older_style_guard: None,
+                pinned_by: None,
             },
         ) {
             if replaced.valid_until.is_some() {
                 self.superseded_count -= 1;
-            }
-            if replaced.older_style_guard.is_some() {
-                self.guarded_style_count -= 1;
             }
         }
     }
@@ -586,15 +598,6 @@ mod tests {
         }
     }
 
-    fn live(spans: &[(Counter, Counter)]) -> LiveHistory<'_> {
-        LiveHistory {
-            spans,
-            style_steps: &[],
-            earliest_unknown_style_end: None,
-            match_any_container: false,
-        }
-    }
-
     #[test]
     fn pruning_compresses_expired_hops_and_drops_superseded_intermediates() {
         let mut p = Provenance::default();
@@ -621,20 +624,20 @@ mod tests {
 
         // While [1..2) is still live, local(4) must NOT bypass local(2) so
         // step.contains(local(2)) still matches.
-        p.prune(&live(&[(1, 2), (3, 4)]));
+        p.prune(&[(1, 2), (3, 4)]);
         assert!(p.is_own_effective_op(&step(1, 2, 2), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 0, 0), local(4)));
         assert!(p.restored_from.contains_key(&local(2)));
 
         // Once [1..2) leaves live spans, local(4) compresses directly to remote,
         // while local(2) stays until [1..4) is no longer overlapped by [3..4).
-        p.prune(&live(&[(3, 4)]));
+        p.prune(&[(3, 4)]);
         assert_eq!(p.restored_from[&local(4)].source, remote);
         assert!(p.restored_from.contains_key(&local(2)));
 
         // Once live spans move past [1..4) (even with an older live step [0..1)),
         // superseded local(2) is dropped, while local(4) and untouched local(6) remain.
-        assert!(p.prune(&live(&[(0, 1), (4, 5)])));
+        assert!(p.prune(&[(0, 1), (4, 5)]));
         assert!(!p.restored_from.contains_key(&local(2)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
@@ -659,7 +662,7 @@ mod tests {
         p.record_restore(local(6), 5, 6, c0, map_target(remote2, "x"));
 
         // Once live spans pass [1..6), local(2) is dropped, while "y" stays intact.
-        assert!(p.prune(&live(&[(6, 7)])));
+        assert!(p.prune(&[(6, 7)]));
         assert!(!p.restored_from.contains_key(&local(2)));
         assert!(p.restored_from.contains_key(&local(3)));
         assert!(p.restored_from.contains_key(&local(6)));
@@ -688,7 +691,7 @@ mod tests {
         p.record_restore(local(6), 5, 6, c0, map_target(remote, "k"));
         p.record_restore(local(8), 7, 8, c1, map_target(local(6), "k"));
 
-        p.prune(&live(&[(10, 11)]));
+        p.prune(&[(10, 11)]);
         // Chains compress to remote, but neither local(2) nor local(6) is dropped.
         assert_eq!(p.restored_from[&local(4)].source, remote);
         assert_eq!(p.restored_from[&local(8)].source, remote);

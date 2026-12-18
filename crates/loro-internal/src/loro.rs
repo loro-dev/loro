@@ -2141,10 +2141,7 @@ impl LoroDoc {
             restored,
         );
         if !touched_text_styles.is_empty() {
-            let mut state = self.state.lock();
-            element_remap
-                .provenance
-                .recheck_text_style_coverage(&mut state, &touched_text_styles);
+            element_remap.set_pending_text_style_rechecks(touched_text_styles);
         }
         if let Some(mut event_a) = last_event_a {
             // The stacks' recorded changes are rebased over the step on the

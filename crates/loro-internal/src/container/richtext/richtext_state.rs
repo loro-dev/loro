@@ -53,14 +53,17 @@ pub(crate) struct UndoStyleOverrides {
 }
 
 /// Whether a style op still wins on any text character in [`RichtextState`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StyleOpCoverage {
     /// The style op is no longer active in `StyleRangeMap` at all.
     Absent,
-    /// The style op is still active, but currently wins on zero text characters.
-    /// `expandable` is true when its start or end anchor can absorb future
-    /// concurrent inserts.
-    Covered { expandable: bool },
+    /// The style op is still active at entity anchor span `span`, but currently
+    /// wins on zero text characters. `expandable` is true when its start or end
+    /// anchor can absorb future concurrent inserts.
+    Covered {
+        span: Range<usize>,
+        expandable: bool,
+    },
     /// The style op currently wins on at least one text character.
     Winning,
 }
@@ -2607,9 +2610,33 @@ impl RichtextState {
             StyleOpCoverage::Winning
         } else {
             StyleOpCoverage::Covered {
+                span: start..end,
                 expandable: info.expand_before() || info.expand_after(),
             }
         }
+    }
+
+    /// Whether any active style op of `peer` for `key` in `[first_lamport, last_lamport]`
+    /// has an entity anchor span overlapping `target_span`.
+    pub(crate) fn has_active_style_overlapping(
+        &self,
+        key: &StyleKey,
+        peer: loro_common::PeerID,
+        first_lamport: loro_common::Lamport,
+        last_lamport: loro_common::Lamport,
+        target_span: Range<usize>,
+    ) -> bool {
+        let Some(style_ranges) = self.style_ranges.as_deref() else {
+            return false;
+        };
+        style_ranges.has_active_style_overlapping(
+            key,
+            peer,
+            first_lamport,
+            last_lamport,
+            target_span,
+            &self.tree,
+        )
     }
 
     #[inline]

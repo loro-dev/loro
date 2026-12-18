@@ -196,11 +196,14 @@ end at this peer). Each recorded restore tracks its counter span and target:
   only for the touched `(container, style_key)` pairs: ops that still win on
   any text character stay active (preserving partial-coverage remote authors),
   while ops that now win on zero text characters are marked superseded. If an
-  expandable anchor still exists in the tree, `older_style_guard` pins the
-  covered op only while an older live step on `undo_stack`/`redo_stack` may
-  style that same `(container, style_key)` (or has unknown style keys, or while
-  `container_remap` is non-empty for that `style_key`). Unrelated Map edits,
-  plain Text inserts/deletes, and edits to other style keys do not pin it.
+  expandable anchor still exists in the tree, `recheck_text_style_coverage`
+  checks older live steps on that `(container, style_key)` via an O(log M)
+  B-tree range overlap query on `StyleRangeMap::active_by_key` against the
+  covered op's live CRDT anchor span (never static numeric indices). Only older
+  steps whose CRDT anchor span actually overlaps the covered op (or steps with
+  unknown/remapped styles) pin it in `pinned_by` until they leave the stacks.
+  Unrelated Map edits, plain Text inserts/deletes, other style keys, and
+  disjoint ranges on the same style key do not pin it.
 - `Provenance::prune` compresses restore chains in place past intermediate ops
   that no remaining undo/redo step overlaps (preserving `step.contains` for
   live steps and original remote authors) and drops superseded entries once no
