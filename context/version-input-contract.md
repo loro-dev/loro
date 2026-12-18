@@ -20,6 +20,12 @@ relies on. All constructors now go through `FromIterator`/`push`, and
 `Frontiers::decode` inherits that. So callers normalize nothing; a caller who
 wants the minimal form uses `minimize_frontiers`.
 
+`fork_at` and the exports that take a version minimize it too, in
+`resolve_target_version` (`encoding.rs`). A snapshot stores its frontiers, and
+import rejects a head that is not the last op of its peer
+(`validate_frontiers_and_head_summary`), so an ancestor id must not reach the
+bytes (loro-dev/loro#1426).
+
 `AppDag::try_get` returns `None` for any id it does not hold, including negative
 counters. `ensure_lazy_load_node` must stop for those before it treats a missing
 id as a corrupt store. `VersionVector::includes_id` is already negative-safe, and

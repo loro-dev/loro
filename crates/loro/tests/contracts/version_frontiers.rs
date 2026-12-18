@@ -460,6 +460,41 @@ fn fork_at_accepts_non_minimal_frontiers_of_one_peer() {
     assert_eq!(doc.get_text("t").to_string(), "xabcde");
 }
 
+/// The exported version kept the ancestor ids. With `1@1`, which is not the last op of
+/// peer 1 in that version, the bytes could not be imported (loro-dev/loro#1426). With `1@4`
+/// they could, and the new doc had `1@4` as a head next to its descendant `2@0`.
+#[test]
+fn exports_accept_ancestor_ids_of_other_peers_in_frontiers() {
+    let doc = five_ops_of_peer_1();
+    doc.set_peer_id(2).unwrap();
+    doc.get_text("t").insert(5, "f").unwrap();
+    doc.commit();
+    doc.get_text("t").insert(6, "g").unwrap();
+    doc.commit();
+
+    let version = ID::new(2, 0);
+    for ancestor in [ID::new(1, 1), ID::new(1, 4)] {
+        let frontiers = Frontiers::from([ancestor, version]);
+
+        let fork = doc.fork_at(&frontiers).unwrap();
+        assert_eq!(fork.get_text("t").to_string(), "abcdef");
+        assert_eq!(fork.oplog_frontiers(), Frontiers::from(version));
+
+        for mode in [
+            ExportMode::snapshot_at(&frontiers),
+            ExportMode::state_only(Some(&frontiers)),
+        ] {
+            let imported = LoroDoc::new();
+            imported.import(&doc.export(mode).unwrap()).unwrap();
+            assert_eq!(imported.get_text("t").to_string(), "abcdef");
+            assert_eq!(imported.oplog_frontiers(), Frontiers::from(version));
+        }
+
+        assert_eq!(doc.get_text("t").to_string(), "abcdefg");
+        assert_still_writable(&doc);
+    }
+}
+
 fn assert_still_writable(doc: &LoroDoc) {
     doc.try_attach().unwrap();
     doc.get_map("after").insert("k", 1).unwrap();
