@@ -178,6 +178,63 @@ fn overlaps_any(live_spans: &[(Counter, Counter)], start: Counter, end: Counter)
     idx < live_spans.len() && live_spans[idx].0 < end
 }
 
+/// Which counter spans were removed from `undo_stack`/`redo_stack` since the
+/// last provenance prune pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RemovedSpans {
+    /// No stack item was removed.
+    #[default]
+    None,
+    /// Every removed item lies within the half-open counter range `[start, end)`.
+    Range(Counter, Counter),
+    /// Arbitrary or whole-stack removal (e.g. `clear_undo`/`clear_redo`/dead-step skip).
+    Any,
+}
+
+impl RemovedSpans {
+    #[inline]
+    pub(super) fn record_span(&mut self, start: Counter, end: Counter) {
+        if start >= end {
+            return;
+        }
+        *self = match *self {
+            Self::None => Self::Range(start, end),
+            Self::Range(s, e) => Self::Range(s.min(start), e.max(end)),
+            Self::Any => Self::Any,
+        };
+    }
+
+    #[inline]
+    pub(super) fn record_any(&mut self) {
+        *self = Self::Any;
+    }
+
+    #[inline]
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn overlaps(&self, start: Counter, end: Counter) -> bool {
+        match *self {
+            Self::None => false,
+            Self::Range(rs, re) => rs < end && start < re,
+            Self::Any => true,
+        }
+    }
+}
+
+#[inline]
+fn extend_watch_opt(watch: &mut Option<(Counter, Counter)>, start: Counter, end: Counter) {
+    if start >= end {
+        return;
+    }
+    *watch = Some(match *watch {
+        Some((min_s, max_e)) => (min_s.min(start), max_e.max(end)),
+        None => (start, end),
+    });
+}
+
 /// For each op an undo/redo wrote to restore a value, the op that wrote that
 /// value. Shared by all container kinds; op ids are unique across them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +254,10 @@ pub(crate) struct Provenance {
     /// True when a new chain or superseded entry was added since the last
     /// `prune` pass, so `prune` should run even if no stack item was removed.
     prune_dirty: bool,
+    /// Bounding half-open range `[min_start, max_end)` of all spans that keep
+    /// any superseded entry or chain hop alive. Stack removals disjoint from
+    /// this range cannot release any entry or shorten any chain.
+    watch_range: Option<(Counter, Counter)>,
 }
 
 impl Provenance {
@@ -253,8 +314,15 @@ impl Provenance {
     }
 
     #[inline]
-    pub(super) fn needs_prune(&self, stack_shrunk: bool) -> bool {
-        (self.superseded_count > 0 || self.has_chains) && (self.prune_dirty || stack_shrunk)
+    pub(super) fn needs_prune(&self, removed: RemovedSpans) -> bool {
+        if self.superseded_count == 0 && !self.has_chains {
+            return false;
+        }
+        if self.prune_dirty {
+            return true;
+        }
+        self.watch_range
+            .is_some_and(|(s, e)| removed.overlaps(s, e))
     }
 
     #[inline]
@@ -271,21 +339,38 @@ impl Provenance {
         let Some(link) = self.restored_from.get_mut(&op) else {
             return;
         };
+        let written_start = link.written_start;
         let valid_until = valid_until.max(link.written_end);
+        let mut updated = false;
         if let Some(existing) = link.valid_until {
             if valid_until < existing {
                 link.valid_until = Some(valid_until);
                 self.prune_dirty = true;
+                updated = true;
             }
             if pinned_by.is_none() && link.pinned_by.is_some() {
                 link.pinned_by = None;
                 self.prune_dirty = true;
+                updated = true;
             }
         } else {
             link.valid_until = Some(valid_until);
             link.pinned_by = pinned_by;
             self.superseded_count += 1;
             self.prune_dirty = true;
+            updated = true;
+        }
+        if updated {
+            extend_watch_opt(&mut self.watch_range, written_start, valid_until);
+            if let Some(pins) = self
+                .restored_from
+                .get(&op)
+                .and_then(|l| l.pinned_by.as_deref())
+            {
+                for &(s, e) in pins {
+                    extend_watch_opt(&mut self.watch_range, s, e);
+                }
+            }
         }
     }
 
@@ -439,12 +524,14 @@ impl Provenance {
     pub(super) fn prune(&mut self, live_spans: &[(Counter, Counter)]) -> bool {
         self.prune_dirty = false;
         if self.restored_from.is_empty() || (self.superseded_count == 0 && !self.has_chains) {
+            self.watch_range = None;
             return false;
         }
         debug_assert!(live_spans
             .windows(2)
             .all(|w| w[0].0 < w[0].1 && w[0].1 <= w[1].0 && w[1].0 < w[1].1));
 
+        let mut next_watch: Option<(Counter, Counter)> = None;
         let mut updates: SmallVec<[(IdLp, IdLp); 8]> = SmallVec::new();
         let mut any_chain_left = false;
         for (&written, link) in &self.restored_from {
@@ -452,6 +539,7 @@ impl Provenance {
             while let Some(next) = self.restored_from.get(&cur) {
                 if overlaps_any(live_spans, next.written_start, next.written_end) {
                     any_chain_left = true;
+                    extend_watch_opt(&mut next_watch, next.written_start, next.written_end);
                     break;
                 }
                 cur = next.source;
@@ -473,14 +561,20 @@ impl Provenance {
                 let Some(valid_until) = link.valid_until else {
                     return true;
                 };
+                let mut kept = false;
                 if overlaps_any(live_spans, link.written_start, valid_until) {
-                    return true;
+                    extend_watch_opt(&mut next_watch, link.written_start, valid_until);
+                    kept = true;
                 }
-                if link
-                    .pinned_by
-                    .as_deref()
-                    .is_some_and(|pins| pins.iter().any(|&(s, e)| overlaps_any(live_spans, s, e)))
-                {
+                if let Some(pins) = link.pinned_by.as_deref() {
+                    for &(s, e) in pins {
+                        if overlaps_any(live_spans, s, e) {
+                            extend_watch_opt(&mut next_watch, s, e);
+                            kept = true;
+                        }
+                    }
+                }
+                if kept {
                     return true;
                 }
                 *superseded_count -= 1;
@@ -489,6 +583,7 @@ impl Provenance {
             });
         }
         self.has_chains = any_chain_left;
+        self.watch_range = next_watch;
 
         if self.restored_from.is_empty() {
             self.restored_from = FxHashMap::default();
@@ -497,6 +592,7 @@ impl Provenance {
             self.pinned_pool = PinnedPool::default();
             self.superseded_count = 0;
             self.has_chains = false;
+            self.watch_range = None;
         } else if removed {
             self.pinned_pool.prune_dead();
             if self.restored_from.capacity() > 8
@@ -515,6 +611,9 @@ impl Provenance {
                 self.active_text_styles.shrink_to_fit();
             }
         }
+        debug_assert!(
+            (self.superseded_count == 0 && !self.has_chains) || self.watch_range.is_some()
+        );
         removed
     }
 
@@ -555,8 +654,11 @@ impl Provenance {
             "undo provenance: {written:?} cannot restore the later {restored_op:?}"
         );
 
-        let restores_tracked = self.restored_from.contains_key(&restored_op);
-        if !restores_tracked && restored_op.peer == written.peer {
+        let tracked_span = self
+            .restored_from
+            .get(&restored_op)
+            .map(|l| (l.written_start, l.written_end));
+        if tracked_span.is_none() && restored_op.peer == written.peer {
             // A restore of a plain local op always ends at this peer, so we
             // don't store it, while still superseding any prior remote restore
             // on the same single-winner target.
@@ -568,9 +670,10 @@ impl Provenance {
             return;
         }
 
-        if restores_tracked {
+        if let Some((s, e)) = tracked_span {
             self.has_chains = true;
             self.prune_dirty = true;
+            extend_watch_opt(&mut self.watch_range, s, e);
         }
         if let Some(key) = single_key {
             if let Some(prev_id) = self.latest_single.insert(key, written) {
@@ -746,6 +849,12 @@ mod tests {
         p.prune(&[(3, 4)]);
         assert_eq!(p.restored_from[&local(4)].source, remote);
         assert!(p.restored_from.contains_key(&local(2)));
+        // Disjoint stack removals outside [1..4) need not prune; overlapping ones do.
+        assert!(!p.needs_prune(RemovedSpans::None));
+        assert!(!p.needs_prune(RemovedSpans::Range(0, 1)));
+        assert!(!p.needs_prune(RemovedSpans::Range(4, 10)));
+        assert!(p.needs_prune(RemovedSpans::Range(3, 4)));
+        assert!(p.needs_prune(RemovedSpans::Any));
 
         // Once live spans move past [1..4) (even with an older live step [0..1)),
         // superseded local(2) is dropped, while local(4) and untouched local(6) remain.
@@ -754,8 +863,8 @@ mod tests {
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
         assert!(p.is_own_effective_op(&step(1, 6, 6), local(6)));
-        assert!(!p.needs_prune(false));
-        assert!(!p.needs_prune(true));
+        assert!(!p.needs_prune(RemovedSpans::None));
+        assert!(!p.needs_prune(RemovedSpans::Any));
     }
 
     #[test]

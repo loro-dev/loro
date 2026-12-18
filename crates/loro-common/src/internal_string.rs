@@ -205,13 +205,12 @@ impl Drop for InternedStr {
     fn drop(&mut self) {
         let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent lookup can replace our dead weak entry before we get the lock.
-        if set
-            .get(self.0.as_ref())
-            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
-        {
-            set.remove(self.0.as_ref());
-            if set.capacity() > 128 && set.len() < set.capacity() / 2 {
-                set.shrink_to_fit();
+        if let std::collections::hash_map::Entry::Occupied(entry) = set.entry(self.0.clone()) {
+            if std::ptr::eq(entry.get().as_ptr(), self) {
+                entry.remove();
+                if set.capacity() > 128 && set.len() * 4 < set.capacity() {
+                    set.shrink_to_fit();
+                }
             }
         }
     }
@@ -219,13 +218,17 @@ impl Drop for InternedStr {
 
 fn get_or_init_internalized_string(s: &str) -> Arc<InternedStr> {
     let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(live) = set.get(s).and_then(Weak::upgrade) {
-        return live;
+    if let Some((key, entry)) = set.get_key_value(s) {
+        if let Some(live) = entry.upgrade() {
+            return live;
+        }
+        // Reuse the bytes if the previous wrapper is waiting to run its destructor.
+        let key = key.clone();
+        let value = Arc::new(InternedStr(key.clone()));
+        set.insert(key, Arc::downgrade(&value));
+        return value;
     }
-    // Reuse the bytes if the previous wrapper is waiting to run its destructor.
-    let key = set
-        .get_key_value(s)
-        .map_or_else(|| Arc::from(s), |(key, _)| key.clone());
+    let key: Arc<str> = Arc::from(s);
     let value = Arc::new(InternedStr(key.clone()));
     set.insert(key, Arc::downgrade(&value));
     value

@@ -597,9 +597,9 @@ pub(crate) struct UndoManagerInner {
     element_remap: Arc<Mutex<movable_list::ElementRemap>>,
     remap_bytes: usize,
     remap_cutoff: Option<(Counter, loro_common::Lamport)>,
-    /// True when at least one item has been removed from `undo_stack` or
-    /// `redo_stack` since the last provenance prune pass.
-    provenance_stack_shrunk: bool,
+    /// Counter spans removed from `undo_stack` or `redo_stack` since the last
+    /// provenance prune pass.
+    provenance_removed: provenance::RemovedSpans,
     processing_undo: bool,
     /// Inverses of the commits made while `processing_undo`: the undo/redo's
     /// own ops, whose inverse is the opposite stack's item. `None` once one
@@ -2066,9 +2066,9 @@ impl Stack {
         }
     }
 
-    fn pop_front(&mut self) {
+    fn pop_front(&mut self) -> Option<CounterSpan> {
         let track = self.cached_bytes.is_some();
-        self.pop_front_inner(track);
+        self.pop_front_inner(track).1
     }
 
     /// Returns the change to this stack's byte estimate without walking retained items.
@@ -2092,9 +2092,9 @@ impl Stack {
         }
     }
 
-    fn pop_front_inner(&mut self, account_bytes: bool) -> usize {
+    fn pop_front_inner(&mut self, account_bytes: bool) -> (usize, Option<CounterSpan>) {
         if self.is_empty() {
-            return 0;
+            return (0, None);
         }
         let account = account_bytes || self.cached_bytes.is_some();
         let mut freed = 0usize;
@@ -2117,6 +2117,7 @@ impl Stack {
             }
             item
         };
+        let span = item.span;
         if let Some(cached) = &mut self.cached_bytes {
             *cached = cached.saturating_sub(freed);
         }
@@ -2129,7 +2130,7 @@ impl Stack {
         }
         // Empty rows contain no nested allocations; the outer deque keeps its capacity.
         self.ensure_trailing_empty_row();
-        freed
+        (freed, Some(span))
     }
 
     fn set_top_meta(&mut self, meta: UndoItemMeta) {
@@ -2239,7 +2240,7 @@ impl UndoManagerInner {
             element_remap: Default::default(),
             remap_bytes: 0,
             remap_cutoff: None,
-            provenance_stack_shrunk: false,
+            provenance_removed: provenance::RemovedSpans::None,
             processing_undo: false,
             processing_inverses: None,
             paused: false,
@@ -2298,7 +2299,7 @@ impl UndoManagerInner {
     fn finish_checkpoint(&mut self, latest_counter: Counter) {
         self.next_counter = latest_counter;
         if !self.redo_stack.is_empty() {
-            self.provenance_stack_shrunk = true;
+            self.provenance_removed.record_any();
         }
         self.redo_stack.clear();
         self.trim_undo_stack();
@@ -2496,7 +2497,7 @@ impl UndoManagerInner {
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             self.last_popped_selection = None;
             self.remap_cutoff = None;
-            self.provenance_stack_shrunk = false;
+            self.provenance_removed = provenance::RemovedSpans::None;
             if self.remap_bytes != 0 {
                 *self.container_remap.lock() = FxHashMap::default();
                 self.element_remap.lock().clear();
@@ -2530,18 +2531,13 @@ impl UndoManagerInner {
                 changed = true;
             }
         }
-        let stack_shrunk = std::mem::take(&mut self.provenance_stack_shrunk);
-        if self.remap_bytes != 0
-            && self
-                .element_remap
-                .lock()
-                .needs_provenance_prune(stack_shrunk)
-        {
+        let removed = std::mem::take(&mut self.provenance_removed);
+        if self.remap_bytes != 0 && self.element_remap.lock().needs_provenance_prune(removed) {
             let live_spans = self.collect_live_spans();
             if self
                 .element_remap
                 .lock()
-                .prune_provenance(&live_spans, stack_shrunk)
+                .prune_provenance(&live_spans, removed)
             {
                 changed = true;
             }
@@ -2589,14 +2585,16 @@ impl UndoManagerInner {
         let mut used_bytes = stack_bytes.saturating_add(self.remap_bytes);
         while used_bytes > self.max_undo_bytes {
             let before = used_bytes;
-            if !self.undo_stack.is_empty() {
-                let _ = self.undo_stack.pop_front_inner(true);
+            let popped_span = if !self.undo_stack.is_empty() {
+                self.undo_stack.pop_front_inner(true).1
             } else if !self.redo_stack.is_empty() {
-                let _ = self.redo_stack.pop_front_inner(true);
+                self.redo_stack.pop_front_inner(true).1
             } else {
                 break;
+            };
+            if let Some(span) = popped_span {
+                self.provenance_removed.record_span(span.start, span.end);
             }
-            self.provenance_stack_shrunk = true;
             stack_bytes = self
                 .undo_stack
                 .ensure_cached_bytes()
@@ -2615,7 +2613,7 @@ impl UndoManagerInner {
                 break;
             }
         }
-        if self.provenance_stack_shrunk {
+        if !self.provenance_removed.is_none() {
             self.release_expired_remaps();
         }
     }
@@ -2711,8 +2709,9 @@ impl UndoManagerInner {
 
     fn trim_undo_stack(&mut self) {
         while self.undo_stack.len() > self.max_stack_size {
-            self.undo_stack.pop_front();
-            self.provenance_stack_shrunk = true;
+            if let Some(span) = self.undo_stack.pop_front() {
+                self.provenance_removed.record_span(span.start, span.end);
+            }
         }
         self.shrink_to_fit();
     }
@@ -2911,7 +2910,7 @@ impl UndoManager {
         };
         let skipped = inner.stack_mut(kind).drop_dead_top_steps(&mut judge);
         if skipped > 0 {
-            inner.provenance_stack_shrunk = true;
+            inner.provenance_removed.record_any();
         }
         inner.skipped_dead_steps += skipped;
     }
@@ -3297,8 +3296,10 @@ impl UndoManager {
             inner.processing_undo = true;
             inner.processing_inverses = Some(Vec::new());
             let popped = inner.stack_mut(kind).pop();
-            if popped.is_some() {
-                inner.provenance_stack_shrunk = true;
+            if let Some((item, _)) = &popped {
+                inner
+                    .provenance_removed
+                    .record_span(item.span.start, item.span.end);
             }
             popped
         };
@@ -3589,7 +3590,7 @@ impl UndoManager {
         let mut inner = lock.borrow_mut();
         inner.undo_stack.clear();
         inner.redo_stack.clear();
-        inner.provenance_stack_shrunk = true;
+        inner.provenance_removed.record_any();
         inner.release_expired_remaps();
     }
 
@@ -3598,7 +3599,7 @@ impl UndoManager {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         if !inner.redo_stack.is_empty() {
-            inner.provenance_stack_shrunk = true;
+            inner.provenance_removed.record_any();
         }
         inner.redo_stack.clear();
         inner.release_expired_remaps();
@@ -3609,7 +3610,7 @@ impl UndoManager {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         if !inner.undo_stack.is_empty() {
-            inner.provenance_stack_shrunk = true;
+            inner.provenance_removed.record_any();
         }
         inner.undo_stack.clear();
         inner.release_expired_remaps();
@@ -3832,7 +3833,7 @@ mod budget_work_tests {
         }
         while !stack.is_empty() {
             let before = stack.estimated_bytes();
-            let freed = stack.pop_front_inner(true);
+            let (freed, _) = stack.pop_front_inner(true);
             assert_eq!(before - freed, stack.estimated_bytes());
         }
     }
@@ -5821,5 +5822,112 @@ mod recorded_inverse_tests {
             assert!(undo.can_undo());
             assert!(undo.undo().unwrap());
         }
+    }
+
+    #[test]
+    fn full_stack_eviction_skips_live_span_scans_for_disjoint_pops() {
+        use crate::cursor::PosType;
+        use crate::loro::ExportMode;
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(2).unwrap();
+        src.get_text("t").insert_unicode(0, "ac").unwrap();
+        src.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        sync_to(&src, &doc);
+
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(100);
+
+        // 90 older unrelated steps sitting in front of the bold style steps.
+        let prefix = doc.get_map("prefix");
+        for i in 0..90i64 {
+            prefix.insert("k", i).unwrap();
+            doc.commit_then_renew();
+        }
+
+        // 2 bold style steps that will pin a covered collaborative restore.
+        for k in 0..2 {
+            doc.get_text("t")
+                .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+        }
+        sync_to(&doc, &src);
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+
+        for _ in 0..2 {
+            doc.get_text("t")
+                .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+        }
+
+        // Fill undo_stack up to max_undo_steps=100 (and clear redo).
+        let normal = doc.get_map("normal");
+        for i in 0..8i64 {
+            normal.insert("fill", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert_eq!((undo.undo_count(), undo.redo_count()), (100, 0));
+        assert!(
+            undo.element_remap.lock().provenance.pinned_span_stats().0 > 0,
+            "expected pinned covered style provenance"
+        );
+
+        // Evicting all 90 disjoint prefix steps at steady-state max_undo_steps
+        // must trigger ZERO live-span scans.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..90i64 {
+            normal.insert("steady", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert_eq!(undo.undo_count(), 100);
+        assert_eq!(
+            PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()),
+            (0, 0),
+            "evicting disjoint older steps should not scan live spans"
+        );
+        assert!(
+            undo.element_remap.lock().provenance.pinned_span_stats().0 > 0,
+            "pinned provenance must stay while the 2 bold steps are still live"
+        );
+
+        // Evicting the 2 bold steps must trigger pruning and release the pinned entry.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..2i64 {
+            normal.insert("evict_pin", i).unwrap();
+            doc.commit_then_renew();
+        }
+        let (evict_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert!(
+            evict_calls > 0 && evict_calls <= 2,
+            "expected prune on overlapping pop, got {evict_calls} scans"
+        );
+        assert_eq!(
+            undo.element_remap.lock().provenance.pinned_span_stats(),
+            (0, 0, 0),
+            "pinned provenance must be released once its pinning steps are evicted"
+        );
+
+        // Subsequent steady-state evictions remain at zero scans.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..20i64 {
+            normal.insert("after", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert_eq!(PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()), (0, 0));
     }
 }
