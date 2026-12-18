@@ -762,7 +762,9 @@ mod tests {
             .collect();
         let compressible = vec![b'x'; 300 * 1024];
 
-        let mut base = store();
+        // Use default LZ4 compression so `b_noise` stays incompressible (~300 KiB raw)
+        // while `c_zeros` compresses to a tiny LZ4 frame that expands to 300 KiB.
+        let mut base = MemKvStore::new(MemKvConfig::default());
         base.set(b"a_small", Bytes::from_static(b"hello"));
         base.set(b"b_noise", Bytes::from(incompressible));
         base.set(b"c_zeros", Bytes::from(compressible));
@@ -773,7 +775,7 @@ mod tests {
             max_read: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
         });
-        let mut loaded = store();
+        let mut loaded = MemKvStore::new(MemKvConfig::default());
         loaded
             .import_snapshot_slice(SnapshotSlice::new(source.clone()))
             .unwrap();
