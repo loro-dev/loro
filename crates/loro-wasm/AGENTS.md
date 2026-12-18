@@ -158,7 +158,12 @@ upfront `importBatch` normalization invariants live in
 [context/wasm-low-memory.md](../../context/wasm-low-memory.md):
 
 - **Fast JSON path (`budget.rs`)**: Caps staging buffer at `headroom / 8` before
-  allocations/copies and drops `DocState` before `JSON.parse`.
+  allocations/copies and drops `DocState` before `JSON.parse`. Uncached
+  single-container reads on `>= 1 MiB` stores resolve `SmallReadLimits::DEFAULT`
+  (`<= READ_CACHE_MIN_CONTAINERS - 1` containers, `<= 256 KiB`) via
+  `DocState::try_get_container_shallow_value_bounded` before falling back to
+  whole-doc `SnapshotReader`, keeping small container `toJSON()` O(container)
+  with no gap before `ReadCache` promotion.
 - **Two-phase fallback (`js_fallback.rs`)**: Never hold `DocState` while
   constructing JS values or converting errors; capture fallibly in Rust first.
 - **Paged reads (`paged_snapshot.rs`)**: Copy bytes under locks via captured JS

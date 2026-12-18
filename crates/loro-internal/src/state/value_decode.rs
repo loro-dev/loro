@@ -359,6 +359,11 @@ impl ColdPostcard {
     }
 
     #[inline]
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

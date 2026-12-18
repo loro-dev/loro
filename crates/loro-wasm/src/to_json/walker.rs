@@ -19,7 +19,7 @@ use super::{
 };
 
 enum WalkErr {
-    Fallback,
+    Fallback(super::budget::BudgetFallback),
     Loro(LoroError),
     Js(JsValue),
 }
@@ -33,8 +33,8 @@ impl From<LoroError> for WalkErr {
 
 impl From<super::budget::BudgetFallback> for WalkErr {
     #[inline]
-    fn from(_: super::budget::BudgetFallback) -> Self {
-        Self::Fallback
+    fn from(reason: super::budget::BudgetFallback) -> Self {
+        Self::Fallback(reason)
     }
 }
 
@@ -42,7 +42,7 @@ impl From<JsonStreamErr> for WalkErr {
     #[inline]
     fn from(e: JsonStreamErr) -> Self {
         match e {
-            JsonStreamErr::Fallback => Self::Fallback,
+            JsonStreamErr::Fallback(reason) => Self::Fallback(reason),
             JsonStreamErr::Loro(e) => Self::Loro(e),
         }
     }
@@ -59,7 +59,7 @@ impl WalkErr {
     #[inline]
     fn into_json_stream_err(self) -> JsonStreamErr {
         match self {
-            Self::Fallback => JsonStreamErr::Fallback,
+            Self::Fallback(reason) => JsonStreamErr::Fallback(reason),
             Self::Loro(e) => JsonStreamErr::Loro(e),
             Self::Js(_) => unreachable!("JsValue error from BudgetedJsonSink"),
         }
@@ -70,7 +70,7 @@ impl WalkErr {
         match self {
             Self::Js(e) => e,
             Self::Loro(e) => e.into(),
-            Self::Fallback => unreachable!("Fallback error from JsValueSink"),
+            Self::Fallback(_) => unreachable!("Fallback error from JsValueSink"),
         }
     }
 }

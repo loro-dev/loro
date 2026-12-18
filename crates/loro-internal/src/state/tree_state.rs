@@ -931,6 +931,11 @@ impl TreeState {
         self.trees.keys().copied().collect::<Vec<_>>()
     }
 
+    #[inline]
+    pub(crate) fn trees_len(&self) -> usize {
+        self.trees.len()
+    }
+
     #[cfg(feature = "test_utils")]
     pub fn max_counter(&self) -> i32 {
         self.trees

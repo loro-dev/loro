@@ -574,7 +574,7 @@ impl<T> MaybeDetached<T> {
         self.edit_with_txn_arg((), |v, ()| on_detached(v), |txn, ()| on_attached(txn))
     }
 
-    fn with_attached_state<R>(&self, default: R, f: impl FnOnce(&mut State) -> R) -> R {
+    fn with_attached_state<R>(&self, default: R, f: impl FnOnce(&State) -> R) -> R {
         match self {
             MaybeDetached::Detached(_) => default,
             MaybeDetached::Attached(a) => a.with_state(f),
@@ -779,7 +779,13 @@ impl BasicHandler {
             .get_container_deep_value(self.container_idx)
     }
 
-    fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+    fn with_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        self.doc.touch_access_tick();
+        let mut guard = self.doc.state.lock();
+        guard.with_state(self.container_idx, f)
+    }
+
+    fn with_state_mut<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.doc.touch_access_tick();
         let mut guard = self.doc.state.lock();
         guard.with_state_mut(self.container_idx, f)
@@ -1800,7 +1806,7 @@ macro_rules! with_richtext_state {
                 let $s = &t.value;
                 $body
             }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
+            MaybeDetached::Attached(a) => a.with_state_mut(|state| {
                 let $s = state.as_richtext_state_mut().unwrap().inner_mut();
                 $body
             }),
@@ -1819,12 +1825,11 @@ macro_rules! with_richtext_or_cached_str {
                 let $s = &t.value;
                 $state_body
             }
-            MaybeDetached::Attached(a) if a.has_decoded_state() || $force_state => {
-                a.with_state(|state| {
+            MaybeDetached::Attached(a) if a.has_decoded_state() || $force_state => a
+                .with_state_mut(|state| {
                     let $s = state.as_richtext_state_mut().unwrap();
                     $state_body
-                })
-            }
+                }),
             MaybeDetached::Attached($a) => $cached_body,
         }
     };
@@ -2199,7 +2204,7 @@ impl TextHandler {
         }
 
         let inner = self.inner.try_attached_state()?;
-        let (entity_index, event_index, styles) = inner.with_state(|state| {
+        let (entity_index, event_index, styles) = inner.with_state_mut(|state| {
             state
                 .as_richtext_state_mut()
                 .unwrap()
@@ -2277,7 +2282,7 @@ impl TextHandler {
             self.validate_text_boundary(pos, pos_type)?;
             self.validate_text_boundary(end, pos_type)?;
         }
-        let (event_pos, event_len, ranges) = inner.with_state(|state| {
+        let (event_pos, event_len, ranges) = inner.with_state_mut(|state| {
             state
                 .as_richtext_state_mut()
                 .unwrap()

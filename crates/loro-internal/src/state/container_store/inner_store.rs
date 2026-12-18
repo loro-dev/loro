@@ -407,7 +407,7 @@ impl InnerStore {
         Self::iter_pages_mut_inner(pages, true)
     }
 
-    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+    pub(super) fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
         Self::iter_pages(&self.pages)
     }
 
@@ -835,6 +835,12 @@ impl InnerStore {
         }
     }
 
+    const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+    pub(crate) fn is_large_snapshot_read(&self) -> bool {
+        self.kv_estimated_bytes() >= Self::LARGE_READ_THRESHOLD_BYTES
+    }
+
     /// Copy only resident overrides. Cloning the KV isolates this read from
     /// reentrant writes without decoding the whole graph under a lock.
     pub(crate) fn snapshot_for_large_read(
@@ -843,7 +849,6 @@ impl InnerStore {
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
         use crate::state::OverlayEntry;
         const CACHED_READ_THRESHOLD_BYTES: usize = 256 * 1024;
-        const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
         const CONTAINER_READ_MAX_OVERLAY: usize = 8 * 1024;
         let cache = matches!(
             read,
@@ -854,7 +859,7 @@ impl InnerStore {
         let threshold = if cache {
             CACHED_READ_THRESHOLD_BYTES
         } else {
-            LARGE_READ_THRESHOLD_BYTES
+            Self::LARGE_READ_THRESHOLD_BYTES
         };
         // A replica bootstrapped from incremental updates can have a
         // large resident graph and no encoded state at all. Its dirty
@@ -865,19 +870,7 @@ impl InnerStore {
         {
             return Ok(None);
         }
-        // A large number of *clean* wrappers is common just after export.
-        // Only modified ones need an overlay. Watch their count rather than
-        // rejecting a read based on sparsely occupied store pages.
-        if matches!(read, crate::SnapshotRead::Container)
-            && self.live_pages > CONTAINER_READ_MAX_OVERLAY / PAGE_SIZE
-            && self
-                .iter_entries()
-                .filter(|(_, entry)| !entry.is_flushed())
-                .nth(CONTAINER_READ_MAX_OVERLAY)
-                .is_some()
-        {
-            return Ok(None);
-        }
+        let is_container_read = matches!(read, crate::SnapshotRead::Container);
         let mut overlay = FxHashMap::default();
         let epoch = if cache { self.kv.read_epoch() } else { None };
         // After a flush or a new KV generation even entries with an old
@@ -903,6 +896,13 @@ impl InnerStore {
             let Some(marker) = entry.dirty_read_stamp(stamp.as_ref()) else {
                 continue;
             };
+            // A large number of *clean* wrappers is common just after export.
+            // Only modified ones need an overlay; bail out in one pass once
+            // dirty overrides exceed the single-container cap (`stamp` is
+            // `None` for `Container` reads, so nothing in `pages` was mutated).
+            if is_container_read && overlay.len() >= CONTAINER_READ_MAX_OVERLAY {
+                return Ok(None);
+            }
             let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
             let id = self.arena.get_container_id(idx).unwrap();
             let value = if let Some(s) = marker
@@ -993,6 +993,32 @@ impl InnerStore {
             |entry, ctx| entry.try_get_shallow_value_shared_ephemeral(idx, ctx),
             |bytes, ctx| ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx),
         )
+    }
+
+    /// Bounded variant of [`Self::try_get_shallow_value_shared_ephemeral`].
+    /// Missing keys return `Ok(Some(default_value))`; `Ok(None)` unambiguously
+    /// means the container exceeded `max_children` or `max_bytes`.
+    pub(crate) fn try_get_shallow_value_bounded(
+        &mut self,
+        idx: ContainerIdx,
+        max_children: usize,
+        max_bytes: usize,
+    ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
+        match self.try_read_ephemeral(
+            idx,
+            |entry, ctx| entry.try_get_shallow_value_bounded(idx, ctx, max_children, max_bytes),
+            |bytes, ctx| {
+                if bytes.len() > max_bytes {
+                    return Ok(None);
+                }
+                ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx).map(Some)
+            },
+        )? {
+            Some(bounded) => Ok(bounded),
+            None => Ok(Some(crate::state::ContainerShallowValue::Value(
+                idx.get_type().default_value(),
+            ))),
+        }
     }
 
     /// Read a container's encoded parent and shallow value together in one KV probe without

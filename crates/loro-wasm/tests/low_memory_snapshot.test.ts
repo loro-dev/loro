@@ -559,4 +559,64 @@ describe("paged snapshots", () => {
     text.free();
     doc.free();
   });
+
+  it("reads individual small containers on >1 MiB snapshots without whole-doc overhead", () => {
+    const src = new LoroDoc();
+    const tree = src.getTree("t");
+    let seed = 1337;
+    const nextInt = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % 1_000_000_000;
+    };
+    for (let i = 0; i < 3000; i++) {
+      const node = tree.createNode();
+      withHandle(node.data, (data) => {
+        for (let v = 0; v < 24; v++) {
+          data.set("k" + v, nextInt());
+        }
+        if (i === 0) {
+          data.set("bin", new Uint8Array([1, 2, 3]));
+          data.set("nan", Number.NaN);
+        }
+      });
+      node.free();
+    }
+    src.commit();
+    const snap = src.export({ mode: "snapshot" });
+    expect(src.memoryStats().kvBytes).toBeGreaterThan(1024 * 1024);
+
+    const doc = new LoroDoc();
+    doc.import(snap);
+    expect(doc.memoryStats().kvBytes).toBeGreaterThan(1024 * 1024);
+
+    const docTree = doc.getTree("t");
+    const docNodes = docTree.getNodes();
+    const srcNodes = tree.getNodes();
+    try {
+      for (const n of docNodes.slice(0, 64)) {
+        withHandle(n.data, (data) => {
+          expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+        });
+      }
+      for (const n of srcNodes.slice(0, 64)) {
+        withHandle(n.data, (data) => {
+          expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+        });
+      }
+      // Mutating the tree still keeps single-map toJSON() exact and large-tree toJSON() working.
+      const extra = docTree.createNode();
+      extra.free();
+      withHandle(docNodes[1].data, (data) => {
+        expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+      });
+      expect(docTree.toJSON()).toHaveLength(3001);
+    } finally {
+      for (const n of docNodes) n.free();
+      for (const n of srcNodes) n.free();
+      docTree.free();
+      doc.free();
+      tree.free();
+      src.free();
+    }
+  });
 });

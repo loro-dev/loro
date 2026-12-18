@@ -1174,6 +1174,21 @@ impl RichtextState {
         dispatch_storage!(self, |s| s.len(ty))
     }
 
+    pub(crate) fn len_utf8(&self) -> usize {
+        match &self.state {
+            TextStorage::Loader(loader) => loader
+                .elements
+                .iter()
+                .filter_map(|e| match e {
+                    RichtextStateChunk::Text(t) => Some(t.as_str().len()),
+                    _ => None,
+                })
+                .sum(),
+            TextStorage::Packed(p) => p.len(PosType::Bytes),
+            TextStorage::Rich(r) => r.len(PosType::Bytes),
+        }
+    }
+
     pub(crate) fn validate_boundary(&mut self, pos: usize, ty: PosType) -> LoroResult<()> {
         dispatch_storage!(self, |s| s.validate_boundary(pos, ty))
     }
