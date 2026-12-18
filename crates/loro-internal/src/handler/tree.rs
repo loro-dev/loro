@@ -314,7 +314,7 @@ impl TreeHandler {
         match &self.inner {
             MaybeDetached::Detached(_) => on_detached(),
             MaybeDetached::Attached(a) => {
-                a.with_state(|state| on_attached(state.as_tree_state_mut().unwrap()))
+                a.with_state_mut(|state| on_attached(state.as_tree_state_mut().unwrap()))
             }
         }
     }

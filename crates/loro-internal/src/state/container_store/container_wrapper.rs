@@ -620,6 +620,35 @@ impl ContainerWrapper {
         }
     }
 
+    /// Bounded variant of [`Self::try_get_shallow_value_shared_ephemeral`] that
+    /// rejects oversized resident or lazy wrappers via O(1) metadata checks
+    /// before decoding or cloning their values.
+    pub(crate) fn try_get_shallow_value_bounded(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        max_children: usize,
+        max_bytes: usize,
+    ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
+        use crate::state::State;
+        let exceeds = match &self.data {
+            ContainerData::State { state, .. } => match state {
+                State::TreeState(t) => t.trees_len() > max_children,
+                State::RichtextState(t) => t.len_utf8() > max_bytes,
+                State::MapState(m) => m.len().saturating_mul(5) > max_bytes,
+                State::ListState(l) => l.len().saturating_mul(2) > max_bytes,
+                State::MovableListState(l) => l.len().saturating_mul(2) > max_bytes,
+                _ => false,
+            },
+            ContainerData::Lazy(lazy) => lazy.bytes().len() > max_bytes,
+        };
+        if exceeds {
+            return Ok(None);
+        }
+        self.try_get_shallow_value_shared_ephemeral(idx, ctx)
+            .map(Some)
+    }
+
     /// Meta map ids of every node in a tree container, including deleted nodes, without caching
     /// a decoded state that was not already resident.
     ///

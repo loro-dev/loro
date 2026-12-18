@@ -748,4 +748,75 @@ mod tests {
             .is_err());
         assert_eq!(sink.get(b"b").as_deref(), Some(&b"unchanged"[..]));
     }
+
+    #[test]
+    fn get_bounded_rejects_oversized_large_blocks_without_reading_or_caching() {
+        let mut seed: u32 = 99;
+        let incompressible: Vec<u8> = (0..300 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let compressible = vec![b'x'; 300 * 1024];
+
+        // Use default LZ4 compression so `b_noise` stays incompressible (~300 KiB raw)
+        // while `c_zeros` compresses to a tiny LZ4 frame that expands to 300 KiB.
+        let mut base = MemKvStore::new(MemKvConfig::default());
+        base.set(b"a_small", Bytes::from_static(b"hello"));
+        base.set(b"b_noise", Bytes::from(incompressible));
+        base.set(b"c_zeros", Bytes::from(compressible));
+        let data = base.export_all();
+
+        let source = Arc::new(Counted {
+            data,
+            max_read: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let mut loaded = MemKvStore::new(MemKvConfig::default());
+        loaded
+            .import_snapshot_slice(SnapshotSlice::new(source.clone()))
+            .unwrap();
+        loaded.block_cache().clear();
+        source.reads.store(0, Ordering::Relaxed);
+
+        let limit = 256 * 1024;
+        // Uncompressed/incompressible 300 KiB large block is rejected from metadata alone:
+        // zero host reads and zero bytes added to the warm block cache.
+        assert_eq!(
+            loaded.get_bounded(b"b_noise", limit),
+            crate::BoundedGet::ExceedsLimit
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(loaded.block_cache().local_used_bytes(), 0);
+
+        // Highly compressible 300 KiB large block is also rejected without polluting the cache.
+        assert_eq!(
+            loaded.get_bounded(b"c_zeros", limit),
+            crate::BoundedGet::ExceedsLimit
+        );
+        assert_eq!(loaded.block_cache().local_used_bytes(), 0);
+
+        // Missing key in large-block range does not read the large block either.
+        let reads_before_missing = source.reads.load(Ordering::Relaxed);
+        assert_eq!(
+            loaded.get_bounded(b"b_noise_missing", limit),
+            crate::BoundedGet::Missing
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), reads_before_missing);
+
+        // Small value in a normal block is returned and warm-cached for subsequent reads.
+        assert_eq!(
+            loaded.get_bounded(b"a_small", limit),
+            crate::BoundedGet::Found(Bytes::from_static(b"hello"))
+        );
+        let reads_after_small = source.reads.load(Ordering::Relaxed);
+        assert_eq!(
+            loaded.get_bounded(b"a_small", limit),
+            crate::BoundedGet::Found(Bytes::from_static(b"hello"))
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), reads_after_small);
+    }
 }

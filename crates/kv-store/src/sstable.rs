@@ -34,6 +34,14 @@ pub(crate) fn invalid_bytes() -> LoroError {
     LoroError::DecodeError("Invalid bytes".into())
 }
 
+/// Outcome of a bounded point lookup (`get_bounded`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedGet {
+    Missing,
+    ExceedsLimit,
+    Found(Bytes),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyStatus {
     Live,
@@ -869,6 +877,22 @@ impl TableCacheScope {
         )
     }
 
+    fn try_read_cached<E>(
+        &self,
+        block_idx: usize,
+        is_large: bool,
+        decode: impl FnOnce() -> Result<Arc<Block>, E>,
+    ) -> Result<Arc<Block>, E> {
+        self.block_cache.try_get_or_insert_tracked(
+            self.table_id,
+            block_idx,
+            self.num_blocks,
+            is_large,
+            decode,
+            || self.cached_blocks.mark(block_idx),
+        )
+    }
+
     fn heap_bytes(&self) -> usize {
         self.cached_blocks.heap_bytes()
     }
@@ -1100,6 +1124,26 @@ impl SharedBlockCache {
         decode: impl FnOnce() -> Arc<Block>,
         on_cached: impl FnOnce(),
     ) -> Arc<Block> {
+        self.try_get_or_insert_tracked(
+            table_id,
+            block_idx,
+            table_blocks_hint,
+            is_large,
+            || Ok::<_, std::convert::Infallible>(decode()),
+            on_cached,
+        )
+        .unwrap()
+    }
+
+    fn try_get_or_insert_tracked<E>(
+        &self,
+        table_id: u64,
+        block_idx: usize,
+        table_blocks_hint: usize,
+        is_large: bool,
+        decode: impl FnOnce() -> Result<Arc<Block>, E>,
+        on_cached: impl FnOnce(),
+    ) -> Result<Arc<Block>, E> {
         let delegated_parent = {
             let state = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             if state.is_delegating() {
@@ -1109,7 +1153,7 @@ impl SharedBlockCache {
             }
         };
         if let Some(parent) = delegated_parent {
-            return Self::get_or_insert_on_inner(
+            return Self::try_get_or_insert_on_inner(
                 &parent,
                 table_id,
                 block_idx,
@@ -1119,7 +1163,7 @@ impl SharedBlockCache {
                 on_cached,
             );
         }
-        Self::get_or_insert_on_inner(
+        Self::try_get_or_insert_on_inner(
             &self.inner,
             table_id,
             block_idx,
@@ -1160,15 +1204,15 @@ impl SharedBlockCache {
         });
     }
 
-    fn get_or_insert_on_inner(
+    fn try_get_or_insert_on_inner<E>(
         inner: &SharedBlockCacheInner,
         table_id: u64,
         block_idx: usize,
         table_blocks_hint: usize,
         is_large: bool,
-        decode: impl FnOnce() -> Arc<Block>,
+        decode: impl FnOnce() -> Result<Arc<Block>, E>,
         on_cached: impl FnOnce(),
-    ) -> Arc<Block> {
+    ) -> Result<Arc<Block>, E> {
         if is_large && inner.policy == CachePolicy::OnePass {
             return decode();
         }
@@ -1221,13 +1265,11 @@ impl SharedBlockCache {
                     .clone()
             }
         };
-        cache
-            .get_or_insert_with(&(table_id, block_idx), || {
-                let block = decode();
-                on_cached();
-                Ok::<_, LoroError>(block)
-            })
-            .expect("validated SSTable block cache insert should succeed")
+        cache.get_or_insert_with(&(table_id, block_idx), || {
+            let block = decode()?;
+            on_cached();
+            Ok(block)
+        })
     }
 }
 
@@ -2017,6 +2059,54 @@ impl SsTable {
                 None
             }
         })
+    }
+
+    /// Bounded point lookup that avoids loading or caching oversized single-key
+    /// large blocks when their encoded payload already proves `value.len() > max_bytes`.
+    pub fn get_bounded(&self, key: &[u8], max_bytes: usize) -> BoundedGet {
+        let Some(idx) = self.find_block_for_key(key) else {
+            return BoundedGet::Missing;
+        };
+        let meta = &self.meta[idx];
+        if meta.is_large() {
+            if meta.first_key().as_ref() != key {
+                return BoundedGet::Missing;
+            }
+            let raw_payload = self.block_range(idx).len().saturating_sub(SIZE_OF_U32);
+            let raw_cap = match meta.compression_type {
+                CompressionType::None => max_bytes,
+                // LZ4 worst-case expansion on incompressible payloads is ~0.4% + framing.
+                CompressionType::LZ4 => max_bytes.saturating_add(max_bytes / 128 + 64),
+            };
+            if raw_payload > raw_cap {
+                return BoundedGet::ExceedsLimit;
+            }
+            let Ok(block) = self.cache_scope.try_read_cached(idx, true, || {
+                let block = self.read_block(idx);
+                if block.data().len() > max_bytes {
+                    return Err(());
+                }
+                Ok(block)
+            }) else {
+                return BoundedGet::ExceedsLimit;
+            };
+            let val = block.data();
+            return if val.len() > max_bytes {
+                BoundedGet::ExceedsLimit
+            } else {
+                BoundedGet::Found(val)
+            };
+        }
+        let block = self.read_block_cached(idx);
+        let block_iter = BlockIter::new_seek_to_key(block, key);
+        match block_iter.peek_next_curr_key() {
+            Some(k) if k == key => match block_iter.peek_next_curr_value() {
+                Some(v) if v.len() > max_bytes => BoundedGet::ExceedsLimit,
+                Some(v) => BoundedGet::Found(v),
+                None => BoundedGet::Missing,
+            },
+            _ => BoundedGet::Missing,
+        }
     }
 
     pub(crate) fn external_source(&self) -> Option<&crate::SnapshotSlice> {

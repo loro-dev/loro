@@ -482,6 +482,34 @@ impl MemKvStore {
         None
     }
 
+    pub fn get_bounded(&self, key: &[u8], max_bytes: usize) -> crate::BoundedGet {
+        use crate::BoundedGet;
+        if let Some(v) = self.mem_table.get(key) {
+            if v.is_empty() {
+                return BoundedGet::Missing;
+            }
+            if v.len() > max_bytes {
+                return BoundedGet::ExceedsLimit;
+            }
+            return BoundedGet::Found(v.clone());
+        }
+
+        for table in self.ss_table.iter().rev() {
+            match table.get_bounded(key, max_bytes) {
+                BoundedGet::Missing => continue,
+                BoundedGet::ExceedsLimit => return BoundedGet::ExceedsLimit,
+                BoundedGet::Found(value) => {
+                    return if value.is_empty() {
+                        BoundedGet::Missing
+                    } else {
+                        BoundedGet::Found(value)
+                    };
+                }
+            }
+        }
+        BoundedGet::Missing
+    }
+
     pub fn read_epoch(&mut self) -> ReadRevision {
         let current = self.read_epoch.get_or_insert_with(ReadRevision::default);
         let out = current.clone();

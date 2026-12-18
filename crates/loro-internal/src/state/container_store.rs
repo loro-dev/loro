@@ -1436,4 +1436,63 @@ mod test {
         let round_tripped = import_snapshot(&doc);
         assert_eq!(round_tripped.get_deep_value(), doc.get_deep_value());
     }
+
+    #[test]
+    fn read_only_handler_queries_do_not_dirty_flushed_containers() {
+        let src = LoroDoc::new_auto_commit();
+        let tree = src.get_tree("tree");
+        let root = tree.create(crate::TreeParentId::Root).unwrap();
+        let meta = tree.get_meta(root).unwrap();
+        meta.insert("k", "v").unwrap();
+        let list = src.get_list("list");
+        list.insert(0, "a").unwrap();
+        let mlist = src.get_movable_list("mlist");
+        mlist.insert(0, "b").unwrap();
+        let text = src.get_text("text");
+        text.insert(0, "hello", PosType::Unicode).unwrap();
+        src.commit_then_renew();
+
+        let snap = src.export(crate::encoding::ExportMode::Snapshot).unwrap();
+        let doc = LoroDoc::new_auto_commit();
+        doc.import(&snap).unwrap();
+
+        let _ = doc
+            .get_tree("tree")
+            .get_nodes_under(crate::TreeParentId::Root);
+        let _ = doc.get_tree("tree").nodes();
+        let _ = doc.get_tree("tree").is_node_unexist(&root);
+        let _ = doc.get_map(meta.id()).get_last_editor("k");
+        let _ = doc
+            .get_list("list")
+            .get_cursor(0, crate::cursor::Side::Middle);
+        let _ = doc.get_list("list").get_id_at(0);
+        let _ = doc.get_movable_list("mlist").get_elem_ids();
+        let _ = doc.get_movable_list("mlist").get_last_editor_at(0);
+        let _ = doc.get_text("text").version_id();
+
+        {
+            let state = doc.app_state().lock();
+            for (_, entry) in state.store.store.iter_entries() {
+                assert!(
+                    entry.is_flushed(),
+                    "read-only handler query unexpectedly dirtied a flushed container ({:?})",
+                    entry.kind()
+                );
+            }
+            // Populate page state-byte caches once, then verify repeated read-only
+            // queries on an already-materialized tree keep those caches intact.
+            let _ = state.store.store.estimated_state_bytes();
+        }
+        assert!(!doc.get_tree("tree").is_node_unexist(&root));
+        {
+            let state = doc.app_state().lock();
+            assert!(
+                state
+                    .store
+                    .store
+                    .all_page_state_byte_caches_populated_for_test(),
+                "read-only get_container on materialized state must preserve cached_state_bytes"
+            );
+        }
+    }
 }

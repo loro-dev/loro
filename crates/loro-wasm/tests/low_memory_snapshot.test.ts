@@ -559,4 +559,95 @@ describe("paged snapshots", () => {
     text.free();
     doc.free();
   });
+
+  it("reads individual small containers on >1 MiB snapshots without whole-doc overhead", () => {
+    const src = new LoroDoc();
+    // Incompressible padding guarantees state KV alone exceeds the 1 MiB SnapshotReader threshold.
+    withHandle(src.getMap("pad"), (m) => m.set("bin", noise(1152 * 1024)));
+    const tree = src.getTree("t");
+    let seed = 1337;
+    const nextInt = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % 1_000_000_000;
+    };
+    for (let i = 0; i < 3000; i++) {
+      const node = tree.createNode();
+      withHandle(node.data, (data) => {
+        for (let v = 0; v < 24; v++) {
+          data.set("k" + v, nextInt());
+        }
+        if (i === 0) {
+          data.set("bin", new Uint8Array([1, 2, 3]));
+          data.set("nan", Number.NaN);
+        }
+      });
+      node.free();
+    }
+    src.commit();
+    const snap = src.export({ mode: "snapshot" });
+    expect(src.memoryStats().kvBytes).toBeGreaterThan(1024 * 1024);
+
+    const doc = new LoroDoc();
+    doc.import(snap);
+    expect(doc.memoryStats().kvBytes).toBeGreaterThan(1024 * 1024);
+
+    const docTree = doc.getTree("t");
+    const docNodes = docTree.getNodes();
+    const srcNodes = tree.getNodes();
+    const savedBudget = getGlobalMemoryBudget();
+    const originalDefine = Object.defineProperty;
+    try {
+      // Plain small maps must take the JSON.parse fast path (0 Object.defineProperty calls
+      // from JsValueSink) rather than falling into whole-doc SnapshotRead::Container,
+      // including when a global heap budget is active.
+      setGlobalMemoryBudget({ maxHeapBytes: 512 * 1024 * 1024 });
+      let defineCalls = 0;
+      Object.defineProperty = ((
+        obj: object,
+        name: PropertyKey,
+        desc: PropertyDescriptor,
+      ) => {
+        defineCalls++;
+        return originalDefine(obj, name, desc);
+      }) as typeof Object.defineProperty;
+
+      // Node 0 contains Binary + NaN (bounded eager fallback).
+      withHandle(docNodes[0].data, (data) => {
+        expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+      });
+      defineCalls = 0;
+      for (const n of docNodes.slice(1, 64)) {
+        withHandle(n.data, (data) => {
+          expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+        });
+      }
+      for (const n of srcNodes.slice(1, 64)) {
+        withHandle(n.data, (data) => {
+          expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+        });
+      }
+      expect(defineCalls).toBe(0);
+
+      // Mutating the tree still keeps single-map toJSON() on the fast path,
+      // while reading the whole 3001-node tree falls back to SnapshotReader (JsValueSink).
+      const extra = docTree.createNode();
+      extra.free();
+      withHandle(docNodes[1].data, (data) => {
+        expect(data.toJSON()).toStrictEqual(data.getShallowValue());
+      });
+      expect(defineCalls).toBe(0);
+
+      expect(docTree.toJSON()).toHaveLength(3001);
+      expect(defineCalls).toBeGreaterThan(0);
+    } finally {
+      Object.defineProperty = originalDefine;
+      setGlobalMemoryBudget(savedBudget);
+      for (const n of docNodes) n.free();
+      for (const n of srcNodes) n.free();
+      docTree.free();
+      doc.free();
+      tree.free();
+      src.free();
+    }
+  });
 });

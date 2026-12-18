@@ -161,4 +161,4 @@ pub(crate) mod test_support;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_store::FileKvStore;
 pub use iter::{KvIterator, MergeIterator};
-pub use sstable::SharedBlockCache;
+pub use sstable::{BoundedGet, SharedBlockCache};
