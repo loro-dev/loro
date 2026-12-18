@@ -1225,6 +1225,12 @@ impl StyleRangeMap {
         out
     }
 
+    fn active_span(&self, active: &ActiveStyle, tree: &impl EntityTree) -> Range<usize> {
+        let start = self.active_start_pos(active, tree);
+        let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
+        start..end
+    }
+
     /// Active entity range `[start, end + 1)` and expand flags for the style op
     /// identified by `(key, op_id)`, if it is still active.
     pub(super) fn active_style_span(
@@ -1238,9 +1244,7 @@ impl StyleRangeMap {
             peer: op_id.peer,
         };
         let active = self.active_by_key.get(key)?.get(&prio)?;
-        let start = self.active_start_pos(active, tree);
-        let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
-        Some((start..end, active.op.info))
+        Some((self.active_span(active, tree), active.op.info))
     }
 
     /// Whether any active style op of `peer` for `key` with lamport in
@@ -1274,9 +1278,8 @@ impl StyleRangeMap {
             if active.op.peer != peer {
                 continue;
             }
-            let start = self.active_start_pos(active, tree);
-            let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
-            if start < target_span.end && target_span.start < end {
+            let span = self.active_span(active, tree);
+            if span.start < target_span.end && target_span.start < span.end {
                 return true;
             }
         }

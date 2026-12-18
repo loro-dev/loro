@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-18.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -231,16 +231,17 @@ The pieces:
   `StepOps::contains(IdLp) -> bool`. A peer's lamports strictly increase with
   its counters, so the step is that peer's lamport range from its first to its
   last op. Two lamport lookups per step, no history scan.
-- `provenance::Provenance::is_own_effective_op(&self, &StepOps, winner: IdLp)
+- `provenance::ProvenanceCore::is_own_effective_op(&self, &StepOps, winner: IdLp)
   -> bool`: the rule. True when `winner`, or an op in its restore chain, is in
   the step, or the chain ends at an op of the step's peer; false when it ends
   at another peer's op. One hash probe per restore in the chain.
 - `ownership::Ownership { step, values, positions }`: the rule for one step.
   `owns_value(winner)` for map keys, list values and text styles;
-  `owns_position(winner)` for list elements and tree nodes. Two tables because
+  `owns_position(winner)` for list elements and tree nodes. Two `ProvenanceCore`
+  tables inside `ProvenancePair { values, text_styles, positions }` because
   one movable-list insert is both an element's first value and its first
-  position. Op ids are unique across containers, so one table serves all
-  containers of a kind.
+  position (while `text_styles: TextStyleCoverageIndex` only pairs with `values`).
+  Op ids are unique across containers, so one table serves all containers of a kind.
 - `ownership::Target::match_loser(&Op) -> Option<Target>`: the target a history
   op writes (`MapKey`, `ListValue`, `ListPosition`), and
   `ownership::for_each_possible_loser(oplog, step, deps, f)`: the ops that may
@@ -249,27 +250,34 @@ The pieces:
   target in one pass. A new kind adds a `Target` variant and a `want` call.
 - Recording (rule 2): the writer announces what its next op restores, and
   `Transaction::apply_local_op` logs `(new op, Restores { value, position })`
-  for the op that is emitted (`txn::RestoreRecorder`). A write that emits no op
-  (the value is already there) records nothing; a rolled-back scope drops its
-  records. Announcing: `Transaction::with_restores` where the step holds the
-  transaction (`movable_list::Plan::apply_native`,
-  `text_styles::apply_marks`), `LoroDoc::with_undo_restores` from handler
-  code (the map arm of `Handler::apply_diff`, with the diff entry's `idlp`),
+  (typed via `ValueRestoreTarget` / `PositionRestoreTarget`) for the op that is
+  emitted (`txn::RestoreRecorder`). A write that emits no op (the value is
+  already there) records nothing; a rolled-back scope drops its records.
+  Announcing: `Transaction::with_restores` where the step holds the transaction
+  (`movable_list::Plan::apply_native`, `text_styles::apply_marks`),
+  `LoroDoc::with_undo_restores` from handler code (the map arm of
+  `Handler::apply_diff`, with the diff entry's `idlp`),
   `LoroDoc::with_undo_tree_restores` in the tree arm (a tree diff item does
   not carry the op it restores, so the stage hands the transaction a table per
   node, `Transaction::record_restores`). Elements of a list recreated through a
   diff are read back and pushed (`LoroDoc::push_undo_restores`). After the step
-  succeeded, `Provenance::record_log` stores the log. Until 2026-11-30 each
+  succeeded, `ProvenancePair::record_log` stores the log. Until 2026-11-30 each
   kind read the state after applying and compared winners before and after.
 - Every value a step restores is logged, also inside a container the step
   recreates: one entry per restored map key, list element, and tree node. The
   winner check skips containers recreated from full contents. A hidden
   container that keeps its state still has winners to check.
-- The `Provenance` tables live in `ElementRemap` (`UndoManager::element_remap`).
-  They grow by one entry per restored value and are not part of `undo_bytes`;
-  only a checkout while the manager is not paused clears them. Undoing and
-  redoing the deletion of a large container many times adds its size each
-  time (known, not bounded yet).
+- `ProvenancePair { values, text_styles, positions }` lives in
+  `UndoManager::tables` (`UndoTables`), is counted in `undo_bytes`
+  (`UndoManager::used_bytes()`), and is bounded/pruned via `PruneState` /
+  `LinkState` during `UndoManagerInner::reconcile_tables` (and cleared when both
+  stacks empty, on checkout while not paused, or on peer-id change). Plain
+  local restores are omitted unless chained; single-winner targets supersede
+  prior entries in O(1); covered text-style ops are pinned only by older live
+  steps with overlapping CRDT anchors (`TextStyleCoverageIndex`). Undoing and
+  redoing a large recreated container still logs entries for the live restore
+  chain while those steps remain on the stacks, subject to `max_undo_bytes`
+  eviction.
 
 **Tree positions.** A tree diff item says where a node goes, not which op put
 it there before. So the op that placed a node is noted when the inverse is

@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     ownership::{Loser, LoserScan, Ownership, Target},
-    provenance::{Provenance, StepOps},
+    provenance::StepOps,
     remap::resolve as resolve_remap,
     DiffBatch,
 };
@@ -32,33 +32,13 @@ use super::{
 /// What the undo manager's earlier steps changed in movable lists:
 /// - `ids`: owning list container -> (removed element id -> the element an
 ///   undo/redo recreated for it), followed only while the original is gone
-///   ([`Self::resolve`]),
-/// - `provenance`: which values undo/redo restored, for every container kind
-///   ([`super::provenance`]), written from the step's transaction log once
-///   the step has succeeded,
-/// - `position_provenance`: which move/position ops undo/redo restored for
-///   movable-list elements (separate from `provenance` because an `Insert` op
-///   shares one `IdLp` for both its initial value and position).
+///   ([`Self::resolve`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ElementRemap {
     ids: FxHashMap<ContainerID, FxHashMap<CompactIdLp, CompactIdLp>>,
-    pub(crate) provenance: Provenance,
-    pub(crate) position_provenance: Provenance,
     /// The entries the running step added, with what they replaced: taken
     /// back if the step fails ([`Self::end_step`]).
     journal: Vec<(ContainerID, CompactIdLp, Option<CompactIdLp>)>,
-    /// The containers the last successful step recreated (`original, copy`),
-    /// until the undo manager has handed the copies their originals' remote
-    /// changes (`Stack::copy_recorded_changes`).
-    new_copies: Vec<(ContainerID, ContainerID)>,
-    /// Text `(container, style_key, max_written_end)` tuples touched by the
-    /// step that just applied, consumed right after commit to recheck coverage
-    /// against older overlapping style steps.
-    pending_text_style_rechecks: Vec<(
-        crate::container::idx::ContainerIdx,
-        loro_common::InternalString,
-        loro_common::Counter,
-    )>,
 }
 
 impl ElementRemap {
@@ -71,93 +51,47 @@ impl ElementRemap {
             * std::mem::size_of::<(ContainerID, FxHashMap<CompactIdLp, CompactIdLp>)>()
             + self.ids.values().map(|t| t.capacity()).sum::<usize>()
                 * std::mem::size_of::<(CompactIdLp, CompactIdLp)>()
-            + self.provenance.estimated_bytes()
-            + self.position_provenance.estimated_bytes()
             + self.journal.capacity()
                 * std::mem::size_of::<(ContainerID, CompactIdLp, Option<CompactIdLp>)>()
-            + self.new_copies.capacity() * std::mem::size_of::<(ContainerID, ContainerID)>()
-            + self.pending_text_style_rechecks.capacity()
-                * std::mem::size_of::<(
-                    crate::container::idx::ContainerIdx,
-                    loro_common::InternalString,
-                    loro_common::Counter,
-                )>()
     }
 
-    pub(super) fn expire_ids_through(&mut self, lamport: loro_common::Lamport) {
+    /// Expires entries whose copy lamport is at or before `lamport`, returning
+    /// the minimum surviving copy lamport if any entries remain.
+    pub(super) fn expire_ids_through(
+        &mut self,
+        lamport: loro_common::Lamport,
+    ) -> Option<loro_common::Lamport> {
+        let mut min_surviving: Option<loro_common::Lamport> = None;
         self.ids.retain(|_, entries| {
-            entries.retain(|_, copy| copy.to_id().lamport > lamport);
+            entries.retain(|_, copy| {
+                let copy_lp = copy.to_id().lamport;
+                if copy_lp <= lamport {
+                    false
+                } else {
+                    min_surviving = Some(min_surviving.map_or(copy_lp, |m| m.min(copy_lp)));
+                    true
+                }
+            });
             entries.shrink_to_fit();
             !entries.is_empty()
         });
         self.ids.shrink_to_fit();
         self.journal = Vec::new();
-        self.new_copies = Vec::new();
-        self.pending_text_style_rechecks = Vec::new();
-    }
-
-    pub(super) fn needs_provenance_prune(&self, removed: super::provenance::RemovedSpans) -> bool {
-        self.provenance.needs_prune(removed) || self.position_provenance.needs_prune(removed)
-    }
-
-    pub(super) fn prune_provenance(
-        &mut self,
-        live_spans: &[(loro_common::Counter, loro_common::Counter)],
-        removed: super::provenance::RemovedSpans,
-    ) -> bool {
-        let values = self.provenance.needs_prune(removed) && self.provenance.prune(live_spans);
-        let positions = self.position_provenance.needs_prune(removed)
-            && self.position_provenance.prune(live_spans);
-        values || positions
-    }
-
-    pub(crate) fn set_pending_text_style_rechecks(
-        &mut self,
-        touched: impl IntoIterator<
-            Item = (
-                crate::container::idx::ContainerIdx,
-                loro_common::InternalString,
-                loro_common::Counter,
-            ),
-        >,
-    ) {
-        self.pending_text_style_rechecks.clear();
-        self.pending_text_style_rechecks.extend(touched);
-    }
-
-    pub(crate) fn take_pending_text_style_rechecks(
-        &mut self,
-    ) -> Vec<(
-        crate::container::idx::ContainerIdx,
-        loro_common::InternalString,
-        loro_common::Counter,
-    )> {
-        std::mem::take(&mut self.pending_text_style_rechecks)
+        min_surviving
     }
 
     pub(crate) fn clear(&mut self) {
         self.ids = FxHashMap::default();
-        self.provenance = Provenance::default();
-        self.position_provenance = Provenance::default();
         self.journal = Vec::new();
-        self.new_copies = Vec::new();
-        self.pending_text_style_rechecks = Vec::new();
     }
 
-    pub(crate) fn note_copy(&mut self, original: ContainerID, copy: ContainerID) {
-        self.new_copies.push((original, copy));
-    }
-
-    pub(crate) fn take_new_copies(&mut self) -> Vec<(ContainerID, ContainerID)> {
-        std::mem::take(&mut self.new_copies)
-    }
-
-    /// Ends a step: keeps the element ids it added, or with `ok == false`
-    /// takes them back. (Provenance is only written after a step succeeded.)
-    pub(crate) fn end_step(&mut self, ok: bool) {
+    /// Ends a step: keeps the element ids it added (returning whether any were
+    /// added), or with `ok == false` takes them back and returns `false`.
+    pub(crate) fn end_step(&mut self, ok: bool) -> bool {
         if ok {
+            let added = !self.journal.is_empty();
             self.journal.clear();
-            return;
+            return added;
         }
         for (list_cid, old_id, replaced) in std::mem::take(&mut self.journal).into_iter().rev() {
             let Some(table) = self.ids.get_mut(&list_cid) else {
@@ -175,6 +109,7 @@ impl ElementRemap {
                 }
             }
         }
+        false
     }
 
     /// `id`, an element of `list_cid`, as it is now: through the elements
@@ -1889,11 +1824,18 @@ impl Plan {
     ) -> LoroResult<()> {
         let list_cid = list.id();
         let doc = attached_doc(list)?;
-        let index = |id: CompactIdLp,
-                     remapped: &ElementRemap,
-                     containers: &FxHashMap<ContainerID, ContainerID>| {
-            let id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
-            list.with_state(|s| Ok(live_index_of_elem(s.as_movable_list_state().unwrap(), id)))
+        let resolve_index = |id: CompactIdLp,
+                             remapped: &ElementRemap,
+                             containers: &FxHashMap<ContainerID, ContainerID>|
+         -> LoroResult<(CompactIdLp, Option<usize>)> {
+            let resolved = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
+            let idx = list.with_state(|s| {
+                Ok(live_index_of_elem(
+                    s.as_movable_list_state().unwrap(),
+                    resolved,
+                ))
+            })?;
+            Ok((resolved, idx))
         };
         let missing =
             || LoroError::NotFoundError("MovableList undo element or anchor disappeared".into());
@@ -1901,7 +1843,9 @@ impl Plan {
             match edit {
                 Edit::Delete(id) => list.delete_with_txn(
                     txn,
-                    index(id, remapped, containers)?.ok_or_else(missing)?,
+                    resolve_index(id, remapped, containers)?
+                        .1
+                        .ok_or_else(missing)?,
                     1,
                 )?,
                 Edit::Place {
@@ -1913,14 +1857,20 @@ impl Plan {
                     position,
                 } => {
                     let gap = if let Some(left) = left {
-                        index(left, remapped, containers)?.ok_or_else(missing)? + 1
+                        resolve_index(left, remapped, containers)?
+                            .1
+                            .ok_or_else(missing)?
+                            + 1
                     } else if let Some(right) = right {
-                        index(right, remapped, containers)?.ok_or_else(missing)?
+                        resolve_index(right, remapped, containers)?
+                            .1
+                            .ok_or_else(missing)?
                     } else {
                         0
                     };
                     if let Some(value) = insert {
-                        if index(id, remapped, containers)?.is_some() {
+                        let (old_id, existing) = resolve_index(id, remapped, containers)?;
+                        if existing.is_some() {
                             return Err(LoroError::TransactionError(
                                 "MovableList undo element already restored".into(),
                             ));
@@ -1946,19 +1896,10 @@ impl Plan {
                                 .get_elem_id_at(gap, IndexType::ForUser)
                                 .ok_or_else(missing)
                         })?;
-                        let old_id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
                         remapped.insert(list_cid.clone(), old_id, new_id);
                     } else {
-                        let resolved_id =
-                            remapped.resolve_in(&doc, &step, &list_cid, containers, id);
-                        let from = list
-                            .with_state(|s| {
-                                Ok(live_index_of_elem(
-                                    s.as_movable_list_state().unwrap(),
-                                    resolved_id,
-                                ))
-                            })?
-                            .ok_or_else(missing)?;
+                        let (resolved_id, from) = resolve_index(id, remapped, containers)?;
+                        let from = from.ok_or_else(missing)?;
                         txn.with_restores(
                             Restores::movable_position(Some(position), resolved_id),
                             |txn| list.move_with_txn(txn, from, gap - usize::from(from < gap)),
@@ -1966,15 +1907,8 @@ impl Plan {
                     }
                 }
                 Edit::Set(id, value, restored) => {
-                    let resolved_id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
-                    let index = list
-                        .with_state(|s| {
-                            Ok(live_index_of_elem(
-                                s.as_movable_list_state().unwrap(),
-                                resolved_id,
-                            ))
-                        })?
-                        .ok_or_else(missing)?;
+                    let (resolved_id, index) = resolve_index(id, remapped, containers)?;
+                    let index = index.ok_or_else(missing)?;
                     let value = remap_value(&value, containers);
                     txn.with_restores(
                         Restores::movable_value(Some(restored), resolved_id),

@@ -9,8 +9,8 @@
 //! as that peer's. See context/undo-log.md, "Which ops an undo may revert".
 //!
 //! This module holds the rule's two facts, a step's ops ([`StepOps`]) and
-//! what was restored from what ([`Provenance`]). `undo::ownership` applies
-//! the rule to a step.
+//! what was restored from what ([`ProvenancePair`]). `undo::ownership`
+//! applies the rule to a step.
 
 use std::sync::{Arc, Weak};
 
@@ -26,7 +26,7 @@ use crate::{
         richtext::{richtext_state::StyleOpCoverage, StyleKey},
     },
     state::DocState,
-    txn::{RestoreKey, RestoreTarget},
+    txn::{PositionRestoreTarget, RecordedRestore, ValueRestoreTarget},
     OpLog,
 };
 
@@ -75,6 +75,84 @@ impl StepOps {
     }
 }
 
+/// Non-empty half-open counter span `[start, end)` (`start < end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NonEmptySpan {
+    start: Counter,
+    end: Counter,
+}
+
+impl NonEmptySpan {
+    #[inline]
+    pub(super) fn new(start: Counter, end: Counter) -> Option<Self> {
+        (start < end).then_some(Self { start, end })
+    }
+
+    #[inline]
+    pub(super) fn from_clamped(start: Counter, end: Counter) -> Self {
+        Self {
+            start,
+            end: end.max(start + 1),
+        }
+    }
+
+    #[inline]
+    pub(super) fn start(self) -> Counter {
+        self.start
+    }
+
+    #[inline]
+    pub(super) fn end(self) -> Counter {
+        self.end
+    }
+
+    #[inline]
+    pub(super) fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    #[inline]
+    pub(super) fn merge_hull(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
+}
+
+/// Sorts and merges overlapping/adjacent half-open spans in place without
+/// bridging uncovered gaps.
+pub(super) fn merge_spans<A: smallvec::Array<Item = NonEmptySpan>>(spans: &mut SmallVec<A>) {
+    spans.sort_unstable_by_key(|s| s.start);
+    let mut merged_len = 0usize;
+    for i in 0..spans.len() {
+        let span = spans[i];
+        if merged_len > 0 && span.start <= spans[merged_len - 1].end {
+            spans[merged_len - 1].end = spans[merged_len - 1].end.max(span.end);
+        } else {
+            spans[merged_len] = span;
+            merged_len += 1;
+        }
+    }
+    spans.truncate(merged_len);
+}
+
+#[inline]
+fn extend_hull(hull: &mut Option<NonEmptySpan>, span: NonEmptySpan) {
+    *hull = Some(match *hull {
+        Some(existing) => existing.merge_hull(span),
+        None => span,
+    });
+}
+
+/// Whether `target` overlaps any interval in `live_spans` (which must be
+/// sorted, disjoint, non-empty half-open spans).
+#[inline]
+fn overlaps_any(live_spans: &[NonEmptySpan], target: NonEmptySpan) -> bool {
+    let idx = live_spans.partition_point(|s| s.end <= target.start);
+    idx < live_spans.len() && live_spans[idx].start < target.end
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SingleTargetKey {
     MapKey(ContainerIdx, InternalString),
@@ -93,20 +171,12 @@ struct TextStyleTargetKey {
 /// reuse one allocation without retaining dead slices.
 #[derive(Clone, Debug, Default)]
 struct PinnedPool {
-    entries: SmallVec<[Weak<[(Counter, Counter)]>; 4]>,
+    entries: SmallVec<[Weak<[NonEmptySpan]>; 4]>,
 }
-
-impl PartialEq for PinnedPool {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for PinnedPool {}
 
 impl PinnedPool {
-    fn intern(&mut self, pins: &[(Counter, Counter)]) -> Arc<[(Counter, Counter)]> {
-        let mut found: Option<Arc<[(Counter, Counter)]>> = None;
+    fn intern(&mut self, pins: &[NonEmptySpan]) -> Arc<[NonEmptySpan]> {
+        let mut found: Option<Arc<[NonEmptySpan]>> = None;
         self.entries.retain(|w| {
             let Some(arc) = w.upgrade() else {
                 return false;
@@ -119,7 +189,7 @@ impl PinnedPool {
         if let Some(arc) = found {
             return arc;
         }
-        let arc: Arc<[(Counter, Counter)]> = Arc::from(pins);
+        let arc: Arc<[NonEmptySpan]> = Arc::from(pins);
         self.entries.push(Arc::downgrade(&arc));
         arc
     }
@@ -133,7 +203,7 @@ impl PinnedPool {
 
     fn estimated_extra_bytes(&self) -> usize {
         if self.entries.spilled() {
-            self.entries.capacity() * std::mem::size_of::<Weak<[(Counter, Counter)]>>()
+            self.entries.capacity() * std::mem::size_of::<Weak<[NonEmptySpan]>>()
         } else {
             0
         }
@@ -141,41 +211,50 @@ impl PinnedPool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkState {
+    Active,
+    /// Once a later op or remote overwrite supersedes `written`, `written` can
+    /// be dropped once no live step overlaps `[written.start, valid_until)` and
+    /// none of `pinned_by` remains on the stacks. `pinned_by` holds merged,
+    /// sorted, disjoint spans (shared via `Arc`) for expandable text styles.
+    Superseded {
+        valid_until: Counter,
+        pinned_by: Option<Arc<[NonEmptySpan]>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RestoreLink {
     /// The op whose value/position `written` restored. May be path-compressed
     /// past expired intermediate hops that no live or future step can contain.
     source: IdLp,
-    /// Counter span `[written_start, written_end)` of `written` (always of this
-    /// UndoManager's current peer).
-    written_start: Counter,
-    written_end: Counter,
-    /// Once a later op or remote overwrite supersedes `written`, `written` can
-    /// be dropped once no live step overlaps `[written_start, valid_until)` and
-    /// none of `pinned_by` remains on the stacks.
-    valid_until: Option<Counter>,
-    /// Merged, sorted, disjoint counter spans of older live steps whose CRDT
-    /// anchor span overlapped `written` when this expandable text style became
-    /// covered (shared via `Arc` across entries with identical pin sets).
-    /// `None` for all non-expandable / disjoint / non-text entries.
-    pinned_by: Option<Arc<[(Counter, Counter)]>>,
+    /// Counter span of `written` (always of this UndoManager's current peer).
+    written: NonEmptySpan,
+    state: LinkState,
 }
 
 /// An older live step on `undo_stack`/`redo_stack` that may style a text
 /// container touched by the step that just applied.
 #[derive(Clone, Debug)]
-pub(crate) struct OlderStyleStep {
-    pub(crate) span: (Counter, Counter),
-    pub(crate) lamports: Option<(Lamport, Lamport)>,
-    /// Specific `(container, style_key)` if known, or `None` for `Unknown`.
-    pub(crate) target: Option<(ContainerIdx, InternalString)>,
+pub(super) enum OlderStyleStep {
+    Unknown {
+        span: NonEmptySpan,
+    },
+    Known {
+        span: NonEmptySpan,
+        container: ContainerIdx,
+        style_key: InternalString,
+        lamports: Option<(Lamport, Lamport)>,
+    },
 }
 
-/// Whether the half-open interval `[start, end)` overlaps any interval in
-/// `live_spans` (which must be sorted, disjoint, non-empty half-open spans).
-#[inline]
-fn overlaps_any(live_spans: &[(Counter, Counter)], start: Counter, end: Counter) -> bool {
-    let idx = live_spans.partition_point(|&(_, s_end)| s_end <= start);
-    idx < live_spans.len() && live_spans[idx].0 < end
+impl OlderStyleStep {
+    #[inline]
+    fn span(&self) -> NonEmptySpan {
+        match self {
+            Self::Unknown { span } | Self::Known { span, .. } => *span,
+        }
+    }
 }
 
 /// Which counter spans were removed from `undo_stack`/`redo_stack` since the
@@ -185,21 +264,18 @@ pub(super) enum RemovedSpans {
     /// No stack item was removed.
     #[default]
     None,
-    /// Every removed item lies within the half-open counter range `[start, end)`.
-    Range(Counter, Counter),
+    /// Every removed item lies within `span`.
+    Range(NonEmptySpan),
     /// Arbitrary or whole-stack removal (e.g. `clear_undo`/`clear_redo`/dead-step skip).
     Any,
 }
 
 impl RemovedSpans {
     #[inline]
-    pub(super) fn record_span(&mut self, start: Counter, end: Counter) {
-        if start >= end {
-            return;
-        }
+    pub(super) fn record_span(&mut self, span: NonEmptySpan) {
         *self = match *self {
-            Self::None => Self::Range(start, end),
-            Self::Range(s, e) => Self::Range(s.min(start), e.max(end)),
+            Self::None => Self::Range(span),
+            Self::Range(existing) => Self::Range(existing.merge_hull(span)),
             Self::Any => Self::Any,
         };
     }
@@ -215,86 +291,80 @@ impl RemovedSpans {
     }
 
     #[inline]
-    fn overlaps(&self, start: Counter, end: Counter) -> bool {
+    fn overlaps(&self, target: NonEmptySpan) -> bool {
         match *self {
             Self::None => false,
-            Self::Range(rs, re) => rs < end && start < re,
+            Self::Range(range) => range.overlaps(target),
             Self::Any => true,
         }
     }
 }
 
-#[inline]
-fn extend_watch_opt(watch: &mut Option<(Counter, Counter)>, start: Counter, end: Counter) {
-    if start >= end {
-        return;
-    }
-    *watch = Some(match *watch {
-        Some((min_s, max_e)) => (min_s.min(start), max_e.max(end)),
-        None => (start, end),
-    });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PruneState {
+    #[default]
+    Idle,
+    Active {
+        superseded_count: usize,
+        has_chains: bool,
+        /// `None` = dirty (needs prune even without stack removals);
+        /// `Some(w)` = clean watch hull of all spans keeping entries/chains alive.
+        watch: Option<NonEmptySpan>,
+    },
 }
 
-/// For each op an undo/redo wrote to restore a value, the op that wrote that
-/// value. Shared by all container kinds; op ids are unique across them.
+impl PruneState {
+    #[inline]
+    fn needs_prune(self, removed: RemovedSpans) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Active { watch: None, .. } => true,
+            Self::Active { watch: Some(w), .. } => removed.overlaps(w),
+        }
+    }
+}
+
+fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
+    if map.capacity() > 8 && map.len() * 2 < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
+
+/// Core restore provenance table shared by values and positions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Provenance {
+pub(crate) struct ProvenanceCore {
     restored_from: FxHashMap<IdLp, RestoreLink>,
     /// Latest non-superseded restore op per single-winner target.
     latest_single: FxHashMap<SingleTargetKey, IdLp>,
-    /// Non-superseded restore ops per `(text_container, style_key)`.
-    active_text_styles: FxHashMap<TextStyleTargetKey, SmallVec<[IdLp; 2]>>,
-    /// Weak interning pool for shared `pinned_by` slices.
-    pinned_pool: PinnedPool,
-    /// Number of entries in `restored_from` with `valid_until.is_some()`.
-    superseded_count: usize,
-    /// True when at least one entry may still point to another key in
-    /// `restored_from`.
-    has_chains: bool,
-    /// True when a new chain or superseded entry was added since the last
-    /// `prune` pass, so `prune` should run even if no stack item was removed.
-    prune_dirty: bool,
-    /// Bounding half-open range `[min_start, max_end)` of all spans that keep
-    /// any superseded entry or chain hop alive. Stack removals disjoint from
-    /// this range cannot release any entry or shorten any chain.
-    watch_range: Option<(Counter, Counter)>,
+    prune_state: PruneState,
 }
 
-impl Provenance {
+impl ProvenanceCore {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.restored_from.is_empty() && self.latest_single.is_empty()
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
         let links = self.restored_from.capacity() * std::mem::size_of::<(IdLp, RestoreLink)>();
         let mut seen_pinned: FxHashSet<usize> = FxHashSet::default();
         let mut pinned = 0usize;
         for link in self.restored_from.values() {
-            if let Some(arc) = &link.pinned_by {
+            if let LinkState::Superseded {
+                pinned_by: Some(arc),
+                ..
+            } = &link.state
+            {
                 let ptr = Arc::as_ptr(arc).cast::<()>() as usize;
                 if seen_pinned.insert(ptr) {
-                    pinned += arc.len() * std::mem::size_of::<(Counter, Counter)>()
+                    pinned += arc.len() * std::mem::size_of::<NonEmptySpan>()
                         + 2 * std::mem::size_of::<usize>();
                 }
             }
         }
         let singles =
             self.latest_single.capacity() * std::mem::size_of::<(SingleTargetKey, IdLp)>();
-        let text_table = self.active_text_styles.capacity()
-            * std::mem::size_of::<(TextStyleTargetKey, SmallVec<[IdLp; 2]>)>();
-        let text_spilled: usize = self
-            .active_text_styles
-            .values()
-            .map(|ops| {
-                if ops.spilled() {
-                    ops.capacity() * std::mem::size_of::<IdLp>()
-                } else {
-                    0
-                }
-            })
-            .sum();
-        links
-            + pinned
-            + self.pinned_pool.estimated_extra_bytes()
-            + singles
-            + text_table
-            + text_spilled
+        links + pinned + singles
     }
 
     #[cfg(test)]
@@ -303,7 +373,11 @@ impl Provenance {
         let mut unique_spans = 0usize;
         let mut distinct_arcs: FxHashSet<usize> = FxHashSet::default();
         for link in self.restored_from.values() {
-            if let Some(arc) = &link.pinned_by {
+            if let LinkState::Superseded {
+                pinned_by: Some(arc),
+                ..
+            } = &link.state
+            {
                 total_spans += arc.len();
                 if distinct_arcs.insert(Arc::as_ptr(arc).cast::<()>() as usize) {
                     unique_spans += arc.len();
@@ -315,14 +389,7 @@ impl Provenance {
 
     #[inline]
     pub(super) fn needs_prune(&self, removed: RemovedSpans) -> bool {
-        if self.superseded_count == 0 && !self.has_chains {
-            return false;
-        }
-        if self.prune_dirty {
-            return true;
-        }
-        self.watch_range
-            .is_some_and(|(s, e)| removed.overlaps(s, e))
+        self.prune_state.needs_prune(removed)
     }
 
     #[inline]
@@ -330,47 +397,64 @@ impl Provenance {
         !self.latest_single.is_empty()
     }
 
+    fn supersede_single(&mut self, key: &SingleTargetKey, valid_until: Counter) {
+        if let Some(prev_id) = self.latest_single.remove(key) {
+            self.mark_superseded(prev_id, valid_until, None);
+        }
+    }
+
     fn mark_superseded(
         &mut self,
         op: IdLp,
         valid_until: Counter,
-        pinned_by: Option<Arc<[(Counter, Counter)]>>,
+        pinned_by: Option<Arc<[NonEmptySpan]>>,
     ) {
         let Some(link) = self.restored_from.get_mut(&op) else {
             return;
         };
-        let written_start = link.written_start;
-        let valid_until = valid_until.max(link.written_end);
-        let mut updated = false;
-        if let Some(existing) = link.valid_until {
-            if valid_until < existing {
-                link.valid_until = Some(valid_until);
-                self.prune_dirty = true;
-                updated = true;
+        let valid_until = valid_until.max(link.written.end);
+        let mut became_superseded = false;
+        let mut changed = false;
+        match &mut link.state {
+            LinkState::Active => {
+                link.state = LinkState::Superseded {
+                    valid_until,
+                    pinned_by,
+                };
+                became_superseded = true;
+                changed = true;
             }
-            if pinned_by.is_none() && link.pinned_by.is_some() {
-                link.pinned_by = None;
-                self.prune_dirty = true;
-                updated = true;
-            }
-        } else {
-            link.valid_until = Some(valid_until);
-            link.pinned_by = pinned_by;
-            self.superseded_count += 1;
-            self.prune_dirty = true;
-            updated = true;
-        }
-        if updated {
-            extend_watch_opt(&mut self.watch_range, written_start, valid_until);
-            if let Some(pins) = self
-                .restored_from
-                .get(&op)
-                .and_then(|l| l.pinned_by.as_deref())
-            {
-                for &(s, e) in pins {
-                    extend_watch_opt(&mut self.watch_range, s, e);
+            LinkState::Superseded {
+                valid_until: existing,
+                pinned_by: existing_pins,
+            } => {
+                if valid_until < *existing {
+                    *existing = valid_until;
+                    changed = true;
+                }
+                if pinned_by.is_none() && existing_pins.is_some() {
+                    *existing_pins = None;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.prune_state = match self.prune_state {
+                PruneState::Idle => PruneState::Active {
+                    superseded_count: usize::from(became_superseded),
+                    has_chains: false,
+                    watch: None,
+                },
+                PruneState::Active {
+                    superseded_count,
+                    has_chains,
+                    ..
+                } => PruneState::Active {
+                    superseded_count: superseded_count + usize::from(became_superseded),
+                    has_chains,
+                    watch: None,
+                },
+            };
         }
     }
 
@@ -392,10 +476,301 @@ impl Provenance {
             .get(&target)
             .is_some_and(|&prev_id| prev_id != winner_idlp)
         {
-            if let Some(prev_id) = self.latest_single.remove(&target) {
-                self.mark_superseded(prev_id, next_counter, None);
+            self.supersede_single(&target, next_counter);
+        }
+    }
+
+    /// Compress restore chains past intermediate hops that no live or future
+    /// step can contain, and drop superseded entries whose lifetime no live
+    /// step overlaps (and whose overlapping older style steps have left the
+    /// stacks).
+    ///
+    /// Returns `true` if any entry was removed.
+    pub(super) fn prune(&mut self, live_spans: &[NonEmptySpan]) -> bool {
+        let PruneState::Active {
+            mut superseded_count,
+            has_chains,
+            ..
+        } = self.prune_state
+        else {
+            return false;
+        };
+        if self.restored_from.is_empty() || (superseded_count == 0 && !has_chains) {
+            self.prune_state = PruneState::Idle;
+            return false;
+        }
+        debug_assert!(live_spans.windows(2).all(|w| w[0].end <= w[1].start));
+
+        let mut next_watch: Option<NonEmptySpan> = None;
+        let mut any_chain_left = false;
+        if has_chains {
+            let mut updates: SmallVec<[(IdLp, IdLp); 8]> = SmallVec::new();
+            for (&written, link) in &self.restored_from {
+                let mut cur = link.source;
+                while let Some(next) = self.restored_from.get(&cur) {
+                    if overlaps_any(live_spans, next.written) {
+                        any_chain_left = true;
+                        extend_hull(&mut next_watch, next.written);
+                        break;
+                    }
+                    cur = next.source;
+                }
+                if cur != link.source {
+                    updates.push((written, cur));
+                }
+            }
+            for (written, new_source) in updates {
+                if let Some(link) = self.restored_from.get_mut(&written) {
+                    link.source = new_source;
+                }
             }
         }
+
+        let mut removed = false;
+        if superseded_count > 0 {
+            self.restored_from.retain(|_, link| {
+                let LinkState::Superseded {
+                    valid_until,
+                    pinned_by,
+                } = &link.state
+                else {
+                    return true;
+                };
+                let mut kept = false;
+                let window = NonEmptySpan::from_clamped(link.written.start, *valid_until);
+                if overlaps_any(live_spans, window) {
+                    extend_hull(&mut next_watch, window);
+                    kept = true;
+                }
+                if let Some(pins) = pinned_by.as_deref() {
+                    for &pin in pins {
+                        if overlaps_any(live_spans, pin) {
+                            extend_hull(&mut next_watch, pin);
+                            kept = true;
+                        }
+                    }
+                }
+                if kept {
+                    return true;
+                }
+                superseded_count -= 1;
+                removed = true;
+                false
+            });
+        }
+
+        if self.restored_from.is_empty() {
+            self.restored_from = FxHashMap::default();
+            self.latest_single = FxHashMap::default();
+            self.prune_state = PruneState::Idle;
+        } else {
+            if removed {
+                shrink_map_if_sparse(&mut self.restored_from);
+                shrink_map_if_sparse(&mut self.latest_single);
+            }
+            if superseded_count == 0 && !any_chain_left {
+                self.prune_state = PruneState::Idle;
+            } else {
+                debug_assert!(next_watch.is_some());
+                self.prune_state = PruneState::Active {
+                    superseded_count,
+                    has_chains: any_chain_left,
+                    watch: next_watch,
+                };
+            }
+        }
+        removed
+    }
+
+    fn record_restore_inner(
+        &mut self,
+        written: IdLp,
+        written_span: NonEmptySpan,
+        single_key: Option<SingleTargetKey>,
+        restored_op: Option<IdLp>,
+    ) -> bool {
+        let Some(restored_op) = restored_op else {
+            // Reverted to unset / no-style: supersedes any previous restore on
+            // the same single-winner target without inserting a new entry.
+            if let Some(key) = single_key {
+                self.supersede_single(&key, written_span.end);
+            }
+            return false;
+        };
+
+        // A new op's lamport is above every op it can restore, so chains
+        // strictly descend and `is_own_effective_op` terminates.
+        assert!(
+            restored_op.lamport < written.lamport,
+            "undo provenance: {written:?} cannot restore the later {restored_op:?}"
+        );
+
+        let is_chain = self.restored_from.contains_key(&restored_op);
+        if !is_chain && restored_op.peer == written.peer {
+            // A restore of a plain local op always ends at this peer, so we
+            // don't store it, while still superseding any prior remote restore
+            // on the same single-winner target.
+            if let Some(key) = single_key {
+                self.supersede_single(&key, written_span.end);
+            }
+            return false;
+        }
+
+        if is_chain {
+            self.prune_state = match self.prune_state {
+                PruneState::Idle => PruneState::Active {
+                    superseded_count: 0,
+                    has_chains: true,
+                    watch: None,
+                },
+                PruneState::Active {
+                    superseded_count, ..
+                } => PruneState::Active {
+                    superseded_count,
+                    has_chains: true,
+                    watch: None,
+                },
+            };
+        }
+        if let Some(key) = single_key {
+            if let Some(prev_id) = self.latest_single.insert(key, written) {
+                if prev_id != written {
+                    self.mark_superseded(prev_id, written_span.end, None);
+                }
+            }
+        }
+
+        if let Some(replaced) = self.restored_from.insert(
+            written,
+            RestoreLink {
+                source: restored_op,
+                written: written_span,
+                state: LinkState::Active,
+            },
+        ) {
+            if matches!(replaced.state, LinkState::Superseded { .. }) {
+                if let PruneState::Active {
+                    superseded_count,
+                    has_chains,
+                    watch,
+                } = &mut self.prune_state
+                {
+                    *superseded_count -= 1;
+                    if *superseded_count == 0 && !*has_chains {
+                        self.prune_state = PruneState::Idle;
+                    } else {
+                        *watch = None;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Rule 1 (context/undo-log.md, "Which ops an undo may revert"): whether
+    /// `step` may revert `winner`, the op in effect now on a target it would
+    /// write.
+    ///
+    /// Walks `winner`'s restore chain: `winner`, the op it was written to
+    /// restore, the op that one restored, and so on (the chain descends in
+    /// lamport, so it ends).
+    ///
+    /// - `true` as soon as an op of the chain is one of `step`'s ops;
+    /// - otherwise `true` if the chain ends at an op of `step`'s peer (an op
+    ///   that restores nothing): this peer's other ops count as in effect;
+    /// - `false` if it ends at another peer's op, also when this peer's undo
+    ///   or redo wrote that value back.
+    ///
+    /// Cost: one hash probe per restore in the chain (usually zero or one).
+    pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
+        let mut op = winner;
+        loop {
+            if step.contains(op) {
+                return true;
+            }
+            match self.restored_from.get(&op) {
+                Some(link) => op = link.source,
+                None => return op.peer == step.peer,
+            }
+        }
+    }
+}
+
+/// Text-style-only coverage index paired with [`ProvenancePair::values`].
+/// Positions never carry text styles, so they don't carry these fields.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TextStyleCoverageIndex {
+    /// Non-superseded restore ops per `(text_container, style_key)`.
+    active_text_styles: FxHashMap<TextStyleTargetKey, SmallVec<[IdLp; 2]>>,
+    /// Weak interning pool for shared `pinned_by` slices.
+    pinned_pool: PinnedPool,
+}
+
+#[cfg(test)]
+impl PartialEq for TextStyleCoverageIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.active_text_styles == other.active_text_styles
+    }
+}
+
+#[cfg(test)]
+impl Eq for TextStyleCoverageIndex {}
+
+impl TextStyleCoverageIndex {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let text_table = self.active_text_styles.capacity()
+            * std::mem::size_of::<(TextStyleTargetKey, SmallVec<[IdLp; 2]>)>();
+        let text_spilled: usize = self
+            .active_text_styles
+            .values()
+            .map(|ops| {
+                if ops.spilled() {
+                    ops.capacity() * std::mem::size_of::<IdLp>()
+                } else {
+                    0
+                }
+            })
+            .sum();
+        text_table + text_spilled + self.pinned_pool.estimated_extra_bytes()
+    }
+}
+
+/// Value and position restore provenance for one `UndoManager`.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(crate) struct ProvenancePair {
+    pub(crate) values: ProvenanceCore,
+    pub(crate) text_styles: TextStyleCoverageIndex,
+    pub(crate) positions: ProvenanceCore,
+}
+
+impl ProvenancePair {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.values.estimated_bytes()
+            + self.text_styles.estimated_bytes()
+            + self.positions.estimated_bytes()
+    }
+
+    #[inline]
+    pub(super) fn needs_prune(&self, removed: RemovedSpans) -> bool {
+        self.values.needs_prune(removed) || self.positions.needs_prune(removed)
+    }
+
+    pub(super) fn prune(&mut self, live_spans: &[NonEmptySpan], removed: RemovedSpans) -> bool {
+        let mut changed = false;
+        if self.values.needs_prune(removed) && self.values.prune(live_spans) {
+            changed = true;
+            if self.values.restored_from.is_empty() {
+                self.text_styles = TextStyleCoverageIndex::default();
+            } else {
+                self.text_styles.pinned_pool.prune_dead();
+                shrink_map_if_sparse(&mut self.text_styles.active_text_styles);
+            }
+        }
+        if self.positions.needs_prune(removed) && self.positions.prune(live_spans) {
+            changed = true;
+        }
+        changed
     }
 
     /// Re-check active text style restore ops on the `(text_container, style_key)`
@@ -403,7 +778,7 @@ impl Provenance {
     /// op that now wins on zero text characters is marked superseded, pinned
     /// only by older live steps whose CRDT style anchor span overlaps it (or
     /// conservatively when a step's style span is unknown / remapped).
-    pub(crate) fn recheck_text_style_coverage(
+    pub(super) fn recheck_text_style_coverage(
         &mut self,
         state: &mut DocState,
         peer: PeerID,
@@ -416,18 +791,18 @@ impl Provenance {
                 container: *container,
                 style_key: style_key.clone(),
             };
-            let Some(ops) = self.active_text_styles.get_mut(&target) else {
+            let Some(ops) = self.text_styles.active_text_styles.get_mut(&target) else {
                 continue;
             };
             if ops.is_empty() {
-                self.active_text_styles.remove(&target);
+                self.text_styles.active_text_styles.remove(&target);
                 continue;
             }
             let key = StyleKey::Key(style_key.clone());
-            let mut superseded: SmallVec<[(IdLp, Option<Arc<[(Counter, Counter)]>>); 4]> =
+            let mut superseded: SmallVec<[(IdLp, Option<Arc<[NonEmptySpan]>>); 4]> =
                 SmallVec::new();
-            let restored_from = &self.restored_from;
-            let pinned_pool = &mut self.pinned_pool;
+            let restored_from = &self.values.restored_from;
+            let pinned_pool = &mut self.text_styles.pinned_pool;
             let _ = state.with_state_mut(*container, |container_state| {
                 let Some(richtext) = container_state.as_richtext_state_mut() else {
                     return;
@@ -447,27 +822,33 @@ impl Provenance {
                             } else {
                                 let written_start = restored_from
                                     .get(&op_id)
-                                    .map_or(Counter::MAX, |l| l.written_start);
-                                let mut pins: SmallVec<[(Counter, Counter); 4]> = SmallVec::new();
+                                    .map_or(Counter::MAX, |l| l.written.start);
+                                let mut pins: SmallVec<[NonEmptySpan; 4]> = SmallVec::new();
                                 for step in older_steps {
-                                    if step.span.1 > written_start {
+                                    let step_span = step.span();
+                                    if step_span.end > written_start {
                                         continue;
                                     }
-                                    let overlaps = match &step.target {
-                                        None => true,
-                                        Some((step_c, step_k)) => {
+                                    let overlaps = match step {
+                                        OlderStyleStep::Unknown { .. } => true,
+                                        OlderStyleStep::Known {
+                                            container: step_c,
+                                            style_key: step_k,
+                                            lamports,
+                                            ..
+                                        } => {
                                             if step_k != style_key {
                                                 false
                                             } else if *step_c != *container {
                                                 match_any_container
                                             } else {
-                                                match step.lamports {
+                                                match lamports {
                                                     Some((first_lp, last_lp)) => inner
                                                         .has_active_style_overlapping(
                                                             &key,
                                                             peer,
-                                                            first_lp,
-                                                            last_lp,
+                                                            *first_lp,
+                                                            *last_lp,
                                                             span.clone(),
                                                         ),
                                                     None => true,
@@ -476,27 +857,13 @@ impl Provenance {
                                         }
                                     };
                                     if overlaps {
-                                        pins.push(step.span);
+                                        pins.push(step_span);
                                     }
                                 }
                                 if pins.is_empty() {
                                     None
                                 } else {
-                                    // Merge overlapping/adjacent half-open spans without crossing
-                                    // uncovered gaps: any-overlap against the union is identical.
-                                    pins.sort_unstable_by_key(|&(s, _)| s);
-                                    let mut merged_len = 0usize;
-                                    for i in 0..pins.len() {
-                                        let (start, end) = pins[i];
-                                        if merged_len > 0 && start <= pins[merged_len - 1].1 {
-                                            pins[merged_len - 1].1 =
-                                                pins[merged_len - 1].1.max(end);
-                                        } else {
-                                            pins[merged_len] = (start, end);
-                                            merged_len += 1;
-                                        }
-                                    }
-                                    pins.truncate(merged_len);
+                                    merge_spans(&mut pins);
                                     Some(pinned_pool.intern(&pins))
                                 }
                             };
@@ -507,290 +874,113 @@ impl Provenance {
                 });
             });
             if ops.is_empty() {
-                self.active_text_styles.remove(&target);
+                self.text_styles.active_text_styles.remove(&target);
             }
             for (op_id, pinned) in superseded {
-                self.mark_superseded(op_id, *written_end, pinned);
+                self.values.mark_superseded(op_id, *written_end, pinned);
             }
         }
     }
 
-    /// Compress restore chains past intermediate hops that no live or future
-    /// step can contain, and drop superseded entries whose lifetime no live
-    /// step overlaps (and whose overlapping older style steps have left the
-    /// stacks).
-    ///
-    /// Returns `true` if any entry was removed.
-    pub(super) fn prune(&mut self, live_spans: &[(Counter, Counter)]) -> bool {
-        self.prune_dirty = false;
-        if self.restored_from.is_empty() || (self.superseded_count == 0 && !self.has_chains) {
-            self.watch_range = None;
-            return false;
-        }
-        debug_assert!(live_spans
-            .windows(2)
-            .all(|w| w[0].0 < w[0].1 && w[0].1 <= w[1].0 && w[1].0 < w[1].1));
-
-        let mut next_watch: Option<(Counter, Counter)> = None;
-        let mut updates: SmallVec<[(IdLp, IdLp); 8]> = SmallVec::new();
-        let mut any_chain_left = false;
-        for (&written, link) in &self.restored_from {
-            let mut cur = link.source;
-            while let Some(next) = self.restored_from.get(&cur) {
-                if overlaps_any(live_spans, next.written_start, next.written_end) {
-                    any_chain_left = true;
-                    extend_watch_opt(&mut next_watch, next.written_start, next.written_end);
-                    break;
-                }
-                cur = next.source;
-            }
-            if cur != link.source {
-                updates.push((written, cur));
-            }
-        }
-        for (written, new_source) in updates {
-            if let Some(link) = self.restored_from.get_mut(&written) {
-                link.source = new_source;
-            }
-        }
-
-        let mut removed = false;
-        if self.superseded_count > 0 {
-            let superseded_count = &mut self.superseded_count;
-            self.restored_from.retain(|_, link| {
-                let Some(valid_until) = link.valid_until else {
-                    return true;
-                };
-                let mut kept = false;
-                if overlaps_any(live_spans, link.written_start, valid_until) {
-                    extend_watch_opt(&mut next_watch, link.written_start, valid_until);
-                    kept = true;
-                }
-                if let Some(pins) = link.pinned_by.as_deref() {
-                    for &(s, e) in pins {
-                        if overlaps_any(live_spans, s, e) {
-                            extend_watch_opt(&mut next_watch, s, e);
-                            kept = true;
-                        }
-                    }
-                }
-                if kept {
-                    return true;
-                }
-                *superseded_count -= 1;
-                removed = true;
-                false
-            });
-        }
-        self.has_chains = any_chain_left;
-        self.watch_range = next_watch;
-
-        if self.restored_from.is_empty() {
-            self.restored_from = FxHashMap::default();
-            self.latest_single = FxHashMap::default();
-            self.active_text_styles = FxHashMap::default();
-            self.pinned_pool = PinnedPool::default();
-            self.superseded_count = 0;
-            self.has_chains = false;
-            self.watch_range = None;
-        } else if removed {
-            self.pinned_pool.prune_dead();
-            if self.restored_from.capacity() > 8
-                && self.restored_from.len() * 2 < self.restored_from.capacity()
-            {
-                self.restored_from.shrink_to_fit();
-            }
-            if self.latest_single.capacity() > 8
-                && self.latest_single.len() * 2 < self.latest_single.capacity()
-            {
-                self.latest_single.shrink_to_fit();
-            }
-            if self.active_text_styles.capacity() > 8
-                && self.active_text_styles.len() * 2 < self.active_text_styles.capacity()
-            {
-                self.active_text_styles.shrink_to_fit();
-            }
-        }
-        debug_assert!(
-            (self.superseded_count == 0 && !self.has_chains) || self.watch_range.is_some()
-        );
-        removed
-    }
-
-    /// `written`, an op an undo/redo step just applied, restored the value
-    /// `restored` had written. Only for a new op (the target's winner
-    /// changed), which is what the transaction logs ([`Self::record_log`]).
-    pub(crate) fn record_restore(
+    pub(super) fn record_value_restore(
         &mut self,
         written: IdLp,
-        written_start: Counter,
-        written_end: Counter,
+        written_span: NonEmptySpan,
         container: Option<ContainerIdx>,
-        restored: RestoreTarget,
+        restored: ValueRestoreTarget,
     ) {
-        let written_end = written_end.max(written_start + 1);
-        let single_key = container.and_then(|c| match &restored.key {
-            RestoreKey::MapKey(k) => Some(SingleTargetKey::MapKey(c, k.clone())),
-            RestoreKey::MovableElem(e) => Some(SingleTargetKey::MovableElem(c, *e)),
-            RestoreKey::TreeNode(n) => Some(SingleTargetKey::TreeNode(c, *n)),
-            RestoreKey::TextStyle(_) | RestoreKey::Copied => None,
-        });
-
-        let Some(restored_op) = restored.op else {
-            // Reverted to unset / no-style: supersedes any previous restore on
-            // the same single-winner target without inserting a new entry.
-            if let Some(key) = single_key {
-                if let Some(prev_id) = self.latest_single.remove(&key) {
-                    self.mark_superseded(prev_id, written_end, None);
-                }
+        let (single_key, restored_op, text_style_key) = match restored {
+            ValueRestoreTarget::MapKey { op, key } => {
+                (container.map(|c| SingleTargetKey::MapKey(c, key)), op, None)
             }
-            return;
+            ValueRestoreTarget::MovableElem { op, elem } => (
+                container.map(|c| SingleTargetKey::MovableElem(c, elem)),
+                op,
+                None,
+            ),
+            ValueRestoreTarget::TextStyle { op, key } => (None, op, container.map(|c| (c, key))),
+            ValueRestoreTarget::Copied(op) => (None, Some(op), None),
         };
-
-        // A new op's lamport is above every op it can restore, so chains
-        // strictly descend and `is_own_effective_op` terminates.
-        assert!(
-            restored_op.lamport < written.lamport,
-            "undo provenance: {written:?} cannot restore the later {restored_op:?}"
-        );
-
-        let tracked_span = self
-            .restored_from
-            .get(&restored_op)
-            .map(|l| (l.written_start, l.written_end));
-        if tracked_span.is_none() && restored_op.peer == written.peer {
-            // A restore of a plain local op always ends at this peer, so we
-            // don't store it, while still superseding any prior remote restore
-            // on the same single-winner target.
-            if let Some(key) = single_key {
-                if let Some(prev_id) = self.latest_single.remove(&key) {
-                    self.mark_superseded(prev_id, written_end, None);
+        if self
+            .values
+            .record_restore_inner(written, written_span, single_key, restored_op)
+        {
+            if let Some((c, style_key)) = text_style_key {
+                let entry = self
+                    .text_styles
+                    .active_text_styles
+                    .entry(TextStyleTargetKey {
+                        container: c,
+                        style_key,
+                    })
+                    .or_default();
+                if !entry.contains(&written) {
+                    entry.push(written);
                 }
             }
-            return;
         }
+    }
 
-        if let Some((s, e)) = tracked_span {
-            self.has_chains = true;
-            self.prune_dirty = true;
-            extend_watch_opt(&mut self.watch_range, s, e);
-        }
-        if let Some(key) = single_key {
-            if let Some(prev_id) = self.latest_single.insert(key, written) {
-                if prev_id != written {
-                    self.mark_superseded(prev_id, written_end, None);
-                }
+    pub(super) fn record_position_restore(
+        &mut self,
+        written: IdLp,
+        written_span: NonEmptySpan,
+        container: Option<ContainerIdx>,
+        restored: PositionRestoreTarget,
+    ) {
+        let (single_key, restored_op) = match restored {
+            PositionRestoreTarget::MovableElem { op, elem } => {
+                (container.map(|c| SingleTargetKey::MovableElem(c, elem)), op)
             }
-        } else if let (Some(c), RestoreKey::TextStyle(style_key)) = (container, restored.key) {
-            let entry = self
-                .active_text_styles
-                .entry(TextStyleTargetKey {
-                    container: c,
-                    style_key,
-                })
-                .or_default();
-            if !entry.contains(&written) {
-                entry.push(written);
+            PositionRestoreTarget::TreeNode { op, node } => {
+                (container.map(|c| SingleTargetKey::TreeNode(c, node)), op)
             }
-        }
-
-        if let Some(replaced) = self.restored_from.insert(
-            written,
-            RestoreLink {
-                source: restored_op,
-                written_start,
-                written_end,
-                valid_until: None,
-                pinned_by: None,
-            },
-        ) {
-            if replaced.valid_until.is_some() {
-                self.superseded_count -= 1;
-            }
-        }
+            PositionRestoreTarget::Copied(op) => (None, Some(op)),
+        };
+        self.positions
+            .record_restore_inner(written, written_span, single_key, restored_op);
     }
 
     /// Record what a finished step's transaction logged
-    /// (`Transaction::take_restore_log`): values in `values`, movable-list and
-    /// tree positions in `positions`.
+    /// (`Transaction::take_restore_log`): values in `self.values`, movable-list
+    /// and tree positions in `self.positions`.
     ///
     /// Returns the distinct `(text_container, style_key, max_written_end)`
     /// tuples written in this step so the caller can recheck which older text
     /// style ops are now completely covered.
     pub(crate) fn record_log(
-        values: &mut Self,
-        positions: &mut Self,
-        log: Vec<crate::txn::RecordedRestore>,
+        &mut self,
+        log: Vec<RecordedRestore>,
     ) -> SmallVec<[(ContainerIdx, InternalString, Counter); 2]> {
         let mut touched_text_styles: SmallVec<[(ContainerIdx, InternalString, Counter); 2]> =
             SmallVec::new();
         for entry in log {
+            let written_span = NonEmptySpan::from_clamped(entry.written_start, entry.written_end);
             if let Some(restored) = entry.restores.value {
-                if let (Some(c), RestoreKey::TextStyle(style_key)) =
-                    (entry.container, &restored.key)
+                if let (Some(c), ValueRestoreTarget::TextStyle { key, .. }) =
+                    (entry.container, &restored)
                 {
-                    let end = entry.written_end.max(entry.written_start + 1);
                     if let Some(existing) = touched_text_styles
                         .iter_mut()
-                        .find(|(ec, ek, _)| *ec == c && ek == style_key)
+                        .find(|(ec, ek, _)| *ec == c && ek == key)
                     {
-                        existing.2 = existing.2.max(end);
+                        existing.2 = existing.2.max(written_span.end);
                     } else {
-                        touched_text_styles.push((c, style_key.clone(), end));
+                        touched_text_styles.push((c, key.clone(), written_span.end));
                     }
                 }
-                values.record_restore(
-                    entry.written,
-                    entry.written_start,
-                    entry.written_end,
-                    entry.container,
-                    restored,
-                );
+                self.record_value_restore(entry.written, written_span, entry.container, restored);
             }
             if let Some(restored) = entry.restores.position {
-                positions.record_restore(
+                self.record_position_restore(
                     entry.written,
-                    entry.written_start,
-                    entry.written_end,
+                    written_span,
                     entry.container,
                     restored,
                 );
             }
         }
         touched_text_styles
-    }
-
-    /// Rule 1 (context/undo-log.md, "Which ops an undo may revert"): whether
-    /// `step` may revert `winner`, the op in effect now on a target it would
-    /// write.
-    ///
-    /// Walks `winner`'s restore chain: `winner`, the op it was written to
-    /// restore, the op that one restored, and so on (the chain descends in
-    /// lamport, so it ends).
-    ///
-    /// - `true` as soon as an op of the chain is one of `step`'s ops;
-    /// - otherwise `true` if the chain ends at an op of `step`'s peer (an op
-    ///   that restores nothing): this peer's other ops count as in effect;
-    /// - `false` if it ends at another peer's op, also when this peer's undo
-    ///   or redo wrote that value back.
-    ///
-    /// Why this peer's other ops count: an undo whose inverse changes nothing
-    /// visible (a delete of a deleted key, a set to the same value) writes no
-    /// op, so its item's op keeps winning after the item was undone, and the
-    /// next undo must still revert the target.
-    ///
-    /// Cost: one hash probe per restore in the chain (usually zero or one).
-    pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
-        let mut op = winner;
-        loop {
-            if step.contains(op) {
-                return true;
-            }
-            match self.restored_from.get(&op) {
-                Some(&ref link) => op = link.source,
-                None => return op.peer == step.peer,
-            }
-        }
     }
 }
 
@@ -799,23 +989,107 @@ mod tests {
     use super::*;
     use crate::txn::Restores;
 
-    fn map_target(op: IdLp, key: &str) -> RestoreTarget {
-        RestoreTarget {
+    fn span(start: Counter, end: Counter) -> NonEmptySpan {
+        NonEmptySpan::new(start, end).expect("non-empty span")
+    }
+
+    fn map_target(op: IdLp, key: &str) -> ValueRestoreTarget {
+        ValueRestoreTarget::MapKey {
             op: Some(op),
-            key: RestoreKey::MapKey(key.into()),
+            key: key.into(),
         }
     }
 
-    fn copied_target(op: IdLp) -> RestoreTarget {
-        RestoreTarget {
-            op: Some(op),
-            key: RestoreKey::Copied,
-        }
+    fn step(peer: PeerID, first: Lamport, last: Lamport) -> StepOps {
+        StepOps { peer, first, last }
+    }
+
+    #[test]
+    fn pinned_pool_merges_adjacent_spans_preserves_gaps_and_shares_arcs() {
+        let mut spans: SmallVec<[NonEmptySpan; 4]> =
+            smallvec::smallvec![span(4, 6), span(1, 3), span(3, 5)];
+        merge_spans(&mut spans);
+        assert_eq!(spans.as_slice(), &[span(1, 6)]);
+
+        let mut gapped: SmallVec<[NonEmptySpan; 4]> =
+            smallvec::smallvec![span(5, 7), span(1, 3), span(2, 3)];
+        merge_spans(&mut gapped);
+        assert_eq!(gapped.as_slice(), &[span(1, 3), span(5, 7)]);
+
+        let mut pool = PinnedPool::default();
+        let a = pool.intern(&gapped);
+        let b = pool.intern(&[span(1, 3), span(5, 7)]);
+        assert!(Arc::ptr_eq(&a, &b), "identical pin sets must share one Arc");
+        assert_eq!(pool.entries.len(), 1);
+
+        drop(a);
+        drop(b);
+        pool.prune_dead();
+        assert!(pool.entries.is_empty());
+        assert_eq!(pool.estimated_extra_bytes(), 0);
+    }
+
+    #[test]
+    fn prune_state_and_watch_hull_track_superseded_and_pinned_spans() {
+        let mut p = ProvenancePair::default();
+        let remote = IdLp::new(2, 1);
+        let local = |lp| IdLp::new(1, lp);
+        let c0 = Some(ContainerIdx::from_index_and_type(
+            0,
+            loro_common::ContainerType::Map,
+        ));
+        assert_eq!(p.values.prune_state, PruneState::Idle);
+        assert!(!p.values.needs_prune(RemovedSpans::Any));
+
+        p.record_value_restore(local(2), span(1, 2), c0, map_target(remote, "x"));
+        assert_eq!(p.values.prune_state, PruneState::Idle);
+
+        // Mark local(2) superseded up to counter 4 and pinned by [0..1) and [6..8).
+        let pins = p.text_styles.pinned_pool.intern(&[span(0, 1), span(6, 8)]);
+        p.values.mark_superseded(local(2), 4, Some(pins));
+        assert!(matches!(
+            p.values.prune_state,
+            PruneState::Active {
+                superseded_count: 1,
+                has_chains: false,
+                watch: None
+            }
+        ));
+        assert!(p.values.needs_prune(RemovedSpans::None));
+
+        // Prune with live steps [0..1) and [6..8) keeps local(2) with hull [0..8).
+        assert!(!p.prune(&[span(0, 1), span(6, 8)], RemovedSpans::None));
+        assert_eq!(
+            p.values.prune_state,
+            PruneState::Active {
+                superseded_count: 1,
+                has_chains: false,
+                watch: Some(span(0, 8)),
+            }
+        );
+        assert!(!p.values.needs_prune(RemovedSpans::Range(span(8, 12))));
+        assert!(p.values.needs_prune(RemovedSpans::Range(span(7, 9))));
+
+        // Once [0..1) leaves, watch hull narrows to [6..8).
+        assert!(!p.prune(&[span(6, 8)], RemovedSpans::Range(span(0, 1))));
+        assert_eq!(
+            p.values.prune_state,
+            PruneState::Active {
+                superseded_count: 1,
+                has_chains: false,
+                watch: Some(span(6, 8)),
+            }
+        );
+
+        // Once [6..8) leaves live spans, local(2) is dropped and state returns to Idle.
+        assert!(p.prune(&[span(8, 10)], RemovedSpans::Range(span(6, 8))));
+        assert!(p.values.is_empty());
+        assert_eq!(p.values.prune_state, PruneState::Idle);
     }
 
     #[test]
     fn pruning_compresses_expired_hops_and_drops_superseded_intermediates() {
-        let mut p = Provenance::default();
+        let mut p = ProvenancePair::default();
         let remote = IdLp::new(2, 1);
         let local = |lamport| IdLp::new(1, lamport);
         let c0 = Some(ContainerIdx::from_index_and_type(
@@ -828,48 +1102,48 @@ mod tests {
         ));
 
         // Plain local restore is not stored at all.
-        p.record_restore(local(5), 4, 5, c0, map_target(local(4), "x"));
-        assert!(p.restored_from.is_empty());
+        p.record_value_restore(local(5), span(4, 5), c0, map_target(local(4), "x"));
+        assert!(p.values.restored_from.is_empty());
 
         // Remote chain on (c0, "x"): local(2) [1..2) -> remote, local(4) [3..4) -> local(2).
-        p.record_restore(local(2), 1, 2, c0, map_target(remote, "x"));
-        p.record_restore(local(4), 3, 4, c0, map_target(local(2), "x"));
+        p.record_value_restore(local(2), span(1, 2), c0, map_target(remote, "x"));
+        p.record_value_restore(local(4), span(3, 4), c0, map_target(local(2), "x"));
         // Separate untouched remote entry on (c1, "y").
-        p.record_restore(local(6), 5, 6, c1, map_target(remote, "y"));
+        p.record_value_restore(local(6), span(5, 6), c1, map_target(remote, "y"));
 
         // While [1..2) is still live, local(4) must NOT bypass local(2) so
         // step.contains(local(2)) still matches.
-        p.prune(&[(1, 2), (3, 4)]);
-        assert!(p.is_own_effective_op(&step(1, 2, 2), local(4)));
-        assert!(!p.is_own_effective_op(&step(1, 0, 0), local(4)));
-        assert!(p.restored_from.contains_key(&local(2)));
+        p.values.prune(&[span(1, 2), span(3, 4)]);
+        assert!(p.values.is_own_effective_op(&step(1, 2, 2), local(4)));
+        assert!(!p.values.is_own_effective_op(&step(1, 0, 0), local(4)));
+        assert!(p.values.restored_from.contains_key(&local(2)));
 
         // Once [1..2) leaves live spans, local(4) compresses directly to remote,
         // while local(2) stays until [1..4) is no longer overlapped by [3..4).
-        p.prune(&[(3, 4)]);
-        assert_eq!(p.restored_from[&local(4)].source, remote);
-        assert!(p.restored_from.contains_key(&local(2)));
+        p.values.prune(&[span(3, 4)]);
+        assert_eq!(p.values.restored_from[&local(4)].source, remote);
+        assert!(p.values.restored_from.contains_key(&local(2)));
         // Disjoint stack removals outside [1..4) need not prune; overlapping ones do.
-        assert!(!p.needs_prune(RemovedSpans::None));
-        assert!(!p.needs_prune(RemovedSpans::Range(0, 1)));
-        assert!(!p.needs_prune(RemovedSpans::Range(4, 10)));
-        assert!(p.needs_prune(RemovedSpans::Range(3, 4)));
-        assert!(p.needs_prune(RemovedSpans::Any));
+        assert!(!p.values.needs_prune(RemovedSpans::None));
+        assert!(!p.values.needs_prune(RemovedSpans::Range(span(0, 1))));
+        assert!(!p.values.needs_prune(RemovedSpans::Range(span(4, 10))));
+        assert!(p.values.needs_prune(RemovedSpans::Range(span(3, 4))));
+        assert!(p.values.needs_prune(RemovedSpans::Any));
 
         // Once live spans move past [1..4) (even with an older live step [0..1)),
         // superseded local(2) is dropped, while local(4) and untouched local(6) remain.
-        assert!(p.prune(&[(0, 1), (4, 5)]));
-        assert!(!p.restored_from.contains_key(&local(2)));
-        assert!(!p.is_own_effective_op(&step(1, 7, 8), local(4)));
-        assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
-        assert!(p.is_own_effective_op(&step(1, 6, 6), local(6)));
-        assert!(!p.needs_prune(RemovedSpans::None));
-        assert!(!p.needs_prune(RemovedSpans::Any));
+        assert!(p.values.prune(&[span(0, 1), span(4, 5)]));
+        assert!(!p.values.restored_from.contains_key(&local(2)));
+        assert!(!p.values.is_own_effective_op(&step(1, 7, 8), local(4)));
+        assert!(!p.values.is_own_effective_op(&step(1, 7, 8), local(6)));
+        assert!(p.values.is_own_effective_op(&step(1, 6, 6), local(6)));
+        assert!(!p.values.needs_prune(RemovedSpans::None));
+        assert!(!p.values.needs_prune(RemovedSpans::Any));
     }
 
     #[test]
     fn new_remote_restore_on_same_map_key_supersedes_previous_restore() {
-        let mut p = Provenance::default();
+        let mut p = ProvenancePair::default();
         let remote1 = IdLp::new(2, 1);
         let remote2 = IdLp::new(2, 5);
         let local = |lamport| IdLp::new(1, lamport);
@@ -878,23 +1152,23 @@ mod tests {
             loro_common::ContainerType::Map,
         ));
 
-        p.record_restore(local(2), 1, 2, c0, map_target(remote1, "x"));
-        p.record_restore(local(3), 2, 3, c0, map_target(remote1, "y"));
+        p.record_value_restore(local(2), span(1, 2), c0, map_target(remote1, "x"));
+        p.record_value_restore(local(3), span(2, 3), c0, map_target(remote1, "y"));
         // Later round restores a brand-new remote op on "x" (not local(2)).
-        p.record_restore(local(6), 5, 6, c0, map_target(remote2, "x"));
+        p.record_value_restore(local(6), span(5, 6), c0, map_target(remote2, "x"));
 
         // Once live spans pass [1..6), local(2) is dropped, while "y" stays intact.
-        assert!(p.prune(&[(6, 7)]));
-        assert!(!p.restored_from.contains_key(&local(2)));
-        assert!(p.restored_from.contains_key(&local(3)));
-        assert!(p.restored_from.contains_key(&local(6)));
-        assert!(!p.is_own_effective_op(&step(1, 7, 8), local(3)));
-        assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
+        assert!(p.values.prune(&[span(6, 7)]));
+        assert!(!p.values.restored_from.contains_key(&local(2)));
+        assert!(p.values.restored_from.contains_key(&local(3)));
+        assert!(p.values.restored_from.contains_key(&local(6)));
+        assert!(!p.values.is_own_effective_op(&step(1, 7, 8), local(3)));
+        assert!(!p.values.is_own_effective_op(&step(1, 7, 8), local(6)));
     }
 
     #[test]
     fn non_superseding_or_cross_container_restore_keeps_previous_entry() {
-        let mut p = Provenance::default();
+        let mut p = ProvenancePair::default();
         let remote = IdLp::new(2, 1);
         let local = |lamport| IdLp::new(1, lamport);
         let c0 = Some(ContainerIdx::from_index_and_type(
@@ -907,24 +1181,25 @@ mod tests {
         ));
 
         // Copied (recreated element / node):
-        p.record_restore(local(2), 1, 2, c0, copied_target(remote));
-        p.record_restore(local(4), 3, 4, c0, copied_target(local(2)));
+        p.record_value_restore(local(2), span(1, 2), c0, ValueRestoreTarget::Copied(remote));
+        p.record_value_restore(
+            local(4),
+            span(3, 4),
+            c0,
+            ValueRestoreTarget::Copied(local(2)),
+        );
         // Cross-container copy (M1 -> M2):
-        p.record_restore(local(6), 5, 6, c0, map_target(remote, "k"));
-        p.record_restore(local(8), 7, 8, c1, map_target(local(6), "k"));
+        p.record_value_restore(local(6), span(5, 6), c0, map_target(remote, "k"));
+        p.record_value_restore(local(8), span(7, 8), c1, map_target(local(6), "k"));
 
-        p.prune(&[(10, 11)]);
+        p.values.prune(&[span(10, 11)]);
         // Chains compress to remote, but neither local(2) nor local(6) is dropped.
-        assert_eq!(p.restored_from[&local(4)].source, remote);
-        assert_eq!(p.restored_from[&local(8)].source, remote);
-        assert!(p.restored_from.contains_key(&local(2)));
-        assert!(p.restored_from.contains_key(&local(6)));
-        assert!(!p.is_own_effective_op(&step(1, 10, 11), local(2)));
-        assert!(!p.is_own_effective_op(&step(1, 10, 11), local(6)));
-    }
-
-    fn step(peer: PeerID, first: Lamport, last: Lamport) -> StepOps {
-        StepOps { peer, first, last }
+        assert_eq!(p.values.restored_from[&local(4)].source, remote);
+        assert_eq!(p.values.restored_from[&local(8)].source, remote);
+        assert!(p.values.restored_from.contains_key(&local(2)));
+        assert!(p.values.restored_from.contains_key(&local(6)));
+        assert!(!p.values.is_own_effective_op(&step(1, 10, 11), local(2)));
+        assert!(!p.values.is_own_effective_op(&step(1, 10, 11), local(6)));
     }
 
     /// An op an undo/redo step writes while a restore is announced is logged
@@ -956,17 +1231,17 @@ mod tests {
         assert_eq!(log[0].written, IdLp::new(1, 2));
         assert_eq!(log[0].restores, theirs);
 
-        let mut provenance = (Provenance::default(), Provenance::default());
-        Provenance::record_log(&mut provenance.0, &mut provenance.1, log);
+        let mut provenance = ProvenancePair::default();
+        provenance.record_log(log);
         assert!(!provenance
-            .0
+            .values
             .is_own_effective_op(&step(1, 0, 0), IdLp::new(1, 2)));
-        assert_eq!(provenance.1, Provenance::default());
+        assert!(provenance.positions.is_empty());
     }
 
     #[test]
     fn a_restored_op_counts_as_the_op_it_restored() {
-        let mut p = Provenance::default();
+        let mut p = ProvenancePair::default();
         let theirs = IdLp::new(2, 5);
         let mine = IdLp::new(1, 3);
         let undo_write = IdLp::new(1, 9);
@@ -975,21 +1250,25 @@ mod tests {
             0,
             loro_common::ContainerType::Map,
         ));
-        p.record_restore(undo_write, 8, 9, c0, map_target(theirs, "x"));
-        p.record_restore(redo_write, 11, 12, c0, map_target(undo_write, "x"));
+        p.record_value_restore(undo_write, span(8, 9), c0, map_target(theirs, "x"));
+        p.record_value_restore(redo_write, span(11, 12), c0, map_target(undo_write, "x"));
 
         // The step that wrote `mine` no longer owns the target: the undo wrote
         // their value back.
-        assert!(!p.is_own_effective_op(&step(1, 3, 3), undo_write));
+        assert!(!p.values.is_own_effective_op(&step(1, 3, 3), undo_write));
         // An op of this peer outside the step still counts as its own.
-        assert!(p.is_own_effective_op(&step(1, 3, 3), IdLp::new(1, 7)));
+        assert!(p
+            .values
+            .is_own_effective_op(&step(1, 3, 3), IdLp::new(1, 7)));
         // The undo step that wrote `undo_write` does (redo reverts it).
-        assert!(p.is_own_effective_op(&step(1, 9, 9), undo_write));
-        assert!(p.is_own_effective_op(&step(1, 9, 9), redo_write));
+        assert!(p.values.is_own_effective_op(&step(1, 9, 9), undo_write));
+        assert!(p.values.is_own_effective_op(&step(1, 9, 9), redo_write));
         // A restore of my own op is still mine.
-        p.record_restore(IdLp::new(1, 20), 19, 20, c0, map_target(mine, "x"));
-        assert!(p.is_own_effective_op(&step(1, 3, 3), IdLp::new(1, 20)));
+        p.record_value_restore(IdLp::new(1, 20), span(19, 20), c0, map_target(mine, "x"));
+        assert!(p
+            .values
+            .is_own_effective_op(&step(1, 3, 3), IdLp::new(1, 20)));
         // Another peer's winner is never the step's.
-        assert!(!p.is_own_effective_op(&step(1, 0, 100), theirs));
+        assert!(!p.values.is_own_effective_op(&step(1, 0, 100), theirs));
     }
 }

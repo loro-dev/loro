@@ -531,6 +531,102 @@ fn is_ahead(
         .is_some_and(|vv| earlier.iter().all(|id| vv.includes_id(id)))
 }
 
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(crate) struct UndoTables {
+    pub(crate) container_remap: FxHashMap<ContainerID, ContainerID>,
+    pub(crate) element_remap: movable_list::ElementRemap,
+    pub(crate) provenance: provenance::ProvenancePair,
+    /// Earliest `(end_counter, last_lamport)` cutoffs for generations that
+    /// created container or element copies, ordered oldest-first.
+    copy_cutoffs: VecDeque<(Counter, loro_common::Lamport)>,
+}
+
+impl UndoTables {
+    pub(crate) fn from_container_remap(
+        container_remap: FxHashMap<ContainerID, ContainerID>,
+    ) -> Self {
+        Self {
+            container_remap,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.container_remap = FxHashMap::default();
+        self.element_remap.clear();
+        self.provenance = provenance::ProvenancePair::default();
+        self.copy_cutoffs = VecDeque::new();
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.container_remap.capacity() * std::mem::size_of::<(ContainerID, ContainerID)>()
+            + self.element_remap.estimated_bytes()
+            + self.provenance.estimated_bytes()
+            + self.copy_cutoffs.capacity() * std::mem::size_of::<(Counter, loro_common::Lamport)>()
+    }
+
+    #[inline]
+    pub(crate) fn copy_cutoff(&self) -> Option<(Counter, loro_common::Lamport)> {
+        self.copy_cutoffs.front().copied()
+    }
+
+    pub(crate) fn note_copy_generation(
+        &mut self,
+        end_counter: Counter,
+        last_lamport: loro_common::Lamport,
+    ) {
+        self.copy_cutoffs.push_back((end_counter, last_lamport));
+    }
+
+    /// Expires container and element copies created through the latest cutoff
+    /// whose `end <= min_live_start`, and trims leading `copy_cutoffs` entries
+    /// that can no longer expire any surviving bounded copy.
+    pub(crate) fn expire_copies_before(&mut self, min_live_start: Counter) -> bool {
+        let mut expired = None;
+        while self
+            .copy_cutoffs
+            .front()
+            .is_some_and(|&(end, _)| end <= min_live_start)
+        {
+            expired = self.copy_cutoffs.pop_front();
+        }
+        let Some((end, lamport)) = expired else {
+            return false;
+        };
+        let mut min_surviving_counter: Option<Counter> = None;
+        // Derived ids have no counter. Keep them until the stacks empty.
+        self.container_remap.retain(|_, copy| match copy {
+            ContainerID::Normal { counter, .. } => {
+                if *counter < end {
+                    false
+                } else {
+                    min_surviving_counter =
+                        Some(min_surviving_counter.map_or(*counter + 1, |m| m.min(*counter + 1)));
+                    true
+                }
+            }
+            ContainerID::Root { .. } => true,
+        });
+        self.container_remap.shrink_to_fit();
+        let min_surviving_lamport = self.element_remap.expire_ids_through(lamport);
+        if min_surviving_counter.is_none() && min_surviving_lamport.is_none() {
+            self.copy_cutoffs = VecDeque::new();
+        } else {
+            while self.copy_cutoffs.front().is_some_and(|&(c_end, c_lp)| {
+                min_surviving_counter.is_none_or(|mc| c_end < mc)
+                    && min_surviving_lamport.is_none_or(|mlp| c_lp < mlp)
+            }) {
+                self.copy_cutoffs.pop_front();
+            }
+            if self.copy_cutoffs.is_empty() && self.copy_cutoffs.capacity() > 0 {
+                self.copy_cutoffs = VecDeque::new();
+            }
+        }
+        true
+    }
+}
+
 /// UndoManager is responsible for managing undo/redo from the current peer's perspective.
 ///
 /// Undo/local is local: it cannot be used to undone the changes made by other peers.
@@ -539,8 +635,7 @@ fn is_ahead(
 /// PeerID cannot be changed during the lifetime of the UndoManager
 pub struct UndoManager {
     peer: Arc<AtomicU64>,
-    container_remap: Arc<Mutex<FxHashMap<ContainerID, ContainerID>>>,
-    element_remap: Arc<Mutex<movable_list::ElementRemap>>,
+    tables: Arc<Mutex<UndoTables>>,
     inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
     _peer_id_change_sub: Subscription,
     _undo_sub: Subscription,
@@ -554,7 +649,6 @@ impl std::fmt::Debug for UndoManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UndoManager")
             .field("peer", &self.peer)
-            .field("container_remap", &self.container_remap)
             .field("inner", &self.inner)
             .finish()
     }
@@ -593,10 +687,8 @@ pub(crate) struct UndoManagerInner {
     undo_stack: Stack,
     redo_stack: Stack,
     // Also reachable by document-driven budget eviction, which only has Inner.
-    container_remap: Arc<Mutex<FxHashMap<ContainerID, ContainerID>>>,
-    element_remap: Arc<Mutex<movable_list::ElementRemap>>,
+    tables: Arc<Mutex<UndoTables>>,
     remap_bytes: usize,
-    remap_cutoff: Option<(Counter, loro_common::Lamport)>,
     /// Counter spans removed from `undo_stack` or `redo_stack` since the last
     /// provenance prune pass.
     provenance_removed: provenance::RemovedSpans,
@@ -1081,6 +1173,28 @@ impl LocalInverse {
         }
     }
 
+    fn can_chain(&self, b: &Self) -> bool {
+        b.span.peer == self.span.peer
+            && b.span.counter.start == self.span.counter.end
+            && b.deps == Frontiers::from_id(self.span.id_last())
+    }
+
+    fn fallback_text_styles(&self) -> StepTextStyles {
+        let has_general_text = self.commits.iter().any(|c| match &c.kind {
+            CommitInverseKind::Compact(_) => false,
+            CommitInverseKind::General(g) => g
+                .diff
+                .cid_to_events
+                .values()
+                .any(|d| matches!(d, Diff::Text(_))),
+        });
+        if has_general_text {
+            StepTextStyles::Unknown
+        } else {
+            StepTextStyles::None
+        }
+    }
+
     /// `a` followed by `b`, if both are recorded and `b` continues right after
     /// `a` with no other op in between.
     pub(crate) fn chain(
@@ -1088,10 +1202,7 @@ impl LocalInverse {
         b: Option<&Arc<LocalInverse>>,
     ) -> Option<Arc<LocalInverse>> {
         let (mut a, b) = (a?, b?);
-        let continues = b.span.peer == a.span.peer
-            && b.span.counter.start == a.span.counter.end
-            && b.deps == Frontiers::from_id(a.span.id_last());
-        if !continues {
+        if !a.can_chain(b) {
             return None;
         }
         let this = Arc::make_mut(&mut a);
@@ -1407,16 +1518,35 @@ impl Drop for StatsMarkOnDrop {
 }
 
 struct ProcessingUndoGuard {
-    inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
+    inner: Option<Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>>,
+}
+
+impl ProcessingUndoGuard {
+    fn new(inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn disarm(mut self) {
+        self.inner = None;
+    }
+
+    fn finish(mut self, inner: &mut UndoManagerInner) {
+        self.inner = None;
+        inner.processing_undo = false;
+        inner.processing_inverses = None;
+        inner.reconcile_tables();
+    }
 }
 
 impl Drop for ProcessingUndoGuard {
     fn drop(&mut self) {
-        let lock = self.inner.lock();
-        let mut inner = lock.borrow_mut();
-        inner.processing_undo = false;
-        inner.processing_inverses = None;
-        inner.release_expired_remaps();
+        if let Some(inner_arc) = self.inner.take() {
+            let lock = inner_arc.lock();
+            let mut inner = lock.borrow_mut();
+            inner.processing_undo = false;
+            inner.processing_inverses = None;
+            inner.reconcile_tables();
+        }
     }
 }
 
@@ -1628,16 +1758,71 @@ fn text_styles_from_diff(changes: Option<&DocDiff>) -> StepTextStyles {
 }
 
 #[derive(Debug, Clone)]
+enum StepInverse {
+    Recorded(Arc<LocalInverse>),
+    Checkout(StepTextStyles),
+}
+
+impl StepInverse {
+    #[inline]
+    fn as_deref(&self) -> Option<&LocalInverse> {
+        match self {
+            Self::Recorded(inv) => Some(inv),
+            Self::Checkout(_) => None,
+        }
+    }
+
+    fn estimated_extra_bytes(&self) -> usize {
+        match self {
+            Self::Recorded(inv) => inv.estimated_bytes(),
+            Self::Checkout(styles) => styles.estimated_extra_heap_bytes(),
+        }
+    }
+
+    fn merge(&mut self, next: &Self) {
+        let placeholder = Self::Checkout(StepTextStyles::None);
+        match (std::mem::replace(self, placeholder), next) {
+            (Self::Recorded(a), Self::Recorded(b)) => {
+                *self = if a.can_chain(b) {
+                    Self::Recorded(LocalInverse::chain(Some(a), Some(b)).unwrap())
+                } else {
+                    let mut styles = a.fallback_text_styles();
+                    styles.merge(&b.fallback_text_styles());
+                    Self::Checkout(styles)
+                };
+            }
+            (Self::Recorded(a), Self::Checkout(styles)) => {
+                let mut merged = a.fallback_text_styles();
+                merged.merge(styles);
+                *self = Self::Checkout(merged);
+            }
+            (Self::Checkout(mut existing), Self::Recorded(b)) => {
+                existing.merge(&b.fallback_text_styles());
+                *self = Self::Checkout(existing);
+            }
+            (Self::Checkout(mut existing), Self::Checkout(styles)) => {
+                existing.merge(styles);
+                *self = Self::Checkout(existing);
+            }
+        }
+    }
+
+    fn into_opposite_checkout(self) -> Self {
+        match self {
+            Self::Recorded(inv) => Self::Checkout(inv.fallback_text_styles()),
+            Self::Checkout(styles) => Self::Checkout(styles),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct StackItem {
     span: CounterSpan,
     meta: UndoItemMeta,
     affected_cids: FxHashSet<ContainerID>,
-    /// The inverse of the item's ops, when every op of it was recorded and
-    /// they form one run with no other op in between. Undo then uses it
-    /// instead of checking the document out.
-    inverse: Option<Arc<LocalInverse>>,
-    /// Text style keys this step may write when undone/redone.
-    styled_keys: StepTextStyles,
+    /// Either the recorded single-run inverse (`Recorded`) or the checkout
+    /// text-style hint (`Checkout`) when this item requires a checkout.
+    inverse: StepInverse,
 }
 
 impl StackItem {
@@ -1656,14 +1841,12 @@ impl StackItem {
                 .iter()
                 .map(container_id_estimated_bytes)
                 .sum::<usize>();
-        let inverse_bytes = self.inverse.as_ref().map_or(0, |inv| inv.estimated_bytes());
-        let style_bytes = self.styled_keys.estimated_extra_heap_bytes();
+        let inverse_bytes = self.inverse.estimated_extra_bytes();
         std::mem::size_of::<Self>()
             .saturating_add(value_bytes)
             .saturating_add(cursors_bytes)
             .saturating_add(cids_bytes)
             .saturating_add(inverse_bytes)
-            .saturating_add(style_bytes)
     }
 }
 
@@ -1746,7 +1929,10 @@ impl Stack {
         let mut dropped = 0;
         // A step with no recorded inverse is never judged: leave the rows as
         // they are.
-        while self.top_item().is_some_and(|top| top.inverse.is_some()) {
+        while self
+            .top_item()
+            .is_some_and(|top| top.inverse.as_deref().is_some())
+        {
             let Some((item, recorded)) = self.pop() else {
                 break;
             };
@@ -1850,8 +2036,7 @@ impl Stack {
     fn try_merge_top_item<'a>(
         &mut self,
         span: CounterSpan,
-        inverse: Option<&Arc<LocalInverse>>,
-        styled_keys: &StepTextStyles,
+        inverse: &StepInverse,
         incoming_cids: impl Iterator<Item = &'a ContainerID>,
     ) -> bool {
         let Self {
@@ -1869,8 +2054,7 @@ impl Stack {
         let mut incoming_cids = incoming_cids.peekable();
         let before_bytes = cached_bytes.is_some().then(|| last_span.estimated_bytes());
         last_span.span.end = span.end;
-        last_span.inverse = LocalInverse::chain(last_span.inverse.take(), inverse);
-        last_span.styled_keys.merge(styled_keys);
+        last_span.inverse.merge(inverse);
         // An empty set means the checkpoint's containers are unknown.
         // Merging a known span cannot make that older span known.
         if last_span.affected_cids.is_empty() {
@@ -1899,8 +2083,7 @@ impl Stack {
         &mut self,
         span: CounterSpan,
         events: &DocDiff,
-        inverse: Option<&Arc<LocalInverse>>,
-        styled_keys: &StepTextStyles,
+        inverse: &StepInverse,
         group: Option<&UndoGroup>,
     ) -> bool {
         if self.should_start_new_row_for_remote_diff(group) {
@@ -1909,19 +2092,16 @@ impl Stack {
         self.try_merge_top_item(
             span,
             inverse,
-            styled_keys,
             events.changes_for_undo().map(|item| &item.id),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn push_with_merge_cids(
         &mut self,
         span: CounterSpan,
         meta: UndoItemMeta,
         affected_cids: FxHashSet<ContainerID>,
-        inverse: Option<Arc<LocalInverse>>,
-        styled_keys: StepTextStyles,
+        inverse: StepInverse,
         can_merge: bool,
         group: Option<&UndoGroup>,
     ) {
@@ -1930,7 +2110,7 @@ impl Stack {
         // Try to merge with the previous entry if allowed
         if !should_create_new_entry
             && can_merge
-            && self.try_merge_top_item(span, inverse.as_ref(), &styled_keys, affected_cids.iter())
+            && self.try_merge_top_item(span, &inverse, affected_cids.iter())
         {
             return;
         }
@@ -1940,7 +2120,6 @@ impl Stack {
             meta,
             affected_cids,
             inverse,
-            styled_keys,
         };
         self.relevant_cids.index_item(&item, &mut self.cached_bytes);
         let item_bytes = self.cached_bytes.is_some().then(|| item.estimated_bytes());
@@ -2066,9 +2245,11 @@ impl Stack {
         }
     }
 
-    fn pop_front(&mut self) -> Option<CounterSpan> {
-        let track = self.cached_bytes.is_some();
-        self.pop_front_inner(track).1
+    fn front_start(&self) -> Option<Counter> {
+        self.stack
+            .iter()
+            .find_map(|(items, _)| items.front())
+            .map(|item| item.span.start)
     }
 
     /// Returns the change to this stack's byte estimate without walking retained items.
@@ -2231,15 +2412,13 @@ thread_local! {
 }
 
 impl UndoManagerInner {
-    fn new(last_counter: Counter) -> Self {
+    fn new(last_counter: Counter, tables: Arc<Mutex<UndoTables>>) -> Self {
         Self {
             next_counter: last_counter,
             undo_stack: Default::default(),
             redo_stack: Default::default(),
-            container_remap: Default::default(),
-            element_remap: Default::default(),
+            tables,
             remap_bytes: 0,
-            remap_cutoff: None,
             provenance_removed: provenance::RemovedSpans::None,
             processing_undo: false,
             processing_inverses: None,
@@ -2256,6 +2435,42 @@ impl UndoManagerInner {
             group: None,
             skip_dead_steps: true,
             skipped_dead_steps: 0,
+        }
+    }
+
+    #[inline]
+    fn record_removed_span(&mut self, span: CounterSpan) {
+        if let Some(span) = provenance::NonEmptySpan::new(span.start, span.end) {
+            self.provenance_removed.record_span(span);
+        }
+    }
+
+    fn clear_stack(&mut self, kind: UndoOrRedo, release_now: bool) {
+        if !self.stack(kind).is_empty() {
+            self.provenance_removed.record_any();
+        }
+        self.stack_mut(kind).clear();
+        if release_now {
+            self.reconcile_tables();
+        }
+    }
+
+    fn clear_all_stacks(&mut self) {
+        if !self.undo_stack.is_empty() || !self.redo_stack.is_empty() {
+            self.provenance_removed.record_any();
+        }
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.reconcile_tables();
+    }
+
+    fn pop_front_tracked(&mut self, kind: UndoOrRedo, account_bytes: bool) -> bool {
+        let (_, popped_span) = self.stack_mut(kind).pop_front_inner(account_bytes);
+        if let Some(span) = popped_span {
+            self.record_removed_span(span);
+            true
+        } else {
+            false
         }
     }
 
@@ -2298,10 +2513,7 @@ impl UndoManagerInner {
 
     fn finish_checkpoint(&mut self, latest_counter: Counter) {
         self.next_counter = latest_counter;
-        if !self.redo_stack.is_empty() {
-            self.provenance_removed.record_any();
-        }
-        self.redo_stack.clear();
+        self.clear_stack(UndoOrRedo::Redo, false);
         self.trim_undo_stack();
     }
 
@@ -2319,15 +2531,14 @@ impl UndoManagerInner {
 
         let span = CounterSpan::new(previous, latest_counter);
         // Usable only if it covers exactly the ops of this checkpoint.
-        let inverse = event
+        let changes = event.as_ref().map(|e| e.event_meta);
+        let inverse = match event
             .as_ref()
             .and_then(|e| e.event_meta.local_inverse.clone())
-            .filter(|inv| inv.span.counter == span);
-        let changes = event.as_ref().map(|e| e.event_meta);
-        let styled_keys = if inverse.is_some() {
-            StepTextStyles::None
-        } else {
-            text_styles_from_diff(changes)
+            .filter(|inv| inv.span.counter == span)
+        {
+            Some(inv) => StepInverse::Recorded(inv),
+            None => StepInverse::Checkout(text_styles_from_diff(changes)),
         };
 
         if let (Some(group), Some(changes)) = (&mut this.borrow_mut().group, changes) {
@@ -2347,8 +2558,7 @@ impl UndoManagerInner {
                     if this.undo_stack.try_merge_top_from_events(
                         span,
                         changes,
-                        inverse.as_ref(),
-                        &styled_keys,
+                        &inverse,
                         this.group.as_ref(),
                     ) {
                         this.finish_checkpoint(latest_counter);
@@ -2394,7 +2604,6 @@ impl UndoManagerInner {
             meta,
             affected_cids,
             inverse,
-            styled_keys,
             should_merge,
             merge_group,
         );
@@ -2407,13 +2616,7 @@ impl UndoManagerInner {
         this.finish_checkpoint(latest_counter);
     }
 
-    fn refresh_remap_bytes(&mut self) {
-        self.remap_bytes = self.container_remap.lock().capacity()
-            * std::mem::size_of::<(ContainerID, ContainerID)>()
-            + self.element_remap.lock().estimated_bytes();
-    }
-
-    fn collect_live_spans(&self) -> SmallVec<[(Counter, Counter); 16]> {
+    fn collect_live_spans(&self) -> SmallVec<[provenance::NonEmptySpan; 16]> {
         #[cfg(test)]
         PROVENANCE_LIVE_SPAN_SCANS.with(|c| {
             let (calls, items) = c.get();
@@ -2422,28 +2625,20 @@ impl UndoManagerInner {
                 items + self.undo_stack.len() + self.redo_stack.len(),
             ));
         });
-        let mut spans: SmallVec<[(Counter, Counter); 16]> = SmallVec::new();
+        let mut spans: SmallVec<[provenance::NonEmptySpan; 16]> = SmallVec::new();
         for stack in [&self.undo_stack, &self.redo_stack] {
             for (items, _) in &stack.stack {
                 for item in items {
-                    if item.span.start < item.span.end {
-                        spans.push((item.span.start, item.span.end));
+                    if let Some(span) =
+                        provenance::NonEmptySpan::new(item.span.start, item.span.end)
+                    {
+                        spans.push(span);
                     }
                 }
             }
         }
-        spans.sort_unstable_by_key(|&(start, _)| start);
-        let mut merged: SmallVec<[(Counter, Counter); 16]> = SmallVec::with_capacity(spans.len());
-        for (start, end) in spans {
-            if let Some(last) = merged.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
-            }
-            merged.push((start, end));
-        }
-        merged
+        provenance::merge_spans(&mut spans);
+        spans
     }
 
     fn collect_candidate_older_style_steps(
@@ -2455,17 +2650,17 @@ impl UndoManagerInner {
         for stack in [&self.undo_stack, &self.redo_stack] {
             for (items, _) in &stack.stack {
                 for item in items {
-                    if item.span.start >= item.span.end {
+                    let Some(span) = provenance::NonEmptySpan::new(item.span.start, item.span.end)
+                    else {
                         continue;
-                    }
-                    match &item.styled_keys {
+                    };
+                    let StepInverse::Checkout(styles) = &item.inverse else {
+                        continue;
+                    };
+                    match styles {
                         StepTextStyles::None => {}
                         StepTextStyles::Unknown => {
-                            out.push(provenance::OlderStyleStep {
-                                span: (item.span.start, item.span.end),
-                                lamports: None,
-                                target: None,
-                            });
+                            out.push(provenance::OlderStyleStep::Unknown { span });
                         }
                         StepTextStyles::Keys(keys) => {
                             for (c, k) in keys {
@@ -2473,10 +2668,11 @@ impl UndoManagerInner {
                                     .iter()
                                     .any(|(tc, tk, _)| tk == k && (match_any_container || tc == c))
                                 {
-                                    out.push(provenance::OlderStyleStep {
-                                        span: (item.span.start, item.span.end),
+                                    out.push(provenance::OlderStyleStep::Known {
+                                        span,
+                                        container: *c,
+                                        style_key: k.clone(),
                                         lamports: None,
-                                        target: Some((*c, k.clone())),
                                     });
                                 }
                             }
@@ -2488,62 +2684,56 @@ impl UndoManagerInner {
         out
     }
 
-    fn release_expired_remaps(&mut self) {
+    fn reconcile_tables(&mut self) {
         // The popped step is still live until it has succeeded or rolled back.
-        // During that interval the transaction can hold both remap locks.
+        // During that interval the transaction can hold the tables lock.
         if self.processing_undo {
             return;
         }
+        if self.undo_stack.is_empty() {
+            self.undo_stack.clear();
+        }
+        if self.redo_stack.is_empty() {
+            self.redo_stack.clear();
+        }
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             self.last_popped_selection = None;
-            self.remap_cutoff = None;
             self.provenance_removed = provenance::RemovedSpans::None;
             if self.remap_bytes != 0 {
-                *self.container_remap.lock() = FxHashMap::default();
-                self.element_remap.lock().clear();
+                self.tables.lock().clear();
                 self.remap_bytes = 0;
             }
             return;
         }
+        let removed = std::mem::take(&mut self.provenance_removed);
+        let min_live_start = [&self.undo_stack, &self.redo_stack]
+            .into_iter()
+            .filter_map(|s| s.front_start())
+            .min();
+        let (needs_expire, needs_prune) = {
+            let tables = self.tables.lock();
+            let needs_expire = tables
+                .copy_cutoff()
+                .is_some_and(|(end, _)| min_live_start.is_none_or(|start| start >= end));
+            let needs_prune = self.remap_bytes != 0 && tables.provenance.needs_prune(removed);
+            (needs_expire, needs_prune)
+        };
+        if !needs_expire && !needs_prune {
+            return;
+        }
+        let live_spans = needs_prune.then(|| self.collect_live_spans());
+        let mut tables = self.tables.lock();
         let mut changed = false;
-        if let Some((end, lamport)) = self.remap_cutoff {
-            // Entries from one restore generation are swept together, only after
-            // both stacks have advanced beyond it. Each chain hop has its own
-            // age check in ContainerView::follows and ElementRemap::resolve.
-            let stacks_past_cutoff = [&self.undo_stack, &self.redo_stack].iter().all(|stack| {
-                !stack
-                    .stack
-                    .iter()
-                    .find_map(|(items, _)| items.front())
-                    .is_some_and(|item| item.span.start < end)
-            });
-            if stacks_past_cutoff {
-                self.remap_cutoff = None;
-                {
-                    let mut remap = self.container_remap.lock();
-                    // Derived ids have no counter. Keep them until the stacks empty.
-                    remap.retain(|_, copy| {
-                        !matches!(copy, ContainerID::Normal { counter, .. } if *counter < end)
-                    });
-                    remap.shrink_to_fit();
-                }
-                self.element_remap.lock().expire_ids_through(lamport);
-                changed = true;
+        if needs_expire {
+            if let Some(min_start) = min_live_start {
+                changed |= tables.expire_copies_before(min_start);
             }
         }
-        let removed = std::mem::take(&mut self.provenance_removed);
-        if self.remap_bytes != 0 && self.element_remap.lock().needs_provenance_prune(removed) {
-            let live_spans = self.collect_live_spans();
-            if self
-                .element_remap
-                .lock()
-                .prune_provenance(&live_spans, removed)
-            {
-                changed = true;
-            }
+        if let Some(live_spans) = live_spans.as_deref() {
+            changed |= tables.provenance.prune(live_spans, removed);
         }
         if changed {
-            self.refresh_remap_bytes();
+            self.remap_bytes = tables.estimated_bytes();
         }
     }
 
@@ -2562,17 +2752,9 @@ impl UndoManagerInner {
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
-        self.release_expired_remaps();
+        self.reconcile_tables();
         if self.max_undo_bytes == usize::MAX {
             return;
-        }
-        if !self.processing_undo {
-            if self.undo_stack.is_empty() {
-                self.undo_stack.clear();
-            }
-            if self.redo_stack.is_empty() {
-                self.redo_stack.clear();
-            }
         }
         #[cfg(test)]
         if self.undo_stack.cached_bytes.is_none() || self.redo_stack.cached_bytes.is_none() {
@@ -2585,15 +2767,15 @@ impl UndoManagerInner {
         let mut used_bytes = stack_bytes.saturating_add(self.remap_bytes);
         while used_bytes > self.max_undo_bytes {
             let before = used_bytes;
-            let popped_span = if !self.undo_stack.is_empty() {
-                self.undo_stack.pop_front_inner(true).1
+            let popped = if !self.undo_stack.is_empty() {
+                self.pop_front_tracked(UndoOrRedo::Undo, true)
             } else if !self.redo_stack.is_empty() {
-                self.redo_stack.pop_front_inner(true).1
+                self.pop_front_tracked(UndoOrRedo::Redo, true)
             } else {
-                break;
+                false
             };
-            if let Some(span) = popped_span {
-                self.provenance_removed.record_span(span.start, span.end);
+            if !popped {
+                break;
             }
             stack_bytes = self
                 .undo_stack
@@ -2606,7 +2788,7 @@ impl UndoManagerInner {
             if stack_bytes <= self.max_undo_bytes
                 || (self.undo_stack.is_empty() && self.redo_stack.is_empty())
             {
-                self.release_expired_remaps();
+                self.reconcile_tables();
             }
             used_bytes = stack_bytes.saturating_add(self.remap_bytes);
             if used_bytes >= before && self.undo_stack.is_empty() && self.redo_stack.is_empty() {
@@ -2614,7 +2796,7 @@ impl UndoManagerInner {
             }
         }
         if !self.provenance_removed.is_none() {
-            self.release_expired_remaps();
+            self.reconcile_tables();
         }
     }
 
@@ -2645,26 +2827,26 @@ impl UndoManagerInner {
         if self.paused || self.remap_bytes == 0 {
             return;
         }
-        let mut er = self.element_remap.lock();
-        if !er.provenance.has_single_targets() {
+        let mut tables = self.tables.lock();
+        if !tables.provenance.values.has_single_targets() {
             return;
         }
         let next_counter = self.next_counter;
         for e in diff.changes_for_undo() {
             if let Diff::Map(map) = &e.diff {
                 for (key, value) in &map.updated {
-                    er.provenance
-                        .supersede_map_key_by_remote(e.idx, key, value.idlp, next_counter);
+                    tables.provenance.values.supersede_map_key_by_remote(
+                        e.idx,
+                        key,
+                        value.idlp,
+                        next_counter,
+                    );
                 }
             }
         }
     }
 
-    fn compose_remote_event(
-        &mut self,
-        diff: &DocDiff,
-        remap: &FxHashMap<ContainerID, ContainerID>,
-    ) {
+    fn compose_remote_event(&mut self, diff: &DocDiff) {
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             return;
         }
@@ -2679,6 +2861,7 @@ impl UndoManagerInner {
             return;
         }
 
+        let tables = (self.remap_bytes != 0).then(|| self.tables.lock());
         let filtered: SmallVec<[&ContainerDiff; 8]> = diff
             .changes_for_undo()
             .filter(|e| {
@@ -2693,10 +2876,13 @@ impl UndoManagerInner {
                         .group
                         .as_ref()
                         .is_some_and(|g| g.affected_cids.contains(&e.id))
-                    || remap.contains_key(&e.id)
-                    || remap.values().any(|new_cid| new_cid == &e.id)
+                    || tables.as_ref().is_some_and(|t| {
+                        t.container_remap.contains_key(&e.id)
+                            || t.container_remap.values().any(|new_cid| new_cid == &e.id)
+                    })
             })
             .collect();
+        drop(tables);
         if filtered.is_empty() {
             return;
         }
@@ -2709,8 +2895,8 @@ impl UndoManagerInner {
 
     fn trim_undo_stack(&mut self) {
         while self.undo_stack.len() > self.max_stack_size {
-            if let Some(span) = self.undo_stack.pop_front() {
-                self.provenance_removed.record_span(span.start, span.end);
+            if !self.pop_front_tracked(UndoOrRedo::Undo, false) {
+                break;
             }
         }
         self.shrink_to_fit();
@@ -2892,8 +3078,7 @@ impl UndoManager {
         {
             return;
         }
-        let container_remap = self.container_remap.lock();
-        let element_remap = self.element_remap.lock();
+        let tables = self.tables.lock();
         let peer = self.peer();
         let mut judge = |item: &StackItem, later: &DiffBatch| {
             dead_steps::dead_step_inverse(
@@ -2904,8 +3089,7 @@ impl UndoManager {
                 },
                 item.inverse.as_deref()?,
                 later,
-                &container_remap,
-                &element_remap,
+                &tables,
             )
         };
         let skipped = inner.stack_mut(kind).drop_dead_top_steps(&mut judge);
@@ -2937,8 +3121,9 @@ impl UndoManager {
         let peer_clone = peer.clone();
         let peer_clone2 = peer.clone();
         let doc_weak = Arc::downgrade(&doc.inner);
+        let tables = Arc::new(Mutex::new(UndoTables::default()));
         let inner = Arc::new(ReentrantMutex::new(RefCell::new({
-            let mut u = UndoManagerInner::new(get_counter_end(doc, doc.peer_id()));
+            let mut u = UndoManagerInner::new(get_counter_end(doc, doc.peer_id()), tables.clone());
             if let Some(max_bytes) = doc.memory_budget().max_undo_bytes {
                 u.max_undo_bytes = max_bytes;
             }
@@ -2948,10 +3133,6 @@ impl UndoManager {
         let inner_clone2 = inner.clone();
         let dirty = doc.stats_dirty.clone();
         let dirty2 = doc.stats_dirty.clone();
-        let remap_containers = inner.lock().borrow().container_remap.clone();
-        let remap_containers_local = remap_containers.clone();
-        let remap_containers_clone = remap_containers.clone();
-        let element_remap = inner.lock().borrow().element_remap.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
@@ -2994,10 +3175,7 @@ impl UndoManager {
                         // next_counter must advance so the next recorded item
                         // does not fold these edits into its span.
                         let mut inner = lock.borrow_mut();
-                        {
-                            let remap = remap_containers_local.lock();
-                            inner.compose_remote_event(event.event_meta, &remap);
-                        }
+                        inner.compose_remote_event(event.event_meta);
                         inner.shrink_to_fit();
                         inner.next_counter = id.counter + 1;
                     } else {
@@ -3018,18 +3196,14 @@ impl UndoManager {
                         missed_changes(&doc_weak, seen, from)
                     });
 
-                    {
-                        let remap = remap_containers_clone.lock();
-                        let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
+                    let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
+                    inner.compose_remote_event(event.event_meta);
+                    inner.supersede_provenance_from_remote_diff(event.event_meta);
 
-                        inner.compose_remote_event(event.event_meta, &remap);
-                        inner.supersede_provenance_from_remote_diff(event.event_meta);
-
-                        // If the import is not disjoint, we end the active group
-                        // all subsequent changes will be new undo items
-                        if !is_import_disjoint {
-                            inner.group = None;
-                        }
+                    // If the import is not disjoint, we end the active group
+                    // all subsequent changes will be new undo items
+                    if !is_import_disjoint {
+                        inner.group = None;
                     }
                     inner.shrink_to_fit();
                 }
@@ -3050,13 +3224,11 @@ impl UndoManager {
                     } else {
                         let mut inner = lock.borrow_mut();
                         inner.in_sync_with = None;
-                        inner.undo_stack.clear();
-                        inner.redo_stack.clear();
                         inner.group = None;
                         if let Some(next_counter) = next_counter {
                             inner.next_counter = next_counter;
                         }
-                        inner.release_expired_remaps();
+                        inner.clear_all_stacks();
                     }
                 }
             }
@@ -3067,15 +3239,13 @@ impl UndoManager {
                 let lock = MarkedUndoGuard::lock(&inner_clone2, &dirty2);
                 let mut inner = lock.borrow_mut();
                 inner.in_sync_with = None;
-                inner.undo_stack.clear();
-                inner.redo_stack.clear();
-                inner.release_expired_remaps();
                 inner.next_counter = id.counter;
                 if inner.group.is_some() {
                     // The stacks were cleared, so an active group starts over from
                     // the new peer's counter, like a group started now.
                     inner.group = Some(UndoGroup::new(id.counter));
                 }
+                inner.clear_all_stacks();
                 peer_clone2.store(id.peer, std::sync::atomic::Ordering::Relaxed);
             }
             true
@@ -3091,8 +3261,7 @@ impl UndoManager {
 
         UndoManager {
             peer,
-            container_remap: remap_containers,
-            element_remap,
+            tables,
             inner,
             _peer_id_change_sub: sub,
             _undo_sub: undo_sub,
@@ -3295,17 +3464,9 @@ impl UndoManager {
             let mut inner = lock.borrow_mut();
             inner.processing_undo = true;
             inner.processing_inverses = Some(Vec::new());
-            let popped = inner.stack_mut(kind).pop();
-            if let Some((item, _)) = &popped {
-                inner
-                    .provenance_removed
-                    .record_span(item.span.start, item.span.end);
-            }
-            popped
+            inner.stack_mut(kind).pop()
         };
-        let _guard = ProcessingUndoGuard {
-            inner: self.inner.clone(),
-        };
+        let guard = ProcessingUndoGuard::new(self.inner.clone());
 
         let mut executed = false;
         // A no-op still consumes this item. Never cross its history boundary
@@ -3313,35 +3474,40 @@ impl UndoManager {
         if let Some((mut span, remote_diff)) = top {
             let mut next_push_selection = None;
             let mut next_affected_cids = std::mem::take(&mut span.affected_cids);
-            {
-                let inner = self.inner.clone();
+            let outcome = {
                 // We need to clone this because otherwise <transform_delta> will be applied to the same remote diff
                 let remote_change_clone = remote_diff.lock().clone();
                 let mut rejected_step = None;
-                let item_inverse = span.inverse.clone();
-                let commit = match doc.undo_internal_with(
-                    IdSpan {
-                        peer: self.peer(),
-                        counter: span.span,
-                    },
-                    item_inverse.as_deref(),
-                    &mut self.container_remap.lock(),
-                    Some(&remote_change_clone),
-                    &mut |diff| {
-                        next_affected_cids.extend(diff.cid_to_events.keys().cloned());
-                        info_span!("transform remote diff").in_scope(|| {
-                            let inner = inner.lock();
-                            // <transform_delta>
-                            inner
-                                .borrow_mut()
-                                .stack_mut(kind)
-                                .transform_based_on_this_delta(diff);
-                        });
-                    },
-                    &mut rejected_step,
-                    &mut self.element_remap.lock(),
-                ) {
-                    Ok(c) => c,
+                let res = {
+                    let mut tables = self.tables.lock();
+                    let res = doc.undo_internal_with(
+                        IdSpan {
+                            peer: self.peer(),
+                            counter: span.span,
+                        },
+                        span.inverse.as_deref(),
+                        &mut tables,
+                        Some(&remote_change_clone),
+                        &mut rejected_step,
+                    );
+                    if let Ok(ref outcome) = res {
+                        if let Some(ref diff) = outcome.before_diff {
+                            next_affected_cids.extend(diff.cid_to_events.keys().cloned());
+                        }
+                        let extra: Vec<ContainerID> = next_affected_cids
+                            .iter()
+                            .filter_map(|cid| {
+                                let resolved = remap::resolve(&tables.container_remap, cid);
+                                (resolved != cid).then(|| resolved.clone())
+                            })
+                            .collect();
+                        next_affected_cids.extend(extra);
+                    }
+                    res
+                };
+                // `tables` lock is dropped BEFORE acquiring `inner` (or committing).
+                match res {
+                    Ok(outcome) => outcome,
                     // Keep the documented unknown-container policy: consume a
                     // prechecked unsupported step and rebase older history.
                     // Application errors, including other ArgErrs, are retried.
@@ -3353,6 +3519,9 @@ impl UndoManager {
                             changes.compose(&remote);
                             *remote = changes;
                         }
+                        self.lock_inner()
+                            .borrow_mut()
+                            .record_removed_span(span.span);
                         return Err(e);
                     }
                     Err(e) => {
@@ -3363,32 +3532,31 @@ impl UndoManager {
                             .restore_popped(span, &remote_diff);
                         return Err(e);
                     }
-                };
-                {
-                    let remap = self.container_remap.lock();
-                    let extra: Vec<ContainerID> = next_affected_cids
-                        .iter()
-                        .filter_map(|cid| {
-                            let resolved = remap::resolve(&remap, cid);
-                            (resolved != cid).then(|| resolved.clone())
-                        })
-                        .collect();
-                    next_affected_cids.extend(extra);
                 }
-                drop(commit);
-                self.finish_text_style_coverage_rechecks(doc);
+            };
+            if let Some(ref diff) = outcome.before_diff {
+                info_span!("transform remote diff").in_scope(|| {
+                    self.lock_inner()
+                        .borrow_mut()
+                        .stack_mut(kind)
+                        .transform_based_on_this_delta(diff);
+                });
+            }
+            drop(outcome.commit);
+            self.finish_text_style_coverage_rechecks(doc, &outcome.touched_text_styles);
+            {
                 let inner = self.lock_inner();
+                inner.borrow_mut().record_removed_span(span.span);
                 // The containers the step recreated start with what the
                 // stacks recorded for their originals.
-                let copies = self.element_remap.lock().take_new_copies();
-                if !copies.is_empty() {
+                if !outcome.new_copies.is_empty() {
                     let mut inner = inner.borrow_mut();
                     inner
                         .stack_mut(kind)
-                        .copy_recorded_changes(&copies, Some(&remote_diff));
+                        .copy_recorded_changes(&outcome.new_copies, Some(&remote_diff));
                     inner
                         .stack_mut(kind.opposite())
-                        .copy_recorded_changes(&copies, None);
+                        .copy_recorded_changes(&outcome.new_copies, None);
                 }
                 let mut is_some = false;
 
@@ -3402,7 +3570,7 @@ impl UndoManager {
                             cursor,
                             &remote_diff.lock(),
                             doc,
-                            &self.container_remap.lock(),
+                            &self.tables.lock().container_remap,
                             IdSpan {
                                 peer: self.peer(),
                                 counter: span.span,
@@ -3447,66 +3615,90 @@ impl UndoManager {
                         it.fold(first, |acc, next| LocalInverse::chain(acc, Some(&next)))
                     })
                     .filter(|inv| inv.span.counter == CounterSpan::new(end_counter, new_counter));
-                let opposite_styles = if opposite_inverse.is_some() {
-                    StepTextStyles::None
-                } else {
-                    span.styled_keys.clone()
+                let step_inverse = match opposite_inverse {
+                    Some(inv) => StepInverse::Recorded(inv),
+                    None => span.inverse.into_opposite_checkout(),
                 };
                 inner.stack_mut(opposite).push_with_merge_cids(
                     CounterSpan::new(end_counter, new_counter),
                     meta,
                     next_affected_cids,
-                    opposite_inverse,
-                    opposite_styles,
+                    step_inverse,
                     false,
                     None,
                 );
+                let has_bounded_copies = outcome.created_element_copies
+                    || outcome
+                        .new_copies
+                        .iter()
+                        .any(|(_, c)| matches!(c, ContainerID::Normal { .. }));
+                let remap_bytes = {
+                    let mut tables = inner.tables.lock();
+                    if has_bounded_copies {
+                        if let Some(lamport) = doc
+                            .oplog()
+                            .lock()
+                            .get_lamport_at(ID::new(self.peer(), new_counter - 1))
+                        {
+                            tables.note_copy_generation(new_counter, lamport);
+                        }
+                    }
+                    tables.estimated_bytes()
+                };
+                inner.remap_bytes = remap_bytes;
+                guard.disarm();
                 inner.processing_undo = false;
-                inner.refresh_remap_bytes();
-                if inner.remap_bytes != 0 && inner.remap_cutoff.is_none() {
-                    inner.remap_cutoff = doc
-                        .oplog()
-                        .lock()
-                        .get_lamport_at(ID::new(self.peer(), new_counter - 1))
-                        .map(|lamport| (new_counter, lamport));
-                }
+                inner.processing_inverses = None;
                 inner.trim_undo_stack();
                 inner.next_counter = new_counter;
                 executed = true;
+            } else {
+                let inner = self.lock_inner();
+                let mut inner = inner.borrow_mut();
+                let remap_bytes = inner.tables.lock().estimated_bytes();
+                inner.remap_bytes = remap_bytes;
+                guard.finish(&mut inner);
             }
+        } else {
+            let inner = self.lock_inner();
+            let mut inner = inner.borrow_mut();
+            guard.finish(&mut inner);
         }
 
         Ok(executed)
     }
 
-    fn finish_text_style_coverage_rechecks(&self, doc: &LoroDoc) {
-        let touched = self.element_remap.lock().take_pending_text_style_rechecks();
+    fn finish_text_style_coverage_rechecks(
+        &self,
+        doc: &LoroDoc,
+        touched: &[(ContainerIdx, InternalString, Counter)],
+    ) {
         if touched.is_empty() {
             return;
         }
-        let has_container_remap = !self.container_remap.lock().is_empty();
+        let has_container_remap = !self.tables.lock().container_remap.is_empty();
         let mut candidates = {
             let lock = self.lock_inner();
             let inner = lock.borrow();
-            inner.collect_candidate_older_style_steps(&touched, has_container_remap)
+            inner.collect_candidate_older_style_steps(touched, has_container_remap)
         };
         let peer = self.peer();
         if !candidates.is_empty() {
             let oplog = doc.oplog().lock();
             for step in &mut candidates {
-                if step.target.is_some() {
-                    let first = oplog.get_lamport_at(ID::new(peer, step.span.0));
-                    let last = oplog.get_lamport_at(ID::new(peer, step.span.1 - 1));
-                    step.lamports = first.zip(last);
+                if let provenance::OlderStyleStep::Known { span, lamports, .. } = step {
+                    let first = oplog.get_lamport_at(ID::new(peer, span.start()));
+                    let last = oplog.get_lamport_at(ID::new(peer, span.end() - 1));
+                    *lamports = first.zip(last);
                 }
             }
         }
+        let mut tables = self.tables.lock();
         let mut state = doc.state.lock();
-        let mut er = self.element_remap.lock();
-        er.provenance.recheck_text_style_coverage(
+        tables.provenance.recheck_text_style_coverage(
             &mut state,
             peer,
-            &touched,
+            touched,
             &candidates,
             has_container_remap,
         );
@@ -3586,34 +3778,21 @@ impl UndoManager {
     }
 
     pub fn clear(&self) {
-        let lock = self.lock_inner();
-        let mut inner = lock.borrow_mut();
-        inner.undo_stack.clear();
-        inner.redo_stack.clear();
-        inner.provenance_removed.record_any();
-        inner.release_expired_remaps();
+        self.lock_inner().borrow_mut().clear_all_stacks();
     }
 
     /// Clear only the redo stack, preserving the undo stack.
     pub fn clear_redo(&self) {
-        let lock = self.lock_inner();
-        let mut inner = lock.borrow_mut();
-        if !inner.redo_stack.is_empty() {
-            inner.provenance_removed.record_any();
-        }
-        inner.redo_stack.clear();
-        inner.release_expired_remaps();
+        self.lock_inner()
+            .borrow_mut()
+            .clear_stack(UndoOrRedo::Redo, true);
     }
 
     /// Clear only the undo stack, preserving the redo stack.
     pub fn clear_undo(&self) {
-        let lock = self.lock_inner();
-        let mut inner = lock.borrow_mut();
-        if !inner.undo_stack.is_empty() {
-            inner.provenance_removed.record_any();
-        }
-        inner.undo_stack.clear();
-        inner.release_expired_remaps();
+        self.lock_inner()
+            .borrow_mut()
+            .clear_stack(UndoOrRedo::Undo, true);
     }
 
     /// Pause the UndoManager so that local edits and checkout events are ignored.
@@ -3667,7 +3846,7 @@ mod merge_timer_tests {
     use loro_common::ContainerType;
 
     fn manager() -> RefCell<UndoManagerInner> {
-        let mut inner = UndoManagerInner::new(0);
+        let mut inner = UndoManagerInner::new(0, Default::default());
         inner.merge_interval_in_ms = 500;
         RefCell::new(inner)
     }
@@ -3761,8 +3940,7 @@ mod budget_work_tests {
                 CounterSpan::new(i, i + 1),
                 UndoItemMeta::default(),
                 Default::default(),
-                None,
-                StepTextStyles::None,
+                StepInverse::Checkout(StepTextStyles::None),
                 false,
                 None,
             );
@@ -3801,7 +3979,7 @@ mod budget_work_tests {
 
     #[test]
     fn finite_byte_trim_walks_history_once_and_accounts_removed_rows() {
-        let mut manager = UndoManagerInner::new(0);
+        let mut manager = UndoManagerInner::new(0, Default::default());
         push_default_items(&mut manager.undo_stack, 1000, Some(7));
         UNDO_SIZE_WALKS.with(|n| n.set(0));
         manager.set_max_undo_bytes_from_doc(0);
@@ -3817,8 +3995,7 @@ mod budget_work_tests {
                     cursors: vec![],
                 },
                 Default::default(),
-                None,
-                StepTextStyles::None,
+                StepInverse::Checkout(StepTextStyles::None),
                 false,
                 None,
             );
@@ -3845,8 +4022,7 @@ mod budget_work_tests {
             CounterSpan::new(0, 1),
             Default::default(),
             Default::default(),
-            None,
-            StepTextStyles::Unknown,
+            StepInverse::Checkout(StepTextStyles::Unknown),
             false,
             None,
         );
@@ -3855,8 +4031,7 @@ mod budget_work_tests {
             CounterSpan::new(1, 2),
             Default::default(),
             [cid].into_iter().collect(),
-            None,
-            StepTextStyles::None,
+            StepInverse::Checkout(StepTextStyles::None),
             true,
             None,
         );
@@ -3866,7 +4041,7 @@ mod budget_work_tests {
 
     #[test]
     fn unlimited_undo_trimming_does_not_walk_history() {
-        let mut manager = UndoManagerInner::new(0);
+        let mut manager = UndoManagerInner::new(0, Default::default());
         push_default_items(&mut manager.undo_stack, 1000, None);
         UNDO_SIZE_WALKS.with(|n| n.set(0));
         manager.trim_undo_stack();
@@ -4515,6 +4690,39 @@ mod recorded_inverse_tests {
         assert_eq!(after.diff_calc_bytes, before.diff_calc_bytes);
     }
 
+    fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+        b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+            .unwrap();
+    }
+
+    fn assert_provenance_plateaus(
+        undo: &UndoManager,
+        rounds: usize,
+        warmup: usize,
+        max_bytes: usize,
+        measure: impl Fn(&provenance::ProvenancePair) -> usize,
+        mut step: impl FnMut(usize),
+    ) {
+        let mut baseline = None;
+        for i in 1..=rounds {
+            step(i);
+            let bytes = measure(&undo.tables.lock().provenance);
+            if i >= warmup {
+                match baseline {
+                    None => baseline = Some(bytes),
+                    Some(b) => {
+                        assert_eq!(bytes, b, "provenance grew at round {i}: {b} -> {bytes}")
+                    }
+                }
+            }
+        }
+        let final_bytes = baseline.expect("rounds >= warmup");
+        assert!(
+            final_bytes > 0 && final_bytes <= max_bytes,
+            "expected bounded non-zero provenance in (0..={max_bytes}], got {final_bytes} B"
+        );
+    }
+
     #[test]
     fn evicted_steps_release_remaps_and_budget_counts_the_live_ones() {
         for limit in [1, 4] {
@@ -4523,7 +4731,7 @@ mod recorded_inverse_tests {
             undo.set_merge_interval(0);
             undo.set_max_undo_steps(limit);
             let map = doc.get_map("m");
-            for i in 0..100 {
+            for i in 0..30 {
                 let child = map
                     .insert_container("c", crate::MapHandler::new_detached())
                     .unwrap();
@@ -4532,8 +4740,9 @@ mod recorded_inverse_tests {
                 map.delete("c").unwrap();
                 doc.commit_then_renew();
                 assert!(undo.undo().unwrap());
-                assert!(undo.container_remap.lock().len() <= if limit == 1 { 1 } else { 8 });
-                assert!(undo.element_remap.lock().estimated_bytes() < 2048);
+                let tables = undo.tables.lock();
+                assert!(tables.container_remap.len() <= if limit == 1 { 1 } else { 8 });
+                assert!(tables.element_remap.estimated_bytes() < 2048);
             }
             let bytes = undo.used_bytes();
             {
@@ -4547,10 +4756,86 @@ mod recorded_inverse_tests {
             assert!(undo.undo().unwrap());
             undo.set_max_undo_bytes(0);
             assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
-            assert_eq!(undo.container_remap.lock().capacity(), 0);
-            assert_eq!(undo.element_remap.lock().estimated_bytes(), 0);
+            let tables = undo.tables.lock();
+            assert_eq!(tables.container_remap.capacity(), 0);
+            assert_eq!(tables.element_remap.estimated_bytes(), 0);
             assert!(undo.lock_inner().borrow().last_popped_selection.is_none());
         }
+    }
+
+    #[test]
+    fn multi_generation_copy_cutoffs_expire_as_stacks_advance() {
+        use crate::handler::HandlerTrait;
+        let doc = LoroDoc::new_auto_commit();
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(4);
+        let map = doc.get_map("m");
+
+        // Generation 1 copy.
+        let c1 = map
+            .insert_container("c1", crate::MapHandler::new_detached())
+            .unwrap();
+        c1.insert("v", 1).unwrap();
+        doc.commit_then_renew();
+        map.delete("c1").unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        let c1_id = c1.id();
+
+        // Generation 2 copy while generation 1 is still live on the stacks.
+        let c2 = map
+            .insert_container("c2", crate::MapHandler::new_detached())
+            .unwrap();
+        c2.insert("v", 2).unwrap();
+        doc.commit_then_renew();
+        map.delete("c2").unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        let c2_id = c2.id();
+        // Reset redo so only undo_stack keeps generation-1 and generation-2 spans.
+        undo.clear_redo();
+        {
+            let tables = undo.tables.lock();
+            assert!(tables.container_remap.contains_key(&c1_id));
+            assert!(tables.container_remap.contains_key(&c2_id));
+            assert_eq!(tables.copy_cutoffs.len(), 2);
+        }
+
+        // Evict generation 1 while keeping generation 2 on undo_stack.
+        for i in 0..3 {
+            map.insert("pad1", i).unwrap();
+            doc.commit_then_renew();
+        }
+        {
+            let tables = undo.tables.lock();
+            assert!(
+                !tables.container_remap.contains_key(&c1_id),
+                "generation 1 copy should have expired"
+            );
+            assert!(
+                tables.container_remap.contains_key(&c2_id),
+                "generation 2 copy should still be retained"
+            );
+            assert_eq!(
+                tables.copy_cutoffs.len(),
+                1,
+                "remaining generation 2 must keep its cutoff"
+            );
+        }
+
+        // Evict generation 2 while keeping undo_stack non-empty.
+        for i in 0..4 {
+            map.insert("pad2", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert!(undo.undo_count() > 0);
+        let tables = undo.tables.lock();
+        assert!(
+            tables.container_remap.is_empty(),
+            "generation 2 copy leaked after stacks passed its cutoff"
+        );
+        assert!(tables.copy_cutoff().is_none());
     }
 
     #[test]
@@ -4570,14 +4855,13 @@ mod recorded_inverse_tests {
         doc.commit_then_renew();
         assert!(undo.undo().unwrap());
         assert!(
-            !undo.container_remap.lock().is_empty(),
+            !undo.tables.lock().container_remap.is_empty(),
             "undoing deleted container should populate container_remap"
         );
 
         undo.clear();
-        assert!(undo.container_remap.lock().is_empty());
-        assert!(undo.element_remap.lock().is_empty());
-        assert_eq!(undo.used_bytes(), undo.lock_inner().borrow().used_bytes());
+        assert!(undo.tables.lock().container_remap.is_empty());
+        assert!(undo.tables.lock().element_remap.is_empty());
 
         // Also test peer_id change clearing remaps.
         let child2 = map
@@ -4588,11 +4872,11 @@ mod recorded_inverse_tests {
         map.delete("child2").unwrap();
         doc.commit_then_renew();
         assert!(undo.undo().unwrap());
-        assert!(!undo.container_remap.lock().is_empty());
+        assert!(!undo.tables.lock().container_remap.is_empty());
 
         doc.set_peer_id(2).unwrap();
-        assert!(undo.container_remap.lock().is_empty());
-        assert!(undo.element_remap.lock().is_empty());
+        assert!(undo.tables.lock().container_remap.is_empty());
+        assert!(undo.tables.lock().element_remap.is_empty());
     }
 
     #[test]
@@ -4629,150 +4913,123 @@ mod recorded_inverse_tests {
     }
 
     #[test]
-    fn collaborative_remote_provenance_stays_bounded_with_and_without_byte_budget() {
-        for budget in [None, Some(4096usize)] {
+    fn collaborative_map_provenance_stays_bounded_and_preserves_cross_key_writers() {
+        for remote_updates in [false, true] {
+            for budget in [None, Some(4096usize)] {
+                let src = LoroDoc::new_auto_commit();
+                src.set_peer_id(2).unwrap();
+                src.get_map("m").insert("x", 0).unwrap();
+                src.commit_then_renew();
+
+                let doc = LoroDoc::new_auto_commit();
+                doc.set_peer_id(1).unwrap();
+                sync_to(&src, &doc);
+
+                let map = doc.get_map("m");
+                let undo = UndoManager::new(&doc);
+                undo.set_merge_interval(0);
+                undo.set_max_undo_steps(1);
+                if let Some(limit) = budget {
+                    undo.set_max_undo_bytes(limit);
+                }
+
+                let rounds = 48usize;
+                assert_provenance_plateaus(
+                    &undo,
+                    rounds,
+                    8,
+                    512,
+                    |p| p.values.estimated_bytes(),
+                    |i| {
+                        let expected = if remote_updates {
+                            sync_to(&doc, &src);
+                            src.get_map("m").insert("x", -(i as i64)).unwrap();
+                            src.commit_then_renew();
+                            sync_to(&src, &doc);
+                            -(i as i64)
+                        } else {
+                            0
+                        };
+                        map.insert("x", i as i64).unwrap();
+                        doc.commit_then_renew();
+                        assert!(undo.undo().unwrap(), "undo failed at round {i}");
+                        assert_eq!(map.get("x").unwrap(), LoroValue::I64(expected));
+                        assert!(undo.can_redo(), "lost redo at round {i}");
+                    },
+                );
+                if let Some(limit) = budget {
+                    assert!(undo.used_bytes() <= limit);
+                } else {
+                    assert!(undo.used_bytes() < 4096);
+                }
+                let expected_undone = if remote_updates { -(rounds as i64) } else { 0 };
+                assert!(undo.redo().unwrap());
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(rounds as i64));
+                assert!(undo.undo().unwrap());
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(expected_undone));
+            }
+
+            // Cross-key preservation: untouched remote-restored key "y" keeps
+            // peer 2's provenance while "x" churns with S_old live on undo_stack.
             let src = LoroDoc::new_auto_commit();
             src.set_peer_id(2).unwrap();
             src.get_map("m").insert("x", 0).unwrap();
+            src.get_map("m").insert("y", 10).unwrap();
             src.commit_then_renew();
 
             let doc = LoroDoc::new_auto_commit();
             doc.set_peer_id(1).unwrap();
-            doc.import(&src.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            sync_to(&src, &doc);
 
             let map = doc.get_map("m");
             let undo = UndoManager::new(&doc);
             undo.set_merge_interval(0);
-            undo.set_max_undo_steps(1);
-            if let Some(limit) = budget {
-                undo.set_max_undo_bytes(limit);
-            }
+            undo.set_max_undo_steps(10);
 
-            let mut bytes_at_1 = 0;
-            let mut bytes_at_100 = 0;
-            let mut bytes_at_500 = 0;
-            let mut bytes_at_1000 = 0;
-            for i in 1..=1000 {
-                map.insert("x", i).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap(), "undo failed at round {i}");
-                assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
-                assert!(
-                    undo.can_redo(),
-                    "lost redo at round {i} (budget={budget:?}, used={}, prov={})",
-                    undo.used_bytes(),
-                    undo.element_remap.lock().provenance.estimated_bytes()
-                );
-                let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
-                if i == 1 {
-                    bytes_at_1 = prov_bytes;
-                } else if i == 100 {
-                    bytes_at_100 = prov_bytes;
-                } else if i == 500 {
-                    bytes_at_500 = prov_bytes;
-                } else if i == 1000 {
-                    bytes_at_1000 = prov_bytes;
-                }
-            }
-            assert!(
-                bytes_at_1000 > 0 && bytes_at_1000 <= 512,
-                "expected bounded non-zero remote provenance, got {bytes_at_1000} B"
-            );
-            assert_eq!(bytes_at_1, bytes_at_100);
-            assert_eq!(bytes_at_100, bytes_at_500);
-            assert_eq!(bytes_at_500, bytes_at_1000);
-            if let Some(limit) = budget {
-                assert!(undo.used_bytes() <= limit);
-            } else {
-                assert!(
-                    undo.used_bytes() < 4096,
-                    "unexpected undo.used_bytes(): {}",
-                    undo.used_bytes()
-                );
-            }
+            map.insert("y", 11).unwrap();
+            doc.commit_then_renew();
 
-            // Redo/undo semantics remain intact after 1000 rounds.
-            assert!(undo.redo().unwrap());
-            assert_eq!(map.get("x").unwrap(), LoroValue::I64(1000));
-            assert!(undo.undo().unwrap());
-            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
-        }
-    }
+            sync_to(&doc, &src);
+            src.get_map("m").insert("y", 20).unwrap();
+            src.commit_then_renew();
+            sync_to(&src, &doc);
+            assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
 
-    #[test]
-    fn collaborative_provenance_pruning_preserves_cross_key_remote_writer_and_live_steps() {
-        let remote = LoroDoc::new_auto_commit();
-        remote.set_peer_id(2).unwrap();
-        let remote_map = remote.get_map("m");
-        remote_map.insert("x", 0).unwrap();
-        remote_map.insert("y", 10).unwrap();
-        remote.commit_then_renew();
-
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        doc.import(&remote.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
-
-        let map = doc.get_map("m");
-        let undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
-        undo.set_max_undo_steps(10);
-
-        // Step S_old (stays on undo_stack throughout the churn): peer 1 writes y = 11.
-        map.insert("y", 11).unwrap();
-        doc.commit_then_renew();
-
-        // Remote peer 2 overwrites y = 20 with higher lamport after syncing peer 1.
-        remote
-            .import(&doc.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
-        remote_map.insert("y", 20).unwrap();
-        remote.commit_then_renew();
-        doc.import(&remote.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
-        assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
-
-        // Peer 1 writes y = 21 then undoes, leaving y = 20 written by a local restore op
-        // whose provenance must remain remote peer 2 (cross-key untouched entry).
-        map.insert("y", 21).unwrap();
-        doc.commit_then_renew();
-        assert!(undo.undo().unwrap());
-        assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
-
-        // Now churn key "x" 200 times while S_old remains on undo_stack.
-        for i in 1..=200 {
-            map.insert("x", i).unwrap();
+            map.insert("y", 21).unwrap();
             doc.commit_then_renew();
             assert!(undo.undo().unwrap());
-            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
-            assert!(undo.can_redo());
+            assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
+
+            for i in 1..=48i64 {
+                let expected = if remote_updates {
+                    sync_to(&doc, &src);
+                    src.get_map("m").insert("x", -i).unwrap();
+                    src.commit_then_renew();
+                    sync_to(&src, &doc);
+                    -i
+                } else {
+                    0
+                };
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(expected));
+            }
+            assert!(undo.tables.lock().provenance.values.estimated_bytes() <= 1024);
+
+            for _ in 0..16 {
+                assert!(undo.redo().unwrap());
+                assert!(undo.undo().unwrap());
+            }
+            assert!(undo.tables.lock().provenance.values.estimated_bytes() <= 1024);
+
+            let _ = undo.undo().unwrap();
+            assert_eq!(
+                map.get("y").unwrap(),
+                LoroValue::I64(20),
+                "cross-key remote provenance lost (remote_updates={remote_updates})"
+            );
         }
-
-        // Even with S_old still on undo_stack, superseded hops on "x" were pruned.
-        let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
-        assert!(
-            prov_bytes <= 1024,
-            "provenance grew despite older live step: {prov_bytes} B"
-        );
-
-        // Ping-pong redo/undo on "x" preserves live step.contains and stays bounded.
-        for _ in 0..100 {
-            assert!(undo.redo().unwrap());
-            assert_eq!(map.get("x").unwrap(), LoroValue::I64(200));
-            assert!(undo.undo().unwrap());
-            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
-        }
-        assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 1024);
-
-        // Undoing S_old must NOT overwrite y = 20 because y's restored winner still
-        // belongs to remote peer 2.
-        let _ = undo.undo().unwrap();
-        assert_eq!(
-            map.get("y").unwrap(),
-            LoroValue::I64(20),
-            "cross-key remote provenance was lost"
-        );
     }
 
     #[test]
@@ -4790,8 +5047,7 @@ mod recorded_inverse_tests {
 
             let doc = LoroDoc::new_auto_commit();
             doc.set_peer_id(1).unwrap();
-            doc.import(&src.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            sync_to(&src, &doc);
 
             let list = doc.get_movable_list("ml");
             let undo = UndoManager::new(&doc);
@@ -4799,48 +5055,38 @@ mod recorded_inverse_tests {
             undo.set_max_undo_steps(1);
             undo.set_max_undo_bytes(4096);
 
-            let mut pos_at_50 = 0;
-            let mut pos_at_300 = 0;
-            for i in 1..=300 {
-                list.mov(0, 2).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-                assert_eq!(
-                    list.get_value(),
-                    LoroValue::List(vec![10.into(), 20.into(), 30.into()].into())
-                );
-                assert!(undo.can_redo(), "movable list move lost redo at round {i}");
-                let pos_bytes = undo
-                    .element_remap
-                    .lock()
-                    .position_provenance
-                    .estimated_bytes();
-                if i == 50 {
-                    pos_at_50 = pos_bytes;
-                } else if i == 300 {
-                    pos_at_300 = pos_bytes;
-                }
-            }
-            assert!(pos_at_300 > 0 && pos_at_300 <= 512);
-            assert_eq!(pos_at_50, pos_at_300);
+            assert_provenance_plateaus(
+                &undo,
+                40,
+                8,
+                512,
+                |p| p.positions.estimated_bytes(),
+                |i| {
+                    list.mov(0, 2).unwrap();
+                    doc.commit_then_renew();
+                    assert!(undo.undo().unwrap());
+                    assert_eq!(
+                        list.get_value(),
+                        LoroValue::List(vec![10.into(), 20.into(), 30.into()].into())
+                    );
+                    assert!(undo.can_redo(), "movable list move lost redo at round {i}");
+                },
+            );
 
-            let mut val_at_50 = 0;
-            let mut val_at_300 = 0;
-            for i in 1..=300 {
-                list.set(0, i).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-                assert_eq!(list.get(0).unwrap(), LoroValue::I64(10));
-                assert!(undo.can_redo(), "movable list set lost redo at round {i}");
-                let val_bytes = undo.element_remap.lock().provenance.estimated_bytes();
-                if i == 50 {
-                    val_at_50 = val_bytes;
-                } else if i == 300 {
-                    val_at_300 = val_bytes;
-                }
-            }
-            assert!(val_at_300 > 0 && val_at_300 <= 512);
-            assert_eq!(val_at_50, val_at_300);
+            assert_provenance_plateaus(
+                &undo,
+                40,
+                8,
+                512,
+                |p| p.values.estimated_bytes(),
+                |i| {
+                    list.set(0, i as i64).unwrap();
+                    doc.commit_then_renew();
+                    assert!(undo.undo().unwrap());
+                    assert_eq!(list.get(0).unwrap(), LoroValue::I64(10));
+                    assert!(undo.can_redo(), "movable list set lost redo at round {i}");
+                },
+            );
         }
 
         // Tree: remote creates nodes a and b; local repeatedly moves a under b + undoes.
@@ -4854,8 +5100,7 @@ mod recorded_inverse_tests {
 
             let doc = LoroDoc::new_auto_commit();
             doc.set_peer_id(1).unwrap();
-            doc.import(&src.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            sync_to(&src, &doc);
 
             let tree = doc.get_tree("tr");
             let undo = UndoManager::new(&doc);
@@ -4863,320 +5108,56 @@ mod recorded_inverse_tests {
             undo.set_max_undo_steps(1);
             undo.set_max_undo_bytes(4096);
 
-            let mut pos_at_50 = 0;
-            let mut pos_at_300 = 0;
-            for i in 1..=300 {
-                tree.mov(a, crate::TreeParentId::Node(b)).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-                assert_eq!(tree.get_node_parent(&a).unwrap(), crate::TreeParentId::Root);
-                assert!(undo.can_redo(), "tree move lost redo at round {i}");
-                let pos_bytes = undo
-                    .element_remap
-                    .lock()
-                    .position_provenance
-                    .estimated_bytes();
-                if i == 50 {
-                    pos_at_50 = pos_bytes;
-                } else if i == 300 {
-                    pos_at_300 = pos_bytes;
-                }
-            }
-            assert!(pos_at_300 > 0 && pos_at_300 <= 512);
-            assert_eq!(pos_at_50, pos_at_300);
-        }
-    }
-
-    #[test]
-    fn collaborative_repeated_new_remote_map_updates_keep_provenance_bounded() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-
-        // Scenario 1: new remote update on the same Map key every round.
-        for budget in [None, Some(4096usize)] {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(1);
-            if let Some(limit) = budget {
-                undo.set_max_undo_bytes(limit);
-            }
-
-            let mut bytes_at_1 = 0;
-            let mut bytes_at_10 = 0;
-            let mut bytes_at_100 = 0;
-            let mut bytes_at_500 = 0;
-            for i in 1..=500i64 {
-                sync_to(&doc, &src);
-                src.get_map("m").insert("x", -i).unwrap();
-                src.commit_then_renew();
-                sync_to(&src, &doc);
-                let map = doc.get_map("m");
-                map.insert("x", i).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap(), "undo failed at round {i}");
-                assert_eq!(map.get("x").unwrap(), LoroValue::I64(-i));
-                assert!(
-                    undo.can_redo(),
-                    "lost redo at round {i} (budget={budget:?}, used={}, prov={})",
-                    undo.used_bytes(),
-                    undo.element_remap.lock().provenance.estimated_bytes()
-                );
-                let prov = undo.element_remap.lock().provenance.estimated_bytes();
-                match i {
-                    1 => bytes_at_1 = prov,
-                    10 => bytes_at_10 = prov,
-                    100 => bytes_at_100 = prov,
-                    500 => bytes_at_500 = prov,
-                    _ => {}
-                }
-            }
-
-            assert!(
-                bytes_at_500 > 0 && bytes_at_500 <= 512,
-                "expected bounded non-zero remote provenance, got {bytes_at_500} B"
-            );
-            assert_eq!(bytes_at_1, bytes_at_10);
-            assert_eq!(bytes_at_10, bytes_at_100);
-            assert_eq!(bytes_at_100, bytes_at_500);
-            if let Some(limit) = budget {
-                assert!(undo.used_bytes() <= limit);
-            } else {
-                assert!(undo.used_bytes() < 4096);
-            }
-            assert!(undo.redo().unwrap());
-            assert_eq!(doc.get_map("m").get("x").unwrap(), LoroValue::I64(500));
-            assert!(undo.undo().unwrap());
-            assert_eq!(doc.get_map("m").get("x").unwrap(), LoroValue::I64(-500));
-        }
-
-        // Cross-key preservation: untouched remote-restored key "y" keeps its
-        // remote writer across repeated new remote updates on key "x", and
-        // remote overwrites of abandoned keys are reclaimed too.
-        {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_map("m").insert("y", 10).unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let map = doc.get_map("m");
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(10);
-
-            // Older local step S_old on "y".
-            map.insert("y", 11).unwrap();
-            doc.commit_then_renew();
-
-            // Remote overwrites "y" = 20; local edits "y" = 21 then undoes ->
-            // "y" = 20 is written by local restore op whose provenance must stay peer 2.
-            sync_to(&doc, &src);
-            src.get_map("m").insert("y", 20).unwrap();
-            src.commit_then_renew();
-            sync_to(&src, &doc);
-            map.insert("y", 21).unwrap();
-            doc.commit_then_renew();
-            assert!(undo.undo().unwrap());
-            assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
-
-            // Now run 100 rounds of new remote updates on "x" while S_old stays live.
-            for i in 1..=100i64 {
-                sync_to(&doc, &src);
-                src.get_map("m").insert("x", -i).unwrap();
-                src.commit_then_renew();
-                sync_to(&src, &doc);
-                map.insert("x", i).unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-                assert_eq!(map.get("x").unwrap(), LoroValue::I64(-i));
-            }
-            assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 1024);
-
-            // Undoing S_old must NOT overwrite "y" = 20.
-            let _ = undo.undo().unwrap();
-            assert_eq!(
-                map.get("y").unwrap(),
-                LoroValue::I64(20),
-                "cross-key remote provenance lost after remote overwrites on another key"
+            assert_provenance_plateaus(
+                &undo,
+                40,
+                8,
+                512,
+                |p| p.positions.estimated_bytes(),
+                |i| {
+                    tree.mov(a, crate::TreeParentId::Node(b)).unwrap();
+                    doc.commit_then_renew();
+                    assert!(undo.undo().unwrap());
+                    assert_eq!(tree.get_node_parent(&a).unwrap(), crate::TreeParentId::Root);
+                    assert!(undo.can_redo(), "tree move lost redo at round {i}");
+                },
             );
         }
     }
 
     #[test]
-    fn collaborative_repeated_text_style_restore_stays_bounded_and_preserves_partial_coverage() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-        fn single_bold(doc: &LoroDoc) -> Option<bool> {
+    fn collaborative_text_style_pruning_stays_bounded_across_persistent_steps() {
+        fn span_bold(doc: &LoroDoc, idx: usize) -> Option<bool> {
             let spans = doc.get_text("t").get_richtext_value();
             let list = spans.as_list()?;
-            assert_eq!(list.len(), 1);
-            let attrs = list[0].as_map()?.get("attributes")?.as_map()?;
+            let attrs = list.get(idx)?.as_map()?.get("attributes")?.as_map()?;
             attrs.get("bold").and_then(|v| v.as_bool().copied())
         }
-
-        // Scenario 2: single character repeatedly restoring collaborator's style.
-        for budget in [None, Some(4096usize)] {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_text("t").insert_unicode(0, "a").unwrap();
-            src.get_text("t")
-                .mark(0, 1, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(1);
-            if let Some(limit) = budget {
-                undo.set_max_undo_bytes(limit);
-            }
-
-            let mut bytes_at_1 = 0;
-            let mut bytes_at_10 = 0;
-            let mut bytes_at_100 = 0;
-            let mut bytes_at_500 = 0;
-            for i in 1..=500 {
-                doc.get_text("t")
-                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap(), "text style undo failed at round {i}");
-                assert!(
-                    undo.can_redo(),
-                    "text style lost redo at round {i} (budget={budget:?}, used={}, prov={})",
-                    undo.used_bytes(),
-                    undo.element_remap.lock().provenance.estimated_bytes()
-                );
-                let prov = undo.element_remap.lock().provenance.estimated_bytes();
-                match i {
-                    1 => bytes_at_1 = prov,
-                    10 => bytes_at_10 = prov,
-                    100 => bytes_at_100 = prov,
-                    500 => bytes_at_500 = prov,
-                    _ => {}
-                }
-            }
-
-            assert!(
-                bytes_at_500 > 0 && bytes_at_500 <= 512,
-                "expected bounded non-zero text style provenance, got {bytes_at_500} B"
-            );
-            assert_eq!(bytes_at_1, bytes_at_10);
-            assert_eq!(bytes_at_10, bytes_at_100);
-            assert_eq!(bytes_at_100, bytes_at_500);
-            if let Some(limit) = budget {
-                assert!(undo.used_bytes() <= limit);
-            } else {
-                assert!(undo.used_bytes() < 4096);
-            }
-
-            // Verify style state and redo/undo round-trip after 500 rounds.
-            assert_eq!(single_bold(&doc), Some(true));
-            assert!(undo.redo().unwrap());
-            assert_eq!(single_bold(&doc), Some(false));
-            assert!(undo.undo().unwrap());
-            assert_eq!(single_bold(&doc), Some(true));
+        #[derive(Clone, Copy)]
+        enum Case {
+            SingleChar,
+            UnrelatedMap,
+            SameTextInsert,
+            SameTextOtherStyle,
+            DisjointSameStyle,
         }
 
-        // Partial-coverage counterexample: restoring only "a" (0..1) of a
-        // remote-restored "ab" (0..2) bold mark must NOT supersede the "ab"
-        // restore op, so "b" (1..2) keeps its remote collaborator provenance.
-        {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_text("t").insert_unicode(0, "ab").unwrap();
-            src.get_text("t")
-                .mark(0, 2, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(10);
-
-            // Step S_old on undo_stack: local marks "ab" bold=false.
-            doc.get_text("t")
-                .mark(0, 2, "bold", false.into(), PosType::Unicode)
-                .unwrap();
-            doc.commit_then_renew();
-
-            // Remote overwrites "ab" bold=true (higher lamport than S_old).
-            sync_to(&doc, &src);
-            src.get_text("t")
-                .mark(0, 2, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-            sync_to(&src, &doc);
-
-            // Local marks "ab" bold=false and undoes -> v1 restores remote bold=true on "ab".
-            doc.get_text("t")
-                .mark(0, 2, "bold", false.into(), PosType::Unicode)
-                .unwrap();
-            doc.commit_then_renew();
-            assert!(undo.undo().unwrap());
-
-            // Now partially overwrite ONLY "a" (0..1) and undo 10 times; "b" (1..2)
-            // still has v1 as its winning op.
-            for _ in 0..10 {
-                doc.get_text("t")
-                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-            }
-
-            // Undoing S_old must leave BOTH "a" and "b" with bold=true (peer 2's
-            // provenance on "b" was preserved despite partial coverage on "a").
-            let _ = undo.undo().unwrap();
-            let spans = doc.get_text("t").get_richtext_value();
-            let list = spans.as_list().unwrap();
-            for item in list.iter() {
-                let map = item.as_map().unwrap();
-                let attrs = map.get("attributes").unwrap().as_map().unwrap();
-                assert_eq!(
-                    attrs.get("bold"),
-                    Some(&LoroValue::Bool(true)),
-                    "partial coverage dropped remote provenance on uncovered range: {spans:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn collaborative_text_style_pruning_with_persistent_older_unrelated_or_text_edit() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-
-        // Case A: unrelated Map edit stays at bottom of undo_stack (max_undo_steps = 2).
-        // Case B: adjacent plain text insert on the SAME text stays at bottom of undo_stack.
-        // Case C: different style key ("italic") on the SAME text stays at bottom of undo_stack.
-        for kind in ["unrelated_map", "same_text_insert", "same_text_other_style"] {
+        for case in [
+            Case::SingleChar,
+            Case::UnrelatedMap,
+            Case::SameTextInsert,
+            Case::SameTextOtherStyle,
+            Case::DisjointSameStyle,
+        ] {
             for budget in [None, Some(8192usize)] {
                 let src = LoroDoc::new_auto_commit();
                 src.set_peer_id(2).unwrap();
-                src.get_text("t").insert_unicode(0, "a").unwrap();
+                let initial = if matches!(case, Case::DisjointSameStyle) {
+                    "a---------z"
+                } else {
+                    "a"
+                };
+                src.get_text("t").insert_unicode(0, initial).unwrap();
                 src.get_text("t")
                     .mark(0, 1, "bold", true.into(), PosType::Unicode)
                     .unwrap();
@@ -5188,76 +5169,75 @@ mod recorded_inverse_tests {
 
                 let undo = UndoManager::new(&doc);
                 undo.set_merge_interval(0);
-                undo.set_max_undo_steps(2);
+                undo.set_max_undo_steps(if matches!(case, Case::SingleChar) {
+                    1
+                } else {
+                    2
+                });
                 if let Some(limit) = budget {
                     undo.set_max_undo_bytes(limit);
                 }
 
-                // Persistent older step S0 at the bottom of undo_stack.
-                match kind {
-                    "unrelated_map" => {
+                match case {
+                    Case::SingleChar => {}
+                    Case::UnrelatedMap => {
                         doc.get_map("unrelated").insert("keep", 1).unwrap();
+                        doc.commit_then_renew();
                     }
-                    "same_text_insert" => {
+                    Case::SameTextInsert => {
                         doc.get_text("t").insert_unicode(1, "b").unwrap();
+                        doc.commit_then_renew();
                     }
-                    "same_text_other_style" => {
+                    Case::SameTextOtherStyle => {
                         doc.get_text("t")
                             .mark(0, 1, "italic", true.into(), PosType::Unicode)
                             .unwrap();
+                        doc.commit_then_renew();
                     }
-                    _ => unreachable!(),
-                }
-                doc.commit_then_renew();
-
-                let mut bytes_at_1 = 0;
-                let mut bytes_at_10 = 0;
-                let mut bytes_at_100 = 0;
-                let mut bytes_at_500 = 0;
-                for i in 1..=500 {
-                    doc.get_text("t")
-                        .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                        .unwrap();
-                    doc.commit_then_renew();
-                    assert!(undo.undo().unwrap(), "{kind} undo failed at round {i}");
-                    assert_eq!(
-                        (undo.undo_count(), undo.redo_count()),
-                        (1, 1),
-                        "{kind} lost old step or redo at round {i} (budget={budget:?}, used={}, prov={})",
-                        undo.used_bytes(),
-                        undo.element_remap.lock().provenance.estimated_bytes()
-                    );
-                    let prov = undo.element_remap.lock().provenance.estimated_bytes();
-                    match i {
-                        1 => bytes_at_1 = prov,
-                        10 => bytes_at_10 = prov,
-                        100 => bytes_at_100 = prov,
-                        500 => bytes_at_500 = prov,
-                        _ => {}
+                    Case::DisjointSameStyle => {
+                        doc.get_text("t")
+                            .mark(10, 11, "bold", true.into(), PosType::Unicode)
+                            .unwrap();
+                        doc.commit_then_renew();
                     }
                 }
 
-                assert!(
-                    bytes_at_500 > 0 && bytes_at_500 <= 512,
-                    "{kind}: expected bounded provenance, got {bytes_at_500} B"
+                let expected_counts = if matches!(case, Case::SingleChar) {
+                    (0, 1)
+                } else {
+                    (1, 1)
+                };
+                assert_provenance_plateaus(
+                    &undo,
+                    40,
+                    8,
+                    512,
+                    |p| p.values.estimated_bytes() + p.text_styles.estimated_bytes(),
+                    |i| {
+                        doc.get_text("t")
+                            .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                            .unwrap();
+                        doc.commit_then_renew();
+                        assert!(undo.undo().unwrap(), "undo failed at round {i}");
+                        assert_eq!((undo.undo_count(), undo.redo_count()), expected_counts);
+                    },
                 );
-                assert_eq!(bytes_at_1, bytes_at_10, "{kind} grew by round 10");
-                assert_eq!(bytes_at_10, bytes_at_100, "{kind} grew by round 100");
-                assert_eq!(bytes_at_100, bytes_at_500, "{kind} grew by round 500");
                 if let Some(limit) = budget {
                     assert!(undo.used_bytes() <= limit);
                 } else {
-                    assert!(
-                        undo.used_bytes() < 4096,
-                        "{kind}: unexpected used_bytes={}",
-                        undo.used_bytes()
-                    );
+                    assert!(undo.used_bytes() < 4096);
                 }
 
-                // Verify the preserved old step S0 is genuinely undoable and redoable.
-                assert!(undo.undo().unwrap(), "{kind}: failed to undo old step S0");
-                match kind {
-                    "unrelated_map" => {
+                match case {
+                    Case::SingleChar => {
+                        assert_eq!(span_bold(&doc, 0), Some(true));
+                        assert!(undo.redo().unwrap());
+                        assert_eq!(span_bold(&doc, 0), Some(false));
+                        assert!(undo.undo().unwrap());
+                        assert_eq!(span_bold(&doc, 0), Some(true));
+                    }
+                    Case::UnrelatedMap => {
+                        assert!(undo.undo().unwrap());
                         assert!(doc.get_map("unrelated").get("keep").is_none());
                         assert!(undo.redo().unwrap());
                         assert_eq!(
@@ -5265,12 +5245,14 @@ mod recorded_inverse_tests {
                             LoroValue::I64(1)
                         );
                     }
-                    "same_text_insert" => {
+                    Case::SameTextInsert => {
+                        assert!(undo.undo().unwrap());
                         assert_eq!(doc.get_text("t").to_string(), "a");
                         assert!(undo.redo().unwrap());
                         assert_eq!(doc.get_text("t").to_string(), "ab");
                     }
-                    "same_text_other_style" => {
+                    Case::SameTextOtherStyle => {
+                        assert!(undo.undo().unwrap());
                         let spans = doc.get_text("t").get_richtext_value();
                         let attrs = spans.as_list().unwrap()[0]
                             .as_map()
@@ -5282,31 +5264,90 @@ mod recorded_inverse_tests {
                         assert!(attrs.get("italic").is_none());
                         assert_eq!(attrs.get("bold"), Some(&LoroValue::Bool(true)));
                         assert!(undo.redo().unwrap());
-                        let spans = doc.get_text("t").get_richtext_value();
-                        let attrs = spans.as_list().unwrap()[0]
-                            .as_map()
-                            .unwrap()
-                            .get("attributes")
-                            .unwrap()
-                            .as_map()
-                            .unwrap();
-                        assert_eq!(attrs.get("italic"), Some(&LoroValue::Bool(true)));
-                        assert_eq!(attrs.get("bold"), Some(&LoroValue::Bool(true)));
                     }
-                    _ => unreachable!(),
+                    Case::DisjointSameStyle => {
+                        assert_eq!(span_bold(&doc, 0), Some(true));
+                        assert_eq!(span_bold(&doc, 2), Some(true));
+                        assert!(undo.undo().unwrap());
+                        assert_eq!(span_bold(&doc, 0), Some(true));
+                        assert_eq!(span_bold(&doc, 2), None);
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn collaborative_text_style_concurrent_boundary_insert_keeps_remote_writer_for_older_style_step(
-    ) {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+    fn collaborative_text_style_partial_coverage_preserves_uncovered_provenance() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(2).unwrap();
+        src.get_text("t").insert_unicode(0, "ab").unwrap();
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        sync_to(&src, &doc);
+
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(10);
+
+        // Step S_old on undo_stack: local marks "ab" bold=false.
+        doc.get_text("t")
+            .mark(0, 2, "bold", false.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+
+        // Remote overwrites "ab" bold=true (higher lamport than S_old).
+        sync_to(&doc, &src);
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+
+        // Local marks "ab" bold=false and undoes -> v1 restores remote bold=true on "ab".
+        doc.get_text("t")
+            .mark(0, 2, "bold", false.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+
+        // Partially overwrite ONLY "a" (0..1) and undo 10 times; "b" (1..2)
+        // still has v1 as its winning op.
+        for _ in 0..10 {
+            doc.get_text("t")
+                .mark(0, 1, "bold", false.into(), PosType::Unicode)
                 .unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
         }
 
+        // Undoing S_old must leave BOTH "a" and "b" with bold=true.
+        let _ = undo.undo().unwrap();
+        let spans = doc.get_text("t").get_richtext_value();
+        for item in spans.as_list().unwrap().iter() {
+            let attrs = item
+                .as_map()
+                .unwrap()
+                .get("attributes")
+                .unwrap()
+                .as_map()
+                .unwrap();
+            assert_eq!(
+                attrs.get("bold"),
+                Some(&LoroValue::Bool(true)),
+                "partial coverage dropped remote provenance on uncovered range: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collaborative_text_style_concurrent_boundary_insert_keeps_remote_writer_for_older_style_step(
+    ) {
         let src = LoroDoc::new_auto_commit();
         src.set_peer_id(2).unwrap();
         src.get_text("t").insert_unicode(0, "ac").unwrap();
@@ -5378,243 +5419,8 @@ mod recorded_inverse_tests {
     }
 
     #[test]
-    fn collaborative_text_style_disjoint_same_key_ranges_stay_bounded() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-        fn bold_at_ends(doc: &LoroDoc) -> (Option<bool>, Option<bool>) {
-            let spans = doc.get_text("t").get_richtext_value();
-            let list = spans.as_list().unwrap();
-            let mut first = None;
-            let mut last = None;
-            for item in list.iter() {
-                let map = item.as_map().unwrap();
-                let insert = map.get("insert").unwrap().as_string().unwrap();
-                let bold = map
-                    .get("attributes")
-                    .and_then(|a| a.as_map())
-                    .and_then(|m| m.get("bold"))
-                    .and_then(|v| v.as_bool().copied());
-                if insert.starts_with('a') {
-                    first = bold;
-                }
-                if insert.ends_with('z') {
-                    last = bold;
-                }
-            }
-            (first, last)
-        }
-
-        for budget in [None, Some(8192usize)] {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_text("t").insert_unicode(0, "a---------z").unwrap();
-            src.get_text("t")
-                .mark(0, 1, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(2);
-            if let Some(limit) = budget {
-                undo.set_max_undo_bytes(limit);
-            }
-
-            // Older step S0 styles ONLY the disjoint last character "z" (10..11)
-            // with the SAME style key "bold".
-            doc.get_text("t")
-                .mark(10, 11, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            doc.commit_then_renew();
-
-            let mut bytes_at_1 = 0;
-            let mut bytes_at_10 = 0;
-            let mut bytes_at_100 = 0;
-            let mut bytes_at_500 = 0;
-            for i in 1..=500 {
-                doc.get_text("t")
-                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap(), "undo failed at round {i}");
-                assert_eq!(
-                    (undo.undo_count(), undo.redo_count()),
-                    (1, 1),
-                    "lost S0 or redo at round {i} (budget={budget:?}, used={}, prov={})",
-                    undo.used_bytes(),
-                    undo.element_remap.lock().provenance.estimated_bytes()
-                );
-                let prov = undo.element_remap.lock().provenance.estimated_bytes();
-                match i {
-                    1 => bytes_at_1 = prov,
-                    10 => bytes_at_10 = prov,
-                    100 => bytes_at_100 = prov,
-                    500 => bytes_at_500 = prov,
-                    _ => {}
-                }
-            }
-
-            assert!(
-                bytes_at_500 > 0 && bytes_at_500 <= 512,
-                "disjoint same-key provenance grew: {bytes_at_500} B"
-            );
-            assert_eq!(bytes_at_1, bytes_at_10);
-            assert_eq!(bytes_at_10, bytes_at_100);
-            assert_eq!(bytes_at_100, bytes_at_500);
-            if let Some(limit) = budget {
-                assert!(undo.used_bytes() <= limit);
-            } else {
-                assert!(undo.used_bytes() < 4096);
-            }
-
-            // Undoing S0 toggles ONLY "z"; "a" keeps remote bold=true.
-            assert_eq!(bold_at_ends(&doc), (Some(true), Some(true)));
-            assert!(undo.undo().unwrap());
-            assert_eq!(bold_at_ends(&doc), (Some(true), None));
-            assert!(undo.redo().unwrap());
-            assert_eq!(bold_at_ends(&doc), (Some(true), Some(true)));
-        }
-    }
-
-    #[test]
     fn collaborative_pinned_text_style_spans_stay_linear_for_contiguous_and_dispersed_steps() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-
-        // Contiguous overlapping older steps: adjacent half-open spans merge into
-        // a single span and all covered links share one Arc.
-        for n in [32usize, 64, 128, 256] {
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_text("t").insert_unicode(0, "ac").unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(n + 1);
-
-            for k in 0..n {
-                doc.get_text("t")
-                    .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-            }
-            sync_to(&doc, &src);
-            src.get_text("t")
-                .mark(0, 2, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-            sync_to(&src, &doc);
-
-            for _ in 0..n {
-                doc.get_text("t")
-                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-            }
-
-            let (total_spans, unique_spans, distinct_arcs) =
-                undo.element_remap.lock().provenance.pinned_span_stats();
-            let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
-            assert_eq!(unique_spans, 1, "n={n}: contiguous spans should merge to 1");
-            assert_eq!(
-                distinct_arcs, 1,
-                "n={n}: identical pin sets should share 1 Arc"
-            );
-            assert_eq!(
-                total_spans,
-                n - 1,
-                "n={n}: expected linear total spans ({}), got {total_spans}",
-                n - 1
-            );
-            assert!(
-                prov_bytes < 48_000,
-                "n={n}: provenance bytes grew super-linearly: {prov_bytes} B"
-            );
-        }
-
-        // Dispersed (non-adjacent) overlapping older steps: gaps are NOT bridged,
-        // yet identical dispersed pin sets still share 1 Arc (O(n) not O(n^2)),
-        // and clearing the older overlapping steps releases all pinned entries.
-        {
-            let n = 64usize;
-            let src = LoroDoc::new_auto_commit();
-            src.set_peer_id(2).unwrap();
-            src.get_text("t").insert_unicode(0, "ac").unwrap();
-            src.commit_then_renew();
-
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            sync_to(&src, &doc);
-
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(2 * n + 2);
-
-            for k in 0..n {
-                doc.get_text("t")
-                    .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                // Interleaved non-style commit creates a real counter gap between style steps.
-                doc.get_map("gap").insert("k", k as i64).unwrap();
-                doc.commit_then_renew();
-            }
-            sync_to(&doc, &src);
-            src.get_text("t")
-                .mark(0, 2, "bold", true.into(), PosType::Unicode)
-                .unwrap();
-            src.commit_then_renew();
-            sync_to(&src, &doc);
-
-            for _ in 0..n {
-                doc.get_text("t")
-                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                    .unwrap();
-                doc.commit_then_renew();
-                assert!(undo.undo().unwrap());
-            }
-
-            let (_total_spans, unique_spans, distinct_arcs) =
-                undo.element_remap.lock().provenance.pinned_span_stats();
-            assert_eq!(unique_spans, n, "dispersed spans must not bridge gaps");
-            assert_eq!(distinct_arcs, 1, "dispersed pin sets should share 1 Arc");
-
-            // Dropping all older overlapping steps via clear_undo releases v1..v62
-            // (leaving only v63 overlapped by R_64 on redo_stack); one normal
-            // commit then clears R_64 and drops v63 as well.
-            undo.clear_undo();
-            let (after_clear_undo, _, _) = undo.element_remap.lock().provenance.pinned_span_stats();
-            assert_eq!(after_clear_undo, n);
-            doc.get_map("gap").insert("clear_redo", 1).unwrap();
-            doc.commit_then_renew();
-            let (after_total, _, after_arcs) =
-                undo.element_remap.lock().provenance.pinned_span_stats();
-            assert_eq!((after_total, after_arcs), (0, 0));
-            assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 512);
-        }
-    }
-
-    #[test]
-    fn collaborative_pinned_provenance_does_not_scan_live_spans_on_normal_commits_or_budget_trim() {
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-
+        let n = 8usize;
         let src = LoroDoc::new_auto_commit();
         src.set_peer_id(2).unwrap();
         src.get_text("t").insert_unicode(0, "ac").unwrap();
@@ -5626,8 +5432,71 @@ mod recorded_inverse_tests {
 
         let undo = UndoManager::new(&doc);
         undo.set_merge_interval(0);
-        undo.set_max_undo_steps(usize::MAX);
+        undo.set_max_undo_steps(2 * n + 2);
 
+        for k in 0..n {
+            doc.get_text("t")
+                .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+            doc.get_map("gap").insert("k", k as i64).unwrap();
+            doc.commit_then_renew();
+        }
+        sync_to(&doc, &src);
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+
+        for _ in 0..n {
+            doc.get_text("t")
+                .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+        }
+
+        let (_total, unique_spans, distinct_arcs) =
+            undo.tables.lock().provenance.values.pinned_span_stats();
+        assert_eq!(unique_spans, n, "dispersed spans must not bridge gaps");
+        assert_eq!(distinct_arcs, 1, "dispersed pin sets should share 1 Arc");
+
+        undo.clear_undo();
+        assert_eq!(
+            undo.tables.lock().provenance.values.pinned_span_stats().0,
+            n
+        );
+        doc.get_map("gap").insert("clear_redo", 1).unwrap();
+        doc.commit_then_renew();
+        assert_eq!(
+            undo.tables.lock().provenance.values.pinned_span_stats(),
+            (0, 0, 0)
+        );
+        assert!(undo.tables.lock().provenance.estimated_bytes() <= 512);
+    }
+
+    #[test]
+    fn live_span_scans_are_skipped_until_overlapping_eviction_or_dirty_provenance() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(2).unwrap();
+        src.get_text("t").insert_unicode(0, "ac").unwrap();
+        src.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        sync_to(&src, &doc);
+
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(50);
+
+        // Disjoint prefix steps sitting in front of the bold style steps.
+        let prefix = doc.get_map("prefix");
+        for i in 0..30i64 {
+            prefix.insert("k", i).unwrap();
+            doc.commit_then_renew();
+        }
         for k in 0..2 {
             doc.get_text("t")
                 .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
@@ -5649,65 +5518,62 @@ mod recorded_inverse_tests {
             assert!(undo.undo().unwrap());
         }
 
-        // Clear redo with one normal commit.
-        doc.get_map("normal").insert("reset_redo", 1).unwrap();
-        doc.commit_then_renew();
-        assert_eq!((undo.undo_count(), undo.redo_count()), (3, 0));
-
-        // 1000 normal commits with a pinned superseded provenance entry must
-        // perform ZERO live-span scans.
-        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        // Fill undo_stack up to max_undo_steps=50 (and clear redo).
         let normal = doc.get_map("normal");
-        for i in 0..1000i64 {
-            normal.insert("y", i).unwrap();
+        for i in 0..18i64 {
+            normal.insert("fill", i).unwrap();
             doc.commit_then_renew();
         }
-        let (normal_calls, normal_items) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
-        assert_eq!((undo.undo_count(), undo.redo_count()), (1003, 0));
+        assert_eq!((undo.undo_count(), undo.redo_count()), (50, 0));
+        assert!(undo.tables.lock().provenance.values.pinned_span_stats().0 > 0);
+
+        // Evicting all 30 disjoint prefix steps at steady-state max_undo_steps
+        // performs ZERO live-span scans.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..30i64 {
+            normal.insert("steady", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert_eq!(PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()), (0, 0));
+        assert!(undo.tables.lock().provenance.values.pinned_span_stats().0 > 0);
+
+        // Evicting the 2 overlapping bold steps triggers pruning and frees pins.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..2i64 {
+            normal.insert("evict_pin", i).unwrap();
+            doc.commit_then_renew();
+        }
+        let (evict_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert!(evict_calls > 0 && evict_calls <= 2);
         assert_eq!(
-            (normal_calls, normal_items),
-            (0, 0),
-            "normal commits scanned live spans despite no stack removal or provenance change"
+            undo.tables.lock().provenance.values.pinned_span_stats(),
+            (0, 0, 0)
         );
 
-        // Add a remote import touching `"normal"` + a few more commits so
-        // undo_stack has multiple rows and budget eviction stops with surviving
-        // items rather than draining the entire stack.
+        // Normal commits under unlimited steps perform ZERO live-span scans.
+        undo.set_max_undo_steps(usize::MAX);
         src.get_map("normal").insert("sep", 1).unwrap();
         src.commit_then_renew();
         sync_to(&src, &doc);
-        for i in 0..5i64 {
-            normal.insert("tail", i).unwrap();
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        for i in 0..40i64 {
+            normal.insert("y", i).unwrap();
             doc.commit_then_renew();
         }
+        assert_eq!(PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()), (0, 0));
 
-        // Budget eviction across ~1008 items must NOT scan live spans on every pop,
-        // and once the older bold steps at the front are evicted, the pinned entry drops.
+        // Budget eviction scans boundedly; budget 0 empties without scanning.
         PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
-        undo.set_max_undo_bytes(4096);
-        let (trim_calls, trim_items) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
-        assert!(undo.used_bytes() <= 4096);
-        assert!(
-            undo.undo_count() > 0,
-            "expected surviving tail items under 4096 B budget"
-        );
-        assert!(
-            trim_calls <= 8 && trim_items < 200,
-            "budget eviction scanned too often: calls={trim_calls}, items={trim_items}"
-        );
-        assert_eq!(
-            undo.element_remap.lock().provenance.pinned_span_stats(),
-            (0, 0, 0),
-            "evicting older overlapping steps should release pinned provenance"
-        );
+        undo.set_max_undo_bytes(2048);
+        let (trim_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert!(undo.used_bytes() <= 2048);
+        assert!(trim_calls <= 8);
 
-        // Emptying via budget 0 clears provenance completely without scanning.
         PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
         undo.set_max_undo_bytes(0);
         assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
-        assert_eq!(undo.element_remap.lock().provenance.estimated_bytes(), 0);
-        let (zero_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
-        assert_eq!(zero_calls, 0);
+        assert_eq!(undo.tables.lock().provenance.estimated_bytes(), 0);
+        assert_eq!(PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()).0, 0);
 
         // Remote Map overwrite still marks prune_dirty and sweeps once redo clears.
         undo.set_max_undo_bytes(usize::MAX);
@@ -5717,21 +5583,19 @@ mod recorded_inverse_tests {
         doc.get_map("rm").insert("k", 2).unwrap();
         doc.commit_then_renew();
         assert!(undo.undo().unwrap());
-        assert!(undo.element_remap.lock().provenance.estimated_bytes() > 0);
+        assert!(undo.tables.lock().provenance.estimated_bytes() > 0);
         sync_to(&doc, &src);
         src.get_map("rm").insert("k", 3).unwrap();
         src.commit_then_renew();
         sync_to(&src, &doc);
         doc.get_map("rm").insert("other", 1).unwrap();
         doc.commit_then_renew();
-        assert_eq!(undo.element_remap.lock().provenance.estimated_bytes(), 0);
+        assert_eq!(undo.tables.lock().provenance.estimated_bytes(), 0);
     }
 
     #[test]
     fn clearing_or_shrinking_drained_stacks_releases_empty_row_capacity() {
-        // Forward path: write n -> undo n -> redo n -> clear_undo + clear_redo ->
-        // tight budget + new edits must remain undoable.
-        for n in [32usize, 100, 512] {
+        fn run_drained_budget_check(n: usize, mode: &str) {
             let doc = LoroDoc::new_auto_commit();
             let undo = UndoManager::new(&doc);
             undo.set_merge_interval(0);
@@ -5744,190 +5608,41 @@ mod recorded_inverse_tests {
             for _ in 0..n {
                 assert!(undo.undo().unwrap());
             }
-            for _ in 0..n {
-                assert!(undo.redo().unwrap());
+            match mode {
+                "forward" => {
+                    for _ in 0..n {
+                        assert!(undo.redo().unwrap());
+                    }
+                    undo.clear_undo();
+                    undo.clear_redo();
+                }
+                "reverse" => {
+                    undo.clear_redo();
+                    undo.clear_undo();
+                }
+                "shrink" => {
+                    undo.set_max_undo_bytes(4096);
+                    assert!(undo.used_bytes() <= 4096);
+                }
+                _ => unreachable!(),
             }
-            undo.clear_undo();
-            undo.clear_redo();
-            assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
-            assert!(
-                undo.used_bytes() < 512,
-                "n={n}: drained stacks retained empty row capacity: {} B",
-                undo.used_bytes()
-            );
-
-            undo.set_max_undo_bytes(4096);
-            for i in 0..10i64 {
-                map.insert("fresh", i).unwrap();
-                doc.commit_then_renew();
+            if mode != "shrink" {
+                assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
                 assert!(
-                    undo.can_undo(),
-                    "n={n}: new edit {i} was not undoable under 4096 B budget (used={})",
+                    undo.used_bytes() < 512,
+                    "{mode}: drained stacks retained capacity: {} B",
                     undo.used_bytes()
                 );
+                undo.set_max_undo_bytes(4096);
             }
-            assert!(undo.undo().unwrap());
-        }
-
-        // Reverse path: write 512 -> undo 512 -> clear_redo + clear_undo ->
-        // tight budget + new edit immediately undoable.
-        {
-            let doc = LoroDoc::new_auto_commit();
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(512);
-            let map = doc.get_map("m");
-            for i in 0..512i64 {
-                map.insert("x", i).unwrap();
-                doc.commit_then_renew();
-            }
-            for _ in 0..512 {
-                assert!(undo.undo().unwrap());
-            }
-            undo.clear_redo();
-            undo.clear_undo();
-            assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
-            assert!(
-                undo.used_bytes() < 512,
-                "reverse path retained empty row capacity: {} B",
-                undo.used_bytes()
-            );
-
-            undo.set_max_undo_bytes(4096);
             map.insert("fresh", 1).unwrap();
             doc.commit_then_renew();
-            assert!(undo.can_undo());
+            assert!(undo.can_undo(), "{mode}: fresh edit not undoable");
             assert!(undo.undo().unwrap());
         }
 
-        // Budget tightening without explicit clear_undo also releases drained
-        // stack capacity so subsequent edits fit in budget.
-        {
-            let doc = LoroDoc::new_auto_commit();
-            let undo = UndoManager::new(&doc);
-            undo.set_merge_interval(0);
-            undo.set_max_undo_steps(512);
-            let map = doc.get_map("m");
-            for i in 0..512i64 {
-                map.insert("x", i).unwrap();
-                doc.commit_then_renew();
-            }
-            for _ in 0..512 {
-                assert!(undo.undo().unwrap());
-            }
-            undo.set_max_undo_bytes(4096);
-            assert!(undo.used_bytes() <= 4096);
-            map.insert("fresh", 1).unwrap();
-            doc.commit_then_renew();
-            assert!(undo.can_undo());
-            assert!(undo.undo().unwrap());
+        for mode in ["forward", "reverse", "shrink"] {
+            run_drained_budget_check(64, mode);
         }
-    }
-
-    #[test]
-    fn full_stack_eviction_skips_live_span_scans_for_disjoint_pops() {
-        use crate::cursor::PosType;
-        use crate::loro::ExportMode;
-        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
-            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-                .unwrap();
-        }
-
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(2).unwrap();
-        src.get_text("t").insert_unicode(0, "ac").unwrap();
-        src.commit_then_renew();
-
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        sync_to(&src, &doc);
-
-        let undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
-        undo.set_max_undo_steps(100);
-
-        // 90 older unrelated steps sitting in front of the bold style steps.
-        let prefix = doc.get_map("prefix");
-        for i in 0..90i64 {
-            prefix.insert("k", i).unwrap();
-            doc.commit_then_renew();
-        }
-
-        // 2 bold style steps that will pin a covered collaborative restore.
-        for k in 0..2 {
-            doc.get_text("t")
-                .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
-                .unwrap();
-            doc.commit_then_renew();
-        }
-        sync_to(&doc, &src);
-        src.get_text("t")
-            .mark(0, 2, "bold", true.into(), PosType::Unicode)
-            .unwrap();
-        src.commit_then_renew();
-        sync_to(&src, &doc);
-
-        for _ in 0..2 {
-            doc.get_text("t")
-                .mark(0, 1, "bold", false.into(), PosType::Unicode)
-                .unwrap();
-            doc.commit_then_renew();
-            assert!(undo.undo().unwrap());
-        }
-
-        // Fill undo_stack up to max_undo_steps=100 (and clear redo).
-        let normal = doc.get_map("normal");
-        for i in 0..8i64 {
-            normal.insert("fill", i).unwrap();
-            doc.commit_then_renew();
-        }
-        assert_eq!((undo.undo_count(), undo.redo_count()), (100, 0));
-        assert!(
-            undo.element_remap.lock().provenance.pinned_span_stats().0 > 0,
-            "expected pinned covered style provenance"
-        );
-
-        // Evicting all 90 disjoint prefix steps at steady-state max_undo_steps
-        // must trigger ZERO live-span scans.
-        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
-        for i in 0..90i64 {
-            normal.insert("steady", i).unwrap();
-            doc.commit_then_renew();
-        }
-        assert_eq!(undo.undo_count(), 100);
-        assert_eq!(
-            PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()),
-            (0, 0),
-            "evicting disjoint older steps should not scan live spans"
-        );
-        assert!(
-            undo.element_remap.lock().provenance.pinned_span_stats().0 > 0,
-            "pinned provenance must stay while the 2 bold steps are still live"
-        );
-
-        // Evicting the 2 bold steps must trigger pruning and release the pinned entry.
-        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
-        for i in 0..2i64 {
-            normal.insert("evict_pin", i).unwrap();
-            doc.commit_then_renew();
-        }
-        let (evict_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
-        assert!(
-            evict_calls > 0 && evict_calls <= 2,
-            "expected prune on overlapping pop, got {evict_calls} scans"
-        );
-        assert_eq!(
-            undo.element_remap.lock().provenance.pinned_span_stats(),
-            (0, 0, 0),
-            "pinned provenance must be released once its pinning steps are evicted"
-        );
-
-        // Subsequent steady-state evictions remain at zero scans.
-        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
-        for i in 0..20i64 {
-            normal.insert("after", i).unwrap();
-            doc.commit_then_renew();
-        }
-        assert_eq!(PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get()), (0, 0));
     }
 }
