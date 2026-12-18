@@ -953,6 +953,7 @@ impl State {
         match self {
             State::TreeState(s) => s.reclaim_auxiliary_caches(),
             State::RichtextState(s) => s.reclaim_auxiliary_caches(),
+            State::MovableListState(s) => s.reclaim_auxiliary_caches(),
             _ => {}
         }
     }
@@ -2305,6 +2306,7 @@ impl DocState {
             self.config.clone(),
             self.peer.clone(),
         );
+        self.arena.clear_parent_resolver();
         self.in_txn = false;
         self.local_rollback_stack.clear();
         self.changed_idx_in_txn.clear();
@@ -3517,6 +3519,7 @@ impl DocState {
                 &cache.indices,
             ));
         }
+        self.dead_containers_cache.clear();
         freed
     }
 

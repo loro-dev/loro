@@ -4546,7 +4546,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const childId = this.#childIdForOperation(operation, preferredChild.kind());
       preferredChild._attach(this, childId, container);
       this.#containers.set(preferredChild.id, preferredChild);
-      this.#dirtySnapshotContainers.add(preferredChild.id);
+      if (this.#deferredSnapshotState !== undefined) {
+        this.#dirtySnapshotContainers.add(preferredChild.id);
+      }
     }
     if (!appendToTrailingListInsert(pending.operations, operation)) {
       pending.operations.push(operation);
@@ -4578,7 +4580,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       true,
       this.#hasEventSubscribers() ? pending : undefined,
     );
-    this.#dirtySnapshotContainers.add(container.id);
+    if (this.#deferredSnapshotState !== undefined) {
+      this.#dirtySnapshotContainers.add(container.id);
+    }
     finishEvent?.();
     return operation;
   }
@@ -5563,7 +5567,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           false,
           recording,
         );
-        if (only === undefined) this.#dirtySnapshotContainers.add(container.id);
+        if (only === undefined && this.#deferredSnapshotState !== undefined) {
+          this.#dirtySnapshotContainers.add(container.id);
+        }
         finishEvent?.();
       }
       causalVersion.set(
@@ -6502,7 +6508,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     this.#journalSnapshotSequence(key);
     this.#snapshotSequences.set(key, { ...entry, applied });
-    this.#dirtySnapshotContainers.add(key);
+    if (this.#deferredSnapshotState !== undefined) {
+      this.#dirtySnapshotContainers.add(key);
+    }
   }
 
   /**

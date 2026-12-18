@@ -359,3 +359,19 @@ test("TemporaryStorage ignores duplicate release and pool free() is idempotent",
   assert.equal(pool.active, 0);
   assert.throws(() => doc.toJSON(), /Closed/);
 });
+
+test("TemporaryStorage truncates trailing free blocks across growing size classes", (t) => {
+  const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const r1 = storage.put(new Uint8Array(1024));
+  const r2 = storage.put(new Uint8Array(8192));
+  const r3 = storage.put(new Uint8Array(32768));
+  assert.ok(storage.stats.fileBytes >= 32768);
+  storage.release(r2);
+  storage.release(r3);
+  // Releasing r3 coalesces with r2 at the tail and truncates back to r1's end.
+  assert.equal(storage.stats.fileBytes, r1.off + r1.block);
+  storage.release(r1);
+  assert.equal(storage.stats.fileBytes, 0);
+});

@@ -444,8 +444,8 @@ impl SharedArena {
                         root_c_idx: containers.root_c_idx.clone(),
                         top_level_root_c_idx: containers.top_level_root_c_idx.clone(),
                         top_level_roots_by_name: containers.top_level_roots_by_name.clone(),
-                        parent_resolver: containers.parent_resolver.clone(),
-                        // It reads the source document's op log.
+                        // Both resolvers read the source document's stores.
+                        parent_resolver: None,
                         creator_resolver: None,
                     }
                 }),
@@ -1053,6 +1053,15 @@ impl SharedArena {
     {
         self.containers_write().parent_resolver =
             resolver.map(|f| Arc::new(f) as Arc<ParentResolver>);
+    }
+
+    pub(crate) fn clear_parent_resolver(&self) {
+        self.containers_write().parent_resolver = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_parent_resolver(&self) -> bool {
+        self.inner.containers.read().parent_resolver.is_some()
     }
 
     /// Register the op log's [`CreatorResolver`]. See `creator_resolver` in `ArenaContainers`.

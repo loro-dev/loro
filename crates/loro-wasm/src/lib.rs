@@ -2046,9 +2046,11 @@ impl LoroDoc {
         );
         drop(sub_state);
 
-        let root_sub_for_unsub = Arc::clone(&self.root_event_sub);
+        let root_sub_for_unsub = Arc::downgrade(&self.root_event_sub);
         subscription_to_js_function_callback_with_cleanup(sub, move || {
-            clear_empty_root_sub(&root_sub_for_unsub);
+            if let Some(root_sub) = root_sub_for_unsub.upgrade() {
+                clear_empty_root_sub(&root_sub);
+            }
         })
     }
 
@@ -2497,6 +2499,8 @@ impl Drop for LoroDoc {
     fn drop(&mut self) {
         self.doc.commit_then_renew();
         callPendingEvents();
+        let removed = self.root_event_sub.lock().unwrap().take();
+        drop(removed);
     }
 }
 
@@ -3856,9 +3860,14 @@ impl UndoManager {
                 let drop_handler_clone = drop_handler.clone();
                 let undo_inner = undo_inner.clone();
                 let on_push = on_push.clone();
-                let closure = Closure::wrap(Box::new(move || {
+                let closure = Closure::once(move || {
+                    // Break the self-referential Rc cycle immediately while keeping the
+                    // Closure alive for this call and releasing the RefMut before dropping
+                    // the last Rc (avoiding both leaks on throw and RefMut use-after-free).
+                    let _self_closure = drop_handler_clone.borrow_mut().take();
+                    drop(drop_handler_clone);
+
                     let Some(manager_arc) = undo_inner.upgrade() else {
-                        drop_handler_clone.borrow_mut().take();
                         return;
                     };
                     let r = if let Some(e) = js_event.clone() {
@@ -3886,10 +3895,18 @@ impl UndoManager {
                                         undo_item_meta.value = value.into();
                                     }
                                     if let Ok(cursors) = crate::js_get_prop(&obj, "cursors") {
-                                        let cursors: js_sys::Array = cursors.into();
-                                        for cursor in cursors.iter() {
-                                            let cursor = js_to_cursor(cursor).unwrap_throw();
-                                            undo_item_meta.add_cursor(&cursor.pos);
+                                        if !cursors.is_undefined() && !cursors.is_null() {
+                                            if let Ok(cursors) = cursors.dyn_into::<js_sys::Array>()
+                                            {
+                                                for cursor in cursors.iter() {
+                                                    match js_to_cursor(cursor) {
+                                                        Ok(cursor) => {
+                                                            undo_item_meta.add_cursor(&cursor.pos)
+                                                        }
+                                                        Err(e) => throw_error_after_micro_task(e),
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3906,9 +3923,7 @@ impl UndoManager {
                             }
                         }
                     }
-
-                    drop_handler_clone.borrow_mut().take();
-                }) as Box<dyn FnMut()>);
+                });
                 let observer = observer::Observer::new(
                     closure.as_ref().unchecked_ref::<js_sys::Function>().clone(),
                 );

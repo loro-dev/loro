@@ -151,6 +151,95 @@ const REGULAR_CONTAINER_VALUE_ARG_ERROR: &str =
 
 mod text_update;
 
+fn check_detached_cycle(parent_ptr: Option<usize>, child: &Handler) -> LoroResult<()> {
+    let Some(target_ptr) = parent_ptr else {
+        return Ok(());
+    };
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![child.clone()];
+    while let Some(h) = stack.pop() {
+        match h {
+            Handler::Map(m) => {
+                if let MaybeDetached::Detached(d) = &m.inner {
+                    let ptr = Arc::as_ptr(d) as usize;
+                    if ptr == target_ptr {
+                        return Err(LoroError::ArgErr(
+                            "Cannot insert a detached container into itself or its descendant"
+                                .into(),
+                        ));
+                    }
+                    if visited.insert(ptr) {
+                        let guard = d.lock();
+                        for v in guard.value.values() {
+                            if let ValueOrHandler::Handler(ch) = v {
+                                stack.push(ch.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Handler::List(l) => {
+                if let MaybeDetached::Detached(d) = &l.inner {
+                    let ptr = Arc::as_ptr(d) as usize;
+                    if ptr == target_ptr {
+                        return Err(LoroError::ArgErr(
+                            "Cannot insert a detached container into itself or its descendant"
+                                .into(),
+                        ));
+                    }
+                    if visited.insert(ptr) {
+                        let guard = d.lock();
+                        for v in guard.value.iter() {
+                            if let ValueOrHandler::Handler(ch) = v {
+                                stack.push(ch.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Handler::MovableList(l) => {
+                if let MaybeDetached::Detached(d) = &l.inner {
+                    let ptr = Arc::as_ptr(d) as usize;
+                    if ptr == target_ptr {
+                        return Err(LoroError::ArgErr(
+                            "Cannot insert a detached container into itself or its descendant"
+                                .into(),
+                        ));
+                    }
+                    if visited.insert(ptr) {
+                        let guard = d.lock();
+                        for v in guard.value.iter() {
+                            if let ValueOrHandler::Handler(ch) = v {
+                                stack.push(ch.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Handler::Tree(t) => {
+                if let MaybeDetached::Detached(d) = &t.inner {
+                    let ptr = Arc::as_ptr(d) as usize;
+                    if ptr == target_ptr {
+                        return Err(LoroError::ArgErr(
+                            "Cannot insert a detached container into itself or its descendant"
+                                .into(),
+                        ));
+                    }
+                    if visited.insert(ptr) {
+                        for meta in t.detached_meta_maps() {
+                            stack.push(Handler::Map(meta));
+                        }
+                    }
+                }
+            }
+            Handler::Text(_) | Handler::Unknown(_) => {}
+            #[cfg(feature = "counter")]
+            Handler::Counter(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn ensure_no_regular_container_value(value: &LoroValue) -> LoroResult<()> {
     // Fast path: scalar values can never transitively hold a container, so we
     // skip the heap allocation + traversal below. This is the common case on
@@ -516,6 +605,13 @@ impl<T> Clone for MaybeDetached<T> {
 impl<T> MaybeDetached<T> {
     fn new_detached(v: T) -> Self {
         MaybeDetached::Detached(Arc::new(Mutex::new(DetachedInner::new(v))))
+    }
+
+    fn detached_arc_ptr(&self) -> Option<usize> {
+        match self {
+            MaybeDetached::Detached(a) => Some(Arc::as_ptr(a) as usize),
+            MaybeDetached::Attached(_) => None,
+        }
     }
 
     fn is_attached(&self) -> bool {
@@ -2919,13 +3015,15 @@ macro_rules! impl_list_handler_common {
         }
 
         pub fn insert_container<H: HandlerTrait>(&self, pos: usize, child: H) -> LoroResult<H> {
+            let child_handler = child.to_handler();
+            check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
             self.inner.edit_with_txn_arg(
                 child,
                 |list, child| {
                     if pos > list.len() {
                         return Err(out_of_bound(pos, list.len()));
                     }
-                    list.insert(pos, ValueOrHandler::Handler(child.to_handler()));
+                    list.insert(pos, ValueOrHandler::Handler(child_handler));
                     Ok(child)
                 },
                 |txn, child| self.insert_container_with_txn(txn, pos, child),
@@ -3435,6 +3533,8 @@ impl MovableListHandler {
     }
 
     pub fn set_container<H: HandlerTrait>(&self, pos: usize, child: H) -> LoroResult<H> {
+        let child_handler = child.to_handler();
+        check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
         self.inner.edit_with_txn_arg(
             child,
             |list, child| {
@@ -3442,7 +3542,7 @@ impl MovableListHandler {
                 if pos >= len {
                     return Err(out_of_bound(pos, len));
                 }
-                list[pos] = ValueOrHandler::Handler(child.to_handler());
+                list[pos] = ValueOrHandler::Handler(child_handler);
                 Ok(child)
             },
             |txn, child| self.set_container_with_txn(txn, pos, child),
@@ -3715,10 +3815,12 @@ impl MapHandler {
     }
 
     pub fn insert_container<T: HandlerTrait>(&self, key: &str, handler: T) -> LoroResult<T> {
+        let child_handler = handler.to_handler();
+        check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
         self.inner.edit_with_txn_arg(
             handler,
             |map, handler| {
-                map.insert(key.into(), ValueOrHandler::Handler(handler.to_handler()));
+                map.insert(key.into(), ValueOrHandler::Handler(child_handler));
                 Ok(handler)
             },
             |txn, handler| self.insert_container_with_txn(txn, key, handler),

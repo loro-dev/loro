@@ -167,6 +167,10 @@ delegate_wasm!(EphemeralStoreWasm {
     /// If the state is empty.
     fn isEmpty(&self) -> bool => self.inner.get_all_states().is_empty();
 
+    /// Returns true if any entries exist internally, including deletion tombstones
+    /// that still need periodic expiration cleanup.
+    fn hasEntries(&self) -> bool => self.inner.has_entries();
+
     fn keys(&self) -> Vec<String> => self.inner.keys();
 });
 

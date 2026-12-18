@@ -170,4 +170,31 @@ describe("EphemeralStore", () => {
         expect(callTimes).toBe(4);
         expect(store.getAllStates()).toEqual({ "a": 2, "b": 2, "c": 3 });
     });
+
+    it("expires deletion tombstones and frees on destroy", async () => {
+        const store = new EphemeralStore(20);
+        store.set("k", "v");
+        expect(store.inner.hasEntries()).toBe(true);
+
+        // Deleting the last live key leaves a tombstone; timer must keep running until it expires.
+        store.delete("k");
+        expect(store.getAllStates()).toEqual({});
+        expect(store.inner.hasEntries()).toBe(true);
+
+        await new Promise((r) => setTimeout(r, 60));
+        expect(store.inner.hasEntries()).toBe(false);
+
+        // Deleting directly on an empty store also starts cleanup and expires the tombstone.
+        store.delete("ghost");
+        expect(store.inner.hasEntries()).toBe(true);
+        await new Promise((r) => setTimeout(r, 60));
+        expect(store.inner.hasEntries()).toBe(false);
+
+        // destroy() frees inner WASM memory and is idempotent.
+        store.subscribe(() => {
+            store.getAllStates();
+        });
+        store.destroy();
+        store.destroy();
+    });
 });

@@ -470,7 +470,17 @@ impl PackedText {
                 _ => None,
             });
             if !self.sources.can_fit(ids) {
-                return false;
+                self.compact_sources();
+                let ids = richtext.iter().filter_map(|e| match e {
+                    loro_delta::DeltaItem::Replace {
+                        value: RichtextStateChunk::Text(t),
+                        ..
+                    } if t.unicode_len() > 0 => Some(t.id_full()),
+                    _ => None,
+                });
+                if !self.sources.can_fit(ids) {
+                    return false;
+                }
             }
         }
 
@@ -517,8 +527,15 @@ impl PackedText {
 
     pub fn insert(&mut self, mut pos: usize, mut s: &str, mut n: usize, id: IdFull) -> bool {
         assert!(pos <= self.len(PosType::Entity));
-        let Some(source) = self.sources.get(id) else {
-            return false;
+        let source = match self.sources.get(id) {
+            Some(source) => source,
+            None => {
+                self.compact_sources();
+                let Some(source) = self.sources.get(id) else {
+                    return false;
+                };
+                source
+            }
         };
         let mut counter = id.counter;
         while n > 0 {
@@ -562,6 +579,50 @@ impl PackedText {
             });
             self.cache = live.then_some((c.leaf, pos - c.offset));
         }
+        if self.tree.is_empty() {
+            self.sources = Sources::default();
+        }
+    }
+
+    pub(crate) fn compact_sources(&mut self) {
+        if self.tree.is_empty() {
+            self.sources = Sources::default();
+            return;
+        }
+        if self.sources.sources.len() <= 64 {
+            return;
+        }
+        let mut remap = vec![u16::MAX; self.sources.sources.len()];
+        let mut new_sources = Sources::default();
+        for page in self.tree.iter() {
+            for run in &page.runs {
+                let old_idx = run.source as usize;
+                if remap[old_idx] == u16::MAX {
+                    let key = self.sources.sources[old_idx];
+                    let new_idx = new_sources.sources.len() as u16;
+                    new_sources.sources.push(key);
+                    new_sources.index.insert(key, new_idx);
+                    remap[old_idx] = new_idx;
+                }
+            }
+        }
+        if new_sources.sources.len() == self.sources.sources.len() {
+            return;
+        }
+        let mut cursor = self
+            .tree
+            .first_leaf()
+            .map(|leaf| Cursor { leaf, offset: 0 });
+        while let Some(c) = cursor {
+            let next = self.tree.next_elem(c);
+            if let Some(page) = self.tree.get_elem_mut(c.leaf) {
+                for run in &mut page.runs {
+                    run.source = remap[run.source as usize];
+                }
+            }
+            cursor = next;
+        }
+        self.sources = new_sources;
     }
     /// Walk runs covering entity range `[from, to)` in page order, maintaining
     /// a running byte/utf16 offset per page so non-ASCII pages stay O(page_bytes).
@@ -1145,17 +1206,32 @@ mod tests {
     }
 
     #[test]
-    fn source_exhaustion_does_not_drop_an_insertion_or_modify_the_tree() {
+    fn source_exhaustion_compacts_dead_sources_and_handles_full_live_table() {
         let mut tree = PackedText::default();
         let initial = IdFull::new(7, 11, 19);
         assert!(tree.insert(0, "x", 1, initial));
-        // Fill only the dense ID array, no need for 65535 distinct map entries.
+        // Dead entries in `sources` are reclaimed on overflow instead of forcing upgrade to Rich.
         tree.sources
             .sources
             .resize(usize::from(u16::MAX) + 1, (5, 0));
-        assert!(!tree.insert(0, "z", 1, IdFull::new(9, 1, 2)));
-        verify(&tree, &[('x', initial)]);
-        assert!(tree.insert(1, "y", 1, initial.inc(1)));
-        assert_eq!(tree.plain_string(), "xy");
+        assert!(tree.insert(1, "z", 1, IdFull::new(9, 1, 2)));
+        assert_eq!(tree.sources.sources.len(), 2);
+        verify(&tree, &[('x', initial), ('z', IdFull::new(9, 1, 2))]);
+
+        // Clearing the tree resets `sources` completely.
+        tree.delete(0, 2);
+        assert_eq!(tree.sources.sources.len(), 0);
+        assert!(tree.insert(0, "y", 1, initial.inc(1)));
+        assert_eq!(tree.plain_string(), "y");
+
+        // When all 65,536 source slots are genuinely referenced by live runs,
+        // inserting a 65,537th distinct source returns false without modifying the tree.
+        let mut full = PackedText::default();
+        for i in 0..=u16::MAX as u64 {
+            assert!(full.insert(i as usize, "a", 1, IdFull::new(i + 1, 0, 0)));
+        }
+        let len_before = full.len(PosType::Entity);
+        assert!(!full.insert(0, "z", 1, IdFull::new(u64::MAX, 0, 0)));
+        assert_eq!(full.len(PosType::Entity), len_before);
     }
 }

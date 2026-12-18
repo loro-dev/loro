@@ -360,7 +360,33 @@ mod inner {
 
         pub fn remove_elem_by_id(&mut self, elem_id: &CompactIdLp) {
             self.rec_elem(*elem_id);
+            let child_to_remove = self.elements.get(elem_id).and_then(|elem| {
+                let LoroValue::Container(c) = &elem.value else {
+                    return None;
+                };
+                (self.child_container_to_elem.get(c) == Some(elem_id)).then(|| c.clone())
+            });
+            if let Some(c) = child_to_remove {
+                self.rec_child(&c);
+                self.child_container_to_elem.remove(&c);
+            }
             self.elements.remove(elem_id);
+        }
+
+        pub(crate) fn reclaim_auxiliary_caches(&mut self) {
+            if self.elements.capacity() > 64 && self.elements.len() * 4 < self.elements.capacity() {
+                self.elements.shrink_to_fit();
+            }
+            if self.id_to_list_leaf.capacity() > 64
+                && self.id_to_list_leaf.len() * 4 < self.id_to_list_leaf.capacity()
+            {
+                self.id_to_list_leaf.shrink_to_fit();
+            }
+            if self.child_container_to_elem.capacity() > 64
+                && self.child_container_to_elem.len() * 4 < self.child_container_to_elem.capacity()
+            {
+                self.child_container_to_elem.shrink_to_fit();
+            }
         }
 
         pub(crate) fn estimated_heap_bytes(&self) -> usize {
@@ -613,6 +639,23 @@ mod inner {
                 if let Some(elem_id) = &item.pointed_by {
                     let elem = self.elements.get(elem_id).unwrap();
                     on_elem_id(*elem_id, elem);
+                    let child_to_remove = match &elem.value {
+                        LoroValue::Container(c)
+                            if self.child_container_to_elem.get(c) == Some(elem_id) =>
+                        {
+                            Some(c.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = child_to_remove {
+                        if let Some(undo) = &mut self.undo.0 {
+                            undo.push(Step::ChildMap {
+                                container: c.clone(),
+                                old: self.child_container_to_elem.get(&c).copied(),
+                            });
+                        }
+                        self.child_container_to_elem.remove(&c);
+                    }
                     self.elements.remove(elem_id);
                 }
             }
@@ -878,6 +921,15 @@ impl MovableListState {
     #[inline]
     pub(crate) fn elements(&self) -> &FxHashMap<CompactIdLp, Element> {
         self.inner.elements()
+    }
+
+    pub(crate) fn reclaim_auxiliary_caches(&mut self) {
+        self.inner.reclaim_auxiliary_caches();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_container_to_elem_len_for_test(&self) -> usize {
+        self.inner.child_container_to_elem().len()
     }
 
     /// Return whether the list item is activated by this change.

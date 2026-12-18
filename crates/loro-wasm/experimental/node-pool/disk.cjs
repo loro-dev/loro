@@ -23,7 +23,17 @@ class TemporaryStorage {
     try {
       fs.unlinkSync(p);
     } catch (err) {
-      fs.closeSync(this.fd);
+      try {
+        fs.closeSync(this.fd);
+      } catch {
+        // Ignore secondary close failure.
+      }
+      this.fd = null;
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // Ignore if file was already removed.
+      }
       throw err;
     }
     files.register(this, this.fd, this);
@@ -57,7 +67,15 @@ class TemporaryStorage {
         i += n;
       }
     } catch (e) {
-      if (reuse !== undefined) this._returnBlock(off, block);
+      if (reuse !== undefined) {
+        this._returnBlock(off, block);
+      } else {
+        try {
+          fs.ftruncateSync(this.fd, this._end);
+        } catch {
+          // Best-effort cleanup of partial trailing write.
+        }
+      }
       throw e;
     }
     this._end = Math.max(this._end, off + block);
@@ -85,10 +103,40 @@ class TemporaryStorage {
     if (list) list.push(off);
     else this._free.set(block, [off]);
   }
+  _trimEnd() {
+    let trimmed = false;
+    while (this._end > 0) {
+      let matched = false;
+      for (const [block, list] of this._free) {
+        const targetOff = this._end - block;
+        const idx = list.indexOf(targetOff);
+        if (idx !== -1) {
+          list.splice(idx, 1);
+          if (list.length === 0) this._free.delete(block);
+          this._end = targetOff;
+          matched = true;
+          trimmed = true;
+          break;
+        }
+      }
+      if (!matched) break;
+    }
+    if (trimmed) {
+      try {
+        fs.ftruncateSync(this.fd, this._end);
+        this.stats.fileBytes = this._end;
+      } catch {
+        // Best-effort truncation; blocks remain tracked as free via _end.
+      }
+    }
+  }
   release(record) {
     if (this.fd === null || !record || this._released.has(record)) return;
     this._released.add(record);
     this._returnBlock(record.off, record.block);
+    if (record.off + record.block === this._end) {
+      this._trimEnd();
+    }
   }
   close() {
     if (this.fd === null) return;

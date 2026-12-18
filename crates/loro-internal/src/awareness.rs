@@ -156,13 +156,16 @@ impl Awareness {
         let now = get_sys_timestamp() as Timestamp;
         let mut removed = Vec::new();
         self.peers.retain(|id, v| {
-            if now - v.timestamp > self.timeout {
+            if now.saturating_sub(v.timestamp) > self.timeout {
                 removed.push(*id);
                 false
             } else {
                 true
             }
         });
+        if self.peers.capacity() > 64 && self.peers.len() * 4 < self.peers.capacity() {
+            self.peers.shrink_to_fit();
+        }
 
         removed
     }
@@ -373,7 +376,7 @@ impl EphemeralStore {
             timestamp,
         } in peers_info
         {
-            if now - timestamp > timeout {
+            if now.saturating_sub(timestamp) > timeout {
                 continue;
             }
 
@@ -442,7 +445,7 @@ impl EphemeralStore {
         let mut removed = Vec::new();
         let mut states = self.inner.states.lock();
         states.retain(|key, state| {
-            if now - state.timestamp > timeout {
+            if now.saturating_sub(state.timestamp) > timeout {
                 if state.state.is_some() {
                     removed.push(key.clone());
                 }
@@ -451,6 +454,9 @@ impl EphemeralStore {
                 true
             }
         });
+        if states.capacity() > 64 && states.len() * 4 < states.capacity() {
+            states.shrink_to_fit();
+        }
         drop(states);
         if !self.inner.subscribers.inner().is_empty() {
             self.inner.subscribers.emit(
@@ -471,6 +477,12 @@ impl EphemeralStore {
             .iter()
             .filter_map(|(k, v)| v.state.as_ref().map(|s| (k.clone(), s.clone())))
             .collect()
+    }
+
+    /// Returns `true` if there are any stored entries, including deletion tombstones
+    /// waiting to expire.
+    pub fn has_entries(&self) -> bool {
+        !self.inner.states.lock().is_empty()
     }
 
     pub fn keys(&self) -> Vec<String> {

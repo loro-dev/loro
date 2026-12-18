@@ -48,7 +48,9 @@ export class AwarenessWasm<T extends Value = Value> {
     this.#timeout = assertTimeout(timeout);
   }
 
-  free(): void {}
+  free(): void {
+    this.#states.clear();
+  }
 
   encode(peers: readonly PeerIdInput[]): Uint8Array {
     const now = Date.now();
@@ -267,6 +269,11 @@ class ListenerQueue<T> {
     return () => this.#listeners.delete(listener);
   }
 
+  clear(): void {
+    this.#listeners.clear();
+    this.#pending.length = 0;
+  }
+
   emit(value: T): void {
     if (this.#emitting) {
       this.#pending.push(value);
@@ -301,7 +308,11 @@ export class EphemeralStoreWasm<T extends Value = Value> {
     this.#timeout = assertTimeout(timeout);
   }
 
-  free(): void {}
+  free(): void {
+    this.#events.clear();
+    this.#localUpdates.clear();
+    this.#states.clear();
+  }
 
   set(key: string, value: T): void {
     this.setLocal(key, valueToEncoded(value));
@@ -435,6 +446,7 @@ export class EphemeralStore<T extends Record<string, Value> = Record<string, Val
 
   delete<K extends keyof T>(key: K): void {
     this.inner.delete(key as string);
+    this.startTimerIfNotEmpty();
   }
 
   get<K extends keyof T>(key: K): T[K] | undefined {
@@ -460,6 +472,11 @@ export class EphemeralStore<T extends Record<string, Value> = Record<string, Val
   destroy(): void {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     this.#timer = undefined;
+    this.inner.free();
+  }
+
+  free(): void {
+    this.destroy();
   }
 
   subscribe(listener: EphemeralListener): () => void {

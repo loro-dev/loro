@@ -1925,22 +1925,18 @@ impl Stack {
     pub fn clear(&mut self) {
         if self.size == 0
             && self.stack.len() == 1
+            && self.stack.capacity() <= 4
             && self.stack[0].0.is_empty()
+            && self.stack[0].0.capacity() == 0
             && self.stack[0].1.lock().cid_to_events.is_empty()
+            && self.missed.capacity() == 0
             && self.relevant_cids.is_zero_capacity()
         {
             return;
         }
-        self.missed.clear();
+        self.missed = Vec::new();
         self.relevant_cids.clear();
-        self.stack.truncate(1);
-        if let Some((items, diff)) = self.stack.front_mut() {
-            items.clear();
-            diff.lock().clear();
-        } else {
-            self.stack
-                .push_back((VecDeque::new(), Arc::new(Mutex::new(Default::default()))));
-        }
+        self.stack = VecDeque::from([(VecDeque::new(), Arc::new(Mutex::new(Default::default())))]);
         self.size = 0;
         if self.cached_bytes.is_some() {
             self.cached_bytes = Some(self.recompute_estimated_bytes());
@@ -1974,8 +1970,19 @@ impl Stack {
     }
 
     /// Returns the change to this stack's byte estimate without walking retained items.
-    fn pop_front_row(stack: &mut VecDeque<StackRow>, account: bool, freed: &mut usize) {
+    fn pop_front_row(
+        stack: &mut VecDeque<StackRow>,
+        missed: &mut Vec<(Arc<Mutex<DiffBatch>>, Frontiers, Frontiers)>,
+        account: bool,
+        freed: &mut usize,
+    ) {
         let (items, diff) = stack.pop_front().unwrap();
+        if !missed.is_empty() {
+            missed.retain(|(row, _, _)| !Arc::ptr_eq(row, &diff));
+            if missed.is_empty() && missed.capacity() > 16 {
+                *missed = Vec::new();
+            }
+        }
         if account {
             *freed = freed
                 .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
@@ -1994,7 +2001,7 @@ impl Stack {
             .front()
             .is_some_and(|(items, _)| items.is_empty())
         {
-            Self::pop_front_row(&mut self.stack, account, &mut freed);
+            Self::pop_front_row(&mut self.stack, &mut self.missed, account, &mut freed);
         }
         self.size -= 1;
         let item = {
@@ -2004,7 +2011,7 @@ impl Stack {
                 freed = freed.saturating_add(item.estimated_bytes());
             }
             if first.0.is_empty() {
-                Self::pop_front_row(&mut self.stack, account, &mut freed);
+                Self::pop_front_row(&mut self.stack, &mut self.missed, account, &mut freed);
             }
             item
         };
@@ -2633,8 +2640,10 @@ impl UndoManager {
         let remap_containers = Arc::new(Mutex::new(FxHashMap::default()));
         let remap_containers_local = remap_containers.clone();
         let remap_containers_clone = remap_containers.clone();
+        let remap_containers_peer = remap_containers.clone();
         let element_remap = Arc::new(Mutex::new(movable_list::ElementRemap::default()));
         let element_remap_clone = element_remap.clone();
+        let element_remap_peer = element_remap.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
@@ -2677,8 +2686,11 @@ impl UndoManager {
                         // next_counter must advance so the next recorded item
                         // does not fold these edits into its span.
                         let mut inner = lock.borrow_mut();
-                        let remap = remap_containers_local.lock();
-                        inner.compose_remote_event(event.event_meta, &remap);
+                        {
+                            let remap = remap_containers_local.lock();
+                            inner.compose_remote_event(event.event_meta, &remap);
+                        }
+                        inner.shrink_to_fit();
                         inner.next_counter = id.counter + 1;
                     } else {
                         UndoManagerInner::record_checkpoint(&lock, id.counter + 1, Some(event));
@@ -2691,23 +2703,33 @@ impl UndoManager {
                 // follows a remap only while its original is dead
                 // (`undo::remap`).
                 let state_after = state_after_event(&doc_weak, event.event_meta);
-                let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
-                let mut inner = lock.borrow_mut();
-                inner.observe(&event.event_meta.state_from, state_after, |seen, from| {
-                    missed_changes(&doc_weak, seen, from)
-                });
+                let should_clear_remaps = {
+                    let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
+                    let mut inner = lock.borrow_mut();
+                    inner.observe(&event.event_meta.state_from, state_after, |seen, from| {
+                        missed_changes(&doc_weak, seen, from)
+                    });
 
-                {
-                    let remap = remap_containers_clone.lock();
-                    let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
+                    {
+                        let remap = remap_containers_clone.lock();
+                        let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
 
-                    inner.compose_remote_event(event.event_meta, &remap);
+                        inner.compose_remote_event(event.event_meta, &remap);
 
-                    // If the import is not disjoint, we end the active group
-                    // all subsequent changes will be new undo items
-                    if !is_import_disjoint {
-                        inner.group = None;
+                        // If the import is not disjoint, we end the active group
+                        // all subsequent changes will be new undo items
+                        if !is_import_disjoint {
+                            inner.group = None;
+                        }
                     }
+                    inner.shrink_to_fit();
+                    inner.undo_stack.is_empty()
+                        && inner.redo_stack.is_empty()
+                        && inner.group.is_none()
+                };
+                if should_clear_remaps {
+                    *remap_containers_clone.lock() = FxHashMap::default();
+                    element_remap_clone.lock().clear();
                 }
             }
             EventTriggerKind::Checkout => {
@@ -2738,25 +2760,30 @@ impl UndoManager {
                 if !paused {
                     // The stacks are gone, and with them every step that
                     // could name a recreated id.
-                    remap_containers_clone.lock().clear();
+                    *remap_containers_clone.lock() = FxHashMap::default();
                     element_remap_clone.lock().clear();
                 }
             }
         }));
 
         let sub = doc.subscribe_peer_id_change(Box::new(move |id| {
-            let lock = MarkedUndoGuard::lock(&inner_clone2, &dirty2);
-            let mut inner = lock.borrow_mut();
-            inner.in_sync_with = None;
-            inner.undo_stack.clear();
-            inner.redo_stack.clear();
-            inner.next_counter = id.counter;
-            if inner.group.is_some() {
-                // The stacks were cleared, so an active group starts over from
-                // the new peer's counter, like a group started now.
-                inner.group = Some(UndoGroup::new(id.counter));
+            {
+                let lock = MarkedUndoGuard::lock(&inner_clone2, &dirty2);
+                let mut inner = lock.borrow_mut();
+                inner.in_sync_with = None;
+                inner.undo_stack.clear();
+                inner.redo_stack.clear();
+                inner.last_popped_selection = None;
+                inner.next_counter = id.counter;
+                if inner.group.is_some() {
+                    // The stacks were cleared, so an active group starts over from
+                    // the new peer's counter, like a group started now.
+                    inner.group = Some(UndoGroup::new(id.counter));
+                }
+                peer_clone2.store(id.peer, std::sync::atomic::Ordering::Relaxed);
             }
-            peer_clone2.store(id.peer, std::sync::atomic::Ordering::Relaxed);
+            *remap_containers_peer.lock() = FxHashMap::default();
+            element_remap_peer.lock().clear();
             true
         }));
 
@@ -3210,20 +3237,39 @@ impl UndoManager {
     }
 
     pub fn clear(&self) {
-        let lock = self.lock_inner();
-        let mut inner = lock.borrow_mut();
-        inner.undo_stack.clear();
-        inner.redo_stack.clear();
+        {
+            let lock = self.lock_inner();
+            let mut inner = lock.borrow_mut();
+            inner.undo_stack.clear();
+            inner.redo_stack.clear();
+            inner.last_popped_selection = None;
+        }
+        *self.container_remap.lock() = FxHashMap::default();
+        self.element_remap.lock().clear();
+    }
+
+    fn clear_remaps_if_stacks_empty(&self) {
+        let should_clear = {
+            let lock = self.lock_inner();
+            let inner = lock.borrow();
+            inner.undo_stack.is_empty() && inner.redo_stack.is_empty() && inner.group.is_none()
+        };
+        if should_clear {
+            *self.container_remap.lock() = FxHashMap::default();
+            self.element_remap.lock().clear();
+        }
     }
 
     /// Clear only the redo stack, preserving the undo stack.
     pub fn clear_redo(&self) {
         self.with_stack_mut(UndoOrRedo::Redo, Stack::clear);
+        self.clear_remaps_if_stacks_empty();
     }
 
     /// Clear only the undo stack, preserving the redo stack.
     pub fn clear_undo(&self) {
         self.with_stack_mut(UndoOrRedo::Undo, Stack::clear);
+        self.clear_remaps_if_stacks_empty();
     }
 
     /// Pause the UndoManager so that local edits and checkout events are ignored.
@@ -4119,5 +4165,80 @@ mod recorded_inverse_tests {
 
         assert_eq!(after.history_cache_bytes, before.history_cache_bytes);
         assert_eq!(after.diff_calc_bytes, before.diff_calc_bytes);
+    }
+
+    #[test]
+    fn undo_clear_and_peer_change_clear_remaps_and_shrink_stack_capacity() {
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+
+        let map = doc.get_map("m");
+        let child = map
+            .insert_container("child", crate::MapHandler::new_detached())
+            .unwrap();
+        child.insert("k", 1).unwrap();
+        doc.commit_then_renew();
+        map.delete("child").unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        assert!(
+            !undo.container_remap.lock().is_empty(),
+            "undoing deleted container should populate container_remap"
+        );
+
+        undo.clear();
+        assert!(undo.container_remap.lock().is_empty());
+        assert!(undo.element_remap.lock().is_empty());
+        assert_eq!(undo.used_bytes(), undo.lock_inner().borrow().used_bytes());
+
+        // Also test peer_id change clearing remaps.
+        let child2 = map
+            .insert_container("child2", crate::MapHandler::new_detached())
+            .unwrap();
+        child2.insert("k", 2).unwrap();
+        doc.commit_then_renew();
+        map.delete("child2").unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        assert!(!undo.container_remap.lock().is_empty());
+
+        doc.set_peer_id(2).unwrap();
+        assert!(undo.container_remap.lock().is_empty());
+        assert!(undo.element_remap.lock().is_empty());
+    }
+
+    #[test]
+    fn remote_imports_enforce_max_undo_bytes() {
+        let doc_a = LoroDoc::new_auto_commit();
+        doc_a.set_peer_id(1).unwrap();
+        let doc_b = LoroDoc::new_auto_commit();
+        doc_b.set_peer_id(2).unwrap();
+
+        let undo = UndoManager::new(&doc_a);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_bytes(2048);
+
+        let text_a = doc_a.get_text("t");
+        text_a.insert(0, "local", PosType::Unicode).unwrap();
+        doc_a.commit_then_renew();
+        assert_eq!(undo.undo_count(), 1);
+
+        // Import many large remote edits into the same text without any local commit.
+        let text_b = doc_b.get_text("t");
+        let payload = "x".repeat(512);
+        for i in 0..20 {
+            let from = doc_b.oplog_vv();
+            text_b.insert(i * 512, &payload, PosType::Unicode).unwrap();
+            doc_b.commit_then_renew();
+            let upd = doc_b.export(ExportMode::updates(&from)).unwrap();
+            doc_a.import(&upd).unwrap();
+        }
+        assert!(
+            undo.used_bytes() <= 2048,
+            "remote imports bypassed max_undo_bytes: used={}",
+            undo.used_bytes()
+        );
     }
 }

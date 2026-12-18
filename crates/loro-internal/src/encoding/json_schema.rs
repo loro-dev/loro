@@ -499,11 +499,12 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
             ));
         }
 
+        let mut text_buf = append_only_bytes::AppendOnlyBytes::new();
         for op in json_ops {
             let next_counter = validate_json_op_step(expected_counter, &op).map_err(|msg| {
                 LoroError::DecodeError(format!("invalid json op counter: {msg}").into_boxed_str())
             })?;
-            let op = decode_op(op, arena, peer_map)?;
+            let op = decode_op(op, arena, peer_map, &mut text_buf)?;
             validate_json_op_created_container_ids(id.peer, &op)?;
             ops.push(op);
             expected_counter = next_counter;
@@ -751,6 +752,7 @@ fn decode_op(
     op: json::JsonOp,
     arena: &SharedArena,
     mut peers: &Option<Vec<PeerID>>,
+    text_buf: &mut append_only_bytes::AppendOnlyBytes,
 ) -> LoroResult<Op> {
     let json::JsonOp {
         counter,
@@ -764,10 +766,13 @@ fn decode_op(
         ContainerType::Text => match content {
             JsonOpContent::Text(text) => match text {
                 json::TextOp::Insert { pos, text } => {
-                    let (slice, result) = arena.alloc_str_with_slice(&text);
+                    let start = text_buf.len();
+                    text_buf.push_str(&text);
+                    let slice = text_buf.slice(start..);
+                    let unicode_len = text.chars().count() as u32;
                     InnerContent::List(InnerListOp::InsertText {
                         slice,
-                        unicode_len: (result.end - result.start) as u32,
+                        unicode_len,
                         pos,
                     })
                 }

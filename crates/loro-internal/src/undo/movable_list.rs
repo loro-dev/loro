@@ -59,11 +59,11 @@ impl ElementRemap {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.ids.clear();
+        self.ids = FxHashMap::default();
         self.provenance = Provenance::default();
         self.position_provenance = Provenance::default();
-        self.journal.clear();
-        self.new_copies.clear();
+        self.journal = Vec::new();
+        self.new_copies = Vec::new();
     }
 
     pub(crate) fn note_copy(&mut self, original: ContainerID, copy: ContainerID) {

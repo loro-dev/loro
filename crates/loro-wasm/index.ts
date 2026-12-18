@@ -153,6 +153,7 @@ export class Awareness<T extends Value = Value> {
   private peer: PeerID;
   private timer: number | undefined;
   private timeout: number;
+  private destroyed = false;
   private listeners: Set<AwarenessListener> = new Set();
   constructor(peer: PeerID, timeout: number = 30000) {
     this.inner = new AwarenessWasm(peer, timeout);
@@ -223,6 +224,14 @@ export class Awareness<T extends Value = Value> {
     clearInterval(this.timer);
     this.timer = undefined;
     this.listeners.clear();
+    if (!this.destroyed) {
+      this.destroyed = true;
+      this.inner.free();
+    }
+  }
+
+  free() {
+    this.destroy();
   }
 
   private startTimerIfNotEmpty() {
@@ -288,6 +297,7 @@ export class EphemeralStore<
   inner: EphemeralStoreWasm;
   private timer: number | undefined;
   private timeout: number;
+  private destroyed = false;
   constructor(timeout: number = 30000) {
     this.inner = new EphemeralStoreWasm(timeout);
     this.timeout = timeout;
@@ -305,6 +315,7 @@ export class EphemeralStore<
 
   delete<K extends keyof T>(key: K) {
     this.inner.delete(key as string);
+    this.startTimerIfNotEmpty();
   }
 
   get<K extends keyof T>(key: K): T[K] | undefined {
@@ -330,6 +341,14 @@ export class EphemeralStore<
   destroy() {
     clearInterval(this.timer);
     this.timer = undefined;
+    if (!this.destroyed) {
+      this.destroyed = true;
+      this.inner.free();
+    }
+  }
+
+  free() {
+    this.destroy();
   }
 
   subscribe(listener: EphemeralListener) {
@@ -342,7 +361,7 @@ export class EphemeralStore<
 
   private startTimerIfNotEmpty() {
     startPeriodicCleanup(
-      () => this.inner.isEmpty(),
+      () => !this.inner.hasEntries(),
       () => this.timer,
       (id) => {
         this.timer = id;

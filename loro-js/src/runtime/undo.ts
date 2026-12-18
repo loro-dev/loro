@@ -248,7 +248,12 @@ export class UndoManager {
       event.origin !== undefined &&
       [...this.#excludeOriginPrefixes].some((prefix) => event.origin!.startsWith(prefix));
     if (event.by === "import" || this.#paused || excluded) {
-      for (const target of targets) this.#remoteTargets.add(target);
+      const previous = this.#undo.peek();
+      if (previous !== undefined) {
+        for (const target of targets) {
+          if (previous.targets.has(target)) this.#remoteTargets.add(target);
+        }
+      }
       return;
     }
     const spans = this.#doc.findIdSpansBetween(event.from, event.to).forward;
@@ -384,6 +389,10 @@ export class UndoManager {
         ranges.splice(0, tracked.head);
         tracked.head = 0;
       }
+    }
+    if (this.#undo.length === 0 && this.#redo.length === 0) {
+      this.#movableLists.clear();
+      this.#remoteTargets.clear();
     }
   }
 

@@ -370,10 +370,9 @@ fn repeated_snapshot_updates_allocate_only_the_new_text_and_list_values() {
         target
             .import(&source.export(ExportMode::Snapshot).unwrap())
             .unwrap();
-        assert_eq!(
-            target.oplog().lock().arena.utf16_len(),
-            text_before + i as usize + 1
-        );
+        // Snapshot updates keep decoded text in block-owned slices without growing the
+        // permanent doc-wide string arena.
+        assert_eq!(target.oplog().lock().arena.utf16_len(), text_before);
     }
     assert_eq!(target.get_deep_value(), source.get_deep_value());
 }

@@ -888,4 +888,37 @@ describe("undo", () => {
     expect(undo.redo()).toBe(true);
     expect(list.toArray()).toEqual(before);
   });
+
+  test("setOnPush handles omitted cursors without leaking or crashing", () => {
+    const doc = new LoroDoc();
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    const popped: unknown[] = [];
+    undo.setOnPush((() => ({ value: "custom-meta" })) as any);
+    undo.setOnPop((_isUndo, value) => {
+      popped.push(value.value);
+    });
+    for (let i = 0; i < 10; i++) {
+      doc.getText("text").insert(i, "a");
+      doc.commit();
+    }
+    expect(undo.undo()).toBe(true);
+    expect(popped).toEqual(["custom-meta"]);
+    undo.free();
+    doc.free();
+  });
+
+  test("doc.free cleans up self-referencing subscribe unsub closure", () => {
+    const doc = new LoroDoc();
+    let fired = 0;
+    const unsub = doc.subscribe(() => {
+      fired += 1;
+      if (fired > 10) unsub();
+    });
+    doc.getText("t").insert(0, "a");
+    doc.commit();
+    expect(fired).toBe(1);
+    doc.free();
+    // Calling unsub after doc.free() must be a safe no-op.
+    unsub();
+  });
 });
