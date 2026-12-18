@@ -410,6 +410,38 @@ impl Block {
         block
     }
 
+    /// Returns the value of the entry whose key equals `key`.
+    pub(crate) fn get_value(&self, key: &[u8]) -> Option<Bytes> {
+        match self {
+            Block::Normal(block) => {
+                let mut left = 0;
+                let mut right = block.offsets.len();
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    if block.cmp_key_at(mid, key) == std::cmp::Ordering::Less {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                if left >= block.offsets.len()
+                    || block.cmp_key_at(left, key) != std::cmp::Ordering::Equal
+                {
+                    return None;
+                }
+                let (_, _, value_range) = block.entry_parts(left);
+                Some(block.data.slice(value_range))
+            }
+            Block::Large(block) => {
+                if block.key.as_ref() == key {
+                    Some(block.value_bytes.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub(crate) fn has_empty_value(&self) -> bool {
         match self {
             Block::Large(block) => block.value_bytes.is_empty(),
