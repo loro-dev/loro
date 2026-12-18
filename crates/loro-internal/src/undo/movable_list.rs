@@ -85,12 +85,13 @@ impl ElementRemap {
         self.provenance.needs_prune() || self.position_provenance.needs_prune()
     }
 
-    pub(super) fn prune_provenance(
-        &mut self,
-        live_spans: &[(loro_common::Counter, loro_common::Counter)],
-    ) -> bool {
-        let values = self.provenance.prune(live_spans);
-        let positions = self.position_provenance.prune(live_spans);
+    pub(super) fn has_guarded_provenance_styles(&self) -> bool {
+        self.provenance.has_guarded_styles() || self.position_provenance.has_guarded_styles()
+    }
+
+    pub(super) fn prune_provenance(&mut self, live: &super::provenance::LiveHistory<'_>) -> bool {
+        let values = self.provenance.prune(live);
+        let positions = self.position_provenance.prune(live);
         values || positions
     }
 

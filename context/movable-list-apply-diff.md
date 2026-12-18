@@ -195,9 +195,12 @@ end at this peer). Each recorded restore tracks its counter span and target:
   `Provenance::recheck_text_style_coverage` queries `RichtextState::style_op_coverage`
   only for the touched `(container, style_key)` pairs: ops that still win on
   any text character stay active (preserving partial-coverage remote authors),
-  while ops that now win on zero text characters are marked superseded (with
-  `require_no_older_step = expandable` when expandable anchors still exist in
-  the tree so older steps remain sound against concurrent remote inserts).
+  while ops that now win on zero text characters are marked superseded. If an
+  expandable anchor still exists in the tree, `older_style_guard` pins the
+  covered op only while an older live step on `undo_stack`/`redo_stack` may
+  style that same `(container, style_key)` (or has unknown style keys, or while
+  `container_remap` is non-empty for that `style_key`). Unrelated Map edits,
+  plain Text inserts/deletes, and edits to other style keys do not pin it.
 - `Provenance::prune` compresses restore chains in place past intermediate ops
   that no remaining undo/redo step overlaps (preserving `step.contains` for
   live steps and original remote authors) and drops superseded entries once no

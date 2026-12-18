@@ -86,7 +86,7 @@ struct TextStyleTargetKey {
     style_key: InternalString,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RestoreLink {
     /// The op whose value/position `written` restored. May be path-compressed
     /// past expired intermediate hops that no live or future step can contain.
@@ -96,12 +96,50 @@ struct RestoreLink {
     written_start: Counter,
     written_end: Counter,
     /// Once a later op or remote overwrite supersedes `written`, `written` can
-    /// be dropped once no live step overlaps `[expiry_start, valid_until)`.
+    /// be dropped once no live step overlaps `[written_start, valid_until)` and
+    /// no older live step matching `older_style_guard` remains.
     valid_until: Option<Counter>,
-    /// When `true`, `expiry_start` is `Counter::MIN` so `written` is only
-    /// dropped once every remaining live step starts at or after `valid_until`
-    /// (used for expandable text styles whose anchors remain in the tree).
-    require_no_older_step: bool,
+    /// When `Some(guard)`, `written` is a covered expandable text style whose
+    /// anchors remain in the tree, so an *older* live step (`end <= written_start`)
+    /// that may style `guard` pins `written` until that step leaves the stack.
+    /// Older steps that cannot style `guard` (unrelated maps, plain text edits,
+    /// other style keys) do not pin `written`.
+    older_style_guard: Option<TextStyleTargetKey>,
+}
+
+/// Live undo/redo stack summary used by [`Provenance::prune`].
+pub(super) struct LiveHistory<'a> {
+    /// Sorted, disjoint, non-empty `[start, end)` counter spans of all items on
+    /// `undo_stack` and `redo_stack`.
+    pub(super) spans: &'a [(Counter, Counter)],
+    /// Older/live steps that may style specific `(container, style_key)` pairs:
+    /// `(step_end, container, style_key)`.
+    pub(super) style_steps: &'a [(Counter, ContainerIdx, InternalString)],
+    /// Earliest `end` counter of any live step whose styled keys are unknown.
+    pub(super) earliest_unknown_style_end: Option<Counter>,
+    /// True when `container_remap` is non-empty, so a style step on an original
+    /// container may redirect to a remapped copy.
+    pub(super) match_any_container: bool,
+}
+
+impl LiveHistory<'_> {
+    fn pinned_by_older_style_step(
+        &self,
+        written_start: Counter,
+        guard: &TextStyleTargetKey,
+    ) -> bool {
+        if self
+            .earliest_unknown_style_end
+            .is_some_and(|end| end <= written_start)
+        {
+            return true;
+        }
+        self.style_steps.iter().any(|(end, container, key)| {
+            *end <= written_start
+                && key == &guard.style_key
+                && (self.match_any_container || *container == guard.container)
+        })
+    }
 }
 
 /// Whether the half-open interval `[start, end)` overlaps any interval in
@@ -123,6 +161,8 @@ pub(crate) struct Provenance {
     active_text_styles: FxHashMap<TextStyleTargetKey, SmallVec<[IdLp; 2]>>,
     /// Number of entries in `restored_from` with `valid_until.is_some()`.
     superseded_count: usize,
+    /// Number of superseded entries with `older_style_guard.is_some()`.
+    guarded_style_count: usize,
     /// True when at least one entry may still point to another key in
     /// `restored_from`.
     has_chains: bool,
@@ -159,19 +199,32 @@ impl Provenance {
         !self.latest_single.is_empty()
     }
 
-    fn mark_superseded(&mut self, op: IdLp, valid_until: Counter, require_no_older_step: bool) {
+    #[inline]
+    pub(super) fn has_guarded_styles(&self) -> bool {
+        self.guarded_style_count > 0
+    }
+
+    fn mark_superseded(
+        &mut self,
+        op: IdLp,
+        valid_until: Counter,
+        older_style_guard: Option<TextStyleTargetKey>,
+    ) {
         let Some(link) = self.restored_from.get_mut(&op) else {
             return;
         };
         let valid_until = valid_until.max(link.written_end);
         if let Some(existing) = link.valid_until {
             link.valid_until = Some(existing.min(valid_until));
-            if !require_no_older_step {
-                link.require_no_older_step = false;
+            if older_style_guard.is_none() && link.older_style_guard.take().is_some() {
+                self.guarded_style_count -= 1;
             }
         } else {
             link.valid_until = Some(valid_until);
-            link.require_no_older_step = require_no_older_step;
+            if older_style_guard.is_some() {
+                self.guarded_style_count += 1;
+            }
+            link.older_style_guard = older_style_guard;
             self.superseded_count += 1;
         }
     }
@@ -195,7 +248,7 @@ impl Provenance {
             .is_some_and(|&prev_id| prev_id != winner_idlp)
         {
             if let Some(prev_id) = self.latest_single.remove(&target) {
-                self.mark_superseded(prev_id, next_counter, false);
+                self.mark_superseded(prev_id, next_counter, None);
             }
         }
     }
@@ -245,24 +298,24 @@ impl Provenance {
             if ops.is_empty() {
                 self.active_text_styles.remove(&target);
             }
-            for (op_id, require_no_older_step) in superseded {
-                self.mark_superseded(op_id, *written_end, require_no_older_step);
+            for (op_id, expandable) in superseded {
+                let guard = expandable.then(|| target.clone());
+                self.mark_superseded(op_id, *written_end, guard);
             }
         }
     }
 
     /// Compress restore chains past intermediate hops that no live or future
     /// step can contain, and drop superseded entries whose lifetime no live
-    /// step overlaps.
-    ///
-    /// `live_spans` must be sorted, non-empty, disjoint `[start, end)` counter
-    /// spans of every item remaining on `undo_stack` and `redo_stack`.
+    /// step overlaps (and which are not pinned by an older style step on the
+    /// same guarded style key).
     ///
     /// Returns `true` if any entry was removed.
-    pub(super) fn prune(&mut self, live_spans: &[(Counter, Counter)]) -> bool {
+    pub(super) fn prune(&mut self, live: &LiveHistory<'_>) -> bool {
         if self.restored_from.is_empty() || !self.needs_prune() {
             return false;
         }
+        let live_spans = live.spans;
         debug_assert!(live_spans
             .windows(2)
             .all(|w| w[0].0 < w[0].1 && w[0].1 <= w[1].0 && w[1].0 < w[1].1));
@@ -291,22 +344,23 @@ impl Provenance {
         let mut removed = false;
         if self.superseded_count > 0 {
             let superseded_count = &mut self.superseded_count;
+            let guarded_style_count = &mut self.guarded_style_count;
             self.restored_from.retain(|_, link| {
                 let Some(valid_until) = link.valid_until else {
                     return true;
                 };
-                let expiry_start = if link.require_no_older_step {
-                    Counter::MIN
-                } else {
-                    link.written_start
-                };
-                if !overlaps_any(live_spans, expiry_start, valid_until) {
-                    *superseded_count -= 1;
-                    removed = true;
-                    false
-                } else {
-                    true
+                if overlaps_any(live_spans, link.written_start, valid_until) {
+                    return true;
                 }
+                if let Some(guard) = &link.older_style_guard {
+                    if live.pinned_by_older_style_step(link.written_start, guard) {
+                        return true;
+                    }
+                    *guarded_style_count -= 1;
+                }
+                *superseded_count -= 1;
+                removed = true;
+                false
             });
         }
         self.has_chains = any_chain_left;
@@ -316,6 +370,7 @@ impl Provenance {
             self.latest_single = FxHashMap::default();
             self.active_text_styles = FxHashMap::default();
             self.superseded_count = 0;
+            self.guarded_style_count = 0;
             self.has_chains = false;
         } else if removed {
             if self.restored_from.capacity() > 8
@@ -361,7 +416,7 @@ impl Provenance {
             // the same single-winner target without inserting a new entry.
             if let Some(key) = single_key {
                 if let Some(prev_id) = self.latest_single.remove(&key) {
-                    self.mark_superseded(prev_id, written_end, false);
+                    self.mark_superseded(prev_id, written_end, None);
                 }
             }
             return;
@@ -381,7 +436,7 @@ impl Provenance {
             // on the same single-winner target.
             if let Some(key) = single_key {
                 if let Some(prev_id) = self.latest_single.remove(&key) {
-                    self.mark_superseded(prev_id, written_end, false);
+                    self.mark_superseded(prev_id, written_end, None);
                 }
             }
             return;
@@ -393,7 +448,7 @@ impl Provenance {
         if let Some(key) = single_key {
             if let Some(prev_id) = self.latest_single.insert(key, written) {
                 if prev_id != written {
-                    self.mark_superseded(prev_id, written_end, false);
+                    self.mark_superseded(prev_id, written_end, None);
                 }
             }
         } else if let (Some(c), RestoreKey::TextStyle(style_key)) = (container, restored.key) {
@@ -416,11 +471,14 @@ impl Provenance {
                 written_start,
                 written_end,
                 valid_until: None,
-                require_no_older_step: false,
+                older_style_guard: None,
             },
         ) {
             if replaced.valid_until.is_some() {
                 self.superseded_count -= 1;
+            }
+            if replaced.older_style_guard.is_some() {
+                self.guarded_style_count -= 1;
             }
         }
     }
@@ -502,7 +560,7 @@ impl Provenance {
                 return true;
             }
             match self.restored_from.get(&op) {
-                Some(&link) => op = link.source,
+                Some(&ref link) => op = link.source,
                 None => return op.peer == step.peer,
             }
         }
@@ -525,6 +583,15 @@ mod tests {
         RestoreTarget {
             op: Some(op),
             key: RestoreKey::Copied,
+        }
+    }
+
+    fn live(spans: &[(Counter, Counter)]) -> LiveHistory<'_> {
+        LiveHistory {
+            spans,
+            style_steps: &[],
+            earliest_unknown_style_end: None,
+            match_any_container: false,
         }
     }
 
@@ -554,20 +621,20 @@ mod tests {
 
         // While [1..2) is still live, local(4) must NOT bypass local(2) so
         // step.contains(local(2)) still matches.
-        p.prune(&[(1, 2), (3, 4)]);
+        p.prune(&live(&[(1, 2), (3, 4)]));
         assert!(p.is_own_effective_op(&step(1, 2, 2), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 0, 0), local(4)));
         assert!(p.restored_from.contains_key(&local(2)));
 
         // Once [1..2) leaves live spans, local(4) compresses directly to remote,
         // while local(2) stays until [1..4) is no longer overlapped by [3..4).
-        p.prune(&[(3, 4)]);
+        p.prune(&live(&[(3, 4)]));
         assert_eq!(p.restored_from[&local(4)].source, remote);
         assert!(p.restored_from.contains_key(&local(2)));
 
         // Once live spans move past [1..4) (even with an older live step [0..1)),
         // superseded local(2) is dropped, while local(4) and untouched local(6) remain.
-        assert!(p.prune(&[(0, 1), (4, 5)]));
+        assert!(p.prune(&live(&[(0, 1), (4, 5)])));
         assert!(!p.restored_from.contains_key(&local(2)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
@@ -592,7 +659,7 @@ mod tests {
         p.record_restore(local(6), 5, 6, c0, map_target(remote2, "x"));
 
         // Once live spans pass [1..6), local(2) is dropped, while "y" stays intact.
-        assert!(p.prune(&[(6, 7)]));
+        assert!(p.prune(&live(&[(6, 7)])));
         assert!(!p.restored_from.contains_key(&local(2)));
         assert!(p.restored_from.contains_key(&local(3)));
         assert!(p.restored_from.contains_key(&local(6)));
@@ -621,7 +688,7 @@ mod tests {
         p.record_restore(local(6), 5, 6, c0, map_target(remote, "k"));
         p.record_restore(local(8), 7, 8, c1, map_target(local(6), "k"));
 
-        p.prune(&[(10, 11)]);
+        p.prune(&live(&[(10, 11)]));
         // Chains compress to remote, but neither local(2) nor local(6) is dropped.
         assert_eq!(p.restored_from[&local(4)].source, remote);
         assert_eq!(p.restored_from[&local(8)].source, remote);

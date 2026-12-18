@@ -2,8 +2,8 @@ use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
 use crate::sync::{AtomicU64, Mutex};
 use loro_common::{
-    ContainerID, Counter, CounterSpan, HasIdSpan, IdSpan, LoroError, LoroResult, LoroValue, PeerID,
-    ID,
+    ContainerID, Counter, CounterSpan, HasIdSpan, IdSpan, InternalString, LoroError, LoroResult,
+    LoroValue, PeerID, ID,
 };
 use loro_common::{FxHashMap, FxHashSet};
 use parking_lot::lock_api::ReentrantMutex;
@@ -12,6 +12,7 @@ use tracing::{info_span, instrument};
 
 use crate::{
     change::{get_sys_timestamp, Timestamp},
+    container::idx::ContainerIdx,
     cursor::{AbsolutePosition, Cursor},
     event::{container_id_estimated_bytes, Diff, EventTriggerKind, KeptChange},
     version::Frontiers,
@@ -1542,6 +1543,87 @@ struct Stack {
     relevant_cids: RelevantCidIndex,
 }
 
+/// Which `(text_container, style_key)` pairs a `StackItem` may style when
+/// undone/redone. `None` for all non-style edits (Map, List, MovableList, Tree,
+/// Counter, plain Text inserts/deletes) so normal edits allocate nothing.
+#[derive(Debug, Clone, Default)]
+enum StepTextStyles {
+    #[default]
+    None,
+    Keys(Vec<(ContainerIdx, InternalString)>),
+    Unknown,
+}
+
+impl StepTextStyles {
+    fn estimated_extra_heap_bytes(&self) -> usize {
+        match self {
+            Self::None | Self::Unknown => 0,
+            Self::Keys(keys) => {
+                keys.capacity() * std::mem::size_of::<(ContainerIdx, InternalString)>()
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (Self::Unknown, _) | (_, Self::None) => {}
+            (_, Self::Unknown) => *self = Self::Unknown,
+            (Self::None, Self::Keys(keys)) => *self = Self::Keys(keys.clone()),
+            (Self::Keys(existing), Self::Keys(incoming)) => {
+                for pair in incoming {
+                    if !existing.contains(pair) {
+                        existing.push(pair.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn text_styles_from_diff(changes: Option<&DocDiff>) -> StepTextStyles {
+    let Some(changes) = changes else {
+        return StepTextStyles::Unknown;
+    };
+    let mut keys: Vec<(ContainerIdx, InternalString)> = Vec::new();
+    for item in changes.changes_for_undo() {
+        let Diff::Text(text) = &item.diff else {
+            continue;
+        };
+        let mut saw_styled_retain = false;
+        let mut saw_delete = false;
+        for delta_item in text.iter() {
+            match delta_item {
+                loro_delta::DeltaItem::Retain { attr, .. } => {
+                    if !attr.0.is_empty() {
+                        saw_styled_retain = true;
+                        for key in attr.0.keys() {
+                            let k = InternalString::from(key.as_str());
+                            if !keys.iter().any(|(c, ek)| *c == item.idx && ek == &k) {
+                                keys.push((item.idx, k));
+                            }
+                        }
+                    }
+                }
+                loro_delta::DeltaItem::Replace { delete, .. } => {
+                    if *delete > 0 {
+                        saw_delete = true;
+                    }
+                }
+            }
+        }
+        // Only called when `LocalInverse` is unavailable (e.g. a mark and
+        // delete in the same transaction could hide the styled retain).
+        if !saw_styled_retain && saw_delete {
+            return StepTextStyles::Unknown;
+        }
+    }
+    if keys.is_empty() {
+        StepTextStyles::None
+    } else {
+        StepTextStyles::Keys(keys)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StackItem {
     span: CounterSpan,
@@ -1551,6 +1633,8 @@ struct StackItem {
     /// they form one run with no other op in between. Undo then uses it
     /// instead of checking the document out.
     inverse: Option<Arc<LocalInverse>>,
+    /// Text style keys this step may write when undone/redone.
+    styled_keys: StepTextStyles,
 }
 
 impl StackItem {
@@ -1570,11 +1654,13 @@ impl StackItem {
                 .map(container_id_estimated_bytes)
                 .sum::<usize>();
         let inverse_bytes = self.inverse.as_ref().map_or(0, |inv| inv.estimated_bytes());
+        let style_bytes = self.styled_keys.estimated_extra_heap_bytes();
         std::mem::size_of::<Self>()
             .saturating_add(value_bytes)
             .saturating_add(cursors_bytes)
             .saturating_add(cids_bytes)
             .saturating_add(inverse_bytes)
+            .saturating_add(style_bytes)
     }
 }
 
@@ -1762,6 +1848,7 @@ impl Stack {
         &mut self,
         span: CounterSpan,
         inverse: Option<&Arc<LocalInverse>>,
+        styled_keys: &StepTextStyles,
         incoming_cids: impl Iterator<Item = &'a ContainerID>,
     ) -> bool {
         let Self {
@@ -1780,6 +1867,7 @@ impl Stack {
         let before_bytes = cached_bytes.is_some().then(|| last_span.estimated_bytes());
         last_span.span.end = span.end;
         last_span.inverse = LocalInverse::chain(last_span.inverse.take(), inverse);
+        last_span.styled_keys.merge(styled_keys);
         // An empty set means the checkpoint's containers are unknown.
         // Merging a known span cannot make that older span known.
         if last_span.affected_cids.is_empty() {
@@ -1809,6 +1897,7 @@ impl Stack {
         span: CounterSpan,
         events: &DocDiff,
         inverse: Option<&Arc<LocalInverse>>,
+        styled_keys: &StepTextStyles,
         group: Option<&UndoGroup>,
     ) -> bool {
         if self.should_start_new_row_for_remote_diff(group) {
@@ -1817,16 +1906,19 @@ impl Stack {
         self.try_merge_top_item(
             span,
             inverse,
+            styled_keys,
             events.changes_for_undo().map(|item| &item.id),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_with_merge_cids(
         &mut self,
         span: CounterSpan,
         meta: UndoItemMeta,
         affected_cids: FxHashSet<ContainerID>,
         inverse: Option<Arc<LocalInverse>>,
+        styled_keys: StepTextStyles,
         can_merge: bool,
         group: Option<&UndoGroup>,
     ) {
@@ -1835,7 +1927,7 @@ impl Stack {
         // Try to merge with the previous entry if allowed
         if !should_create_new_entry
             && can_merge
-            && self.try_merge_top_item(span, inverse.as_ref(), affected_cids.iter())
+            && self.try_merge_top_item(span, inverse.as_ref(), &styled_keys, affected_cids.iter())
         {
             return;
         }
@@ -1845,6 +1937,7 @@ impl Stack {
             meta,
             affected_cids,
             inverse,
+            styled_keys,
         };
         self.relevant_cids.index_item(&item, &mut self.cached_bytes);
         let item_bytes = self.cached_bytes.is_some().then(|| item.estimated_bytes());
@@ -2221,6 +2314,11 @@ impl UndoManagerInner {
             .and_then(|e| e.event_meta.local_inverse.clone())
             .filter(|inv| inv.span.counter == span);
         let changes = event.as_ref().map(|e| e.event_meta);
+        let styled_keys = if inverse.is_some() {
+            StepTextStyles::None
+        } else {
+            text_styles_from_diff(changes)
+        };
 
         if let (Some(group), Some(changes)) = (&mut this.borrow_mut().group, changes) {
             for item in changes.changes_for_undo() {
@@ -2240,6 +2338,7 @@ impl UndoManagerInner {
                         span,
                         changes,
                         inverse.as_ref(),
+                        &styled_keys,
                         this.group.as_ref(),
                     ) {
                         this.finish_checkpoint(latest_counter);
@@ -2285,6 +2384,7 @@ impl UndoManagerInner {
             meta,
             affected_cids,
             inverse,
+            styled_keys,
             should_merge,
             merge_group,
         );
@@ -2303,13 +2403,39 @@ impl UndoManagerInner {
             + self.element_remap.lock().estimated_bytes();
     }
 
-    fn collect_live_spans(&self) -> SmallVec<[(Counter, Counter); 16]> {
+    fn collect_live_spans_and_styles(
+        &self,
+        collect_styles: bool,
+    ) -> (
+        SmallVec<[(Counter, Counter); 16]>,
+        SmallVec<[(Counter, ContainerIdx, InternalString); 4]>,
+        Option<Counter>,
+    ) {
         let mut spans: SmallVec<[(Counter, Counter); 16]> = SmallVec::new();
+        let mut style_steps: SmallVec<[(Counter, ContainerIdx, InternalString); 4]> =
+            SmallVec::new();
+        let mut earliest_unknown_style_end: Option<Counter> = None;
         for stack in [&self.undo_stack, &self.redo_stack] {
             for (items, _) in &stack.stack {
                 for item in items {
                     if item.span.start < item.span.end {
                         spans.push((item.span.start, item.span.end));
+                        if collect_styles {
+                            match &item.styled_keys {
+                                StepTextStyles::None => {}
+                                StepTextStyles::Keys(keys) => {
+                                    for (c, k) in keys {
+                                        style_steps.push((item.span.end, *c, k.clone()));
+                                    }
+                                }
+                                StepTextStyles::Unknown => {
+                                    earliest_unknown_style_end = Some(
+                                        earliest_unknown_style_end
+                                            .map_or(item.span.end, |e| e.min(item.span.end)),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2325,7 +2451,7 @@ impl UndoManagerInner {
             }
             merged.push((start, end));
         }
-        merged
+        (merged, style_steps, earliest_unknown_style_end)
     }
 
     fn release_expired_remaps(&mut self) {
@@ -2371,10 +2497,25 @@ impl UndoManagerInner {
             }
         }
         if self.remap_bytes != 0 {
-            let needs_prune = self.element_remap.lock().needs_provenance_prune();
+            let (needs_prune, has_guarded_styles) = {
+                let er = self.element_remap.lock();
+                (
+                    er.needs_provenance_prune(),
+                    er.has_guarded_provenance_styles(),
+                )
+            };
             if needs_prune {
-                let live_spans = self.collect_live_spans();
-                if self.element_remap.lock().prune_provenance(&live_spans) {
+                let (live_spans, style_steps, earliest_unknown_style_end) =
+                    self.collect_live_spans_and_styles(has_guarded_styles);
+                let match_any_container =
+                    has_guarded_styles && !self.container_remap.lock().is_empty();
+                let live = provenance::LiveHistory {
+                    spans: &live_spans,
+                    style_steps: &style_steps,
+                    earliest_unknown_style_end,
+                    match_any_container,
+                };
+                if self.element_remap.lock().prune_provenance(&live) {
                     changed = true;
                 }
             }
@@ -3250,11 +3391,17 @@ impl UndoManager {
                         it.fold(first, |acc, next| LocalInverse::chain(acc, Some(&next)))
                     })
                     .filter(|inv| inv.span.counter == CounterSpan::new(end_counter, new_counter));
+                let opposite_styles = if opposite_inverse.is_some() {
+                    StepTextStyles::None
+                } else {
+                    span.styled_keys.clone()
+                };
                 inner.stack_mut(opposite).push_with_merge_cids(
                     CounterSpan::new(end_counter, new_counter),
                     meta,
                     next_affected_cids,
                     opposite_inverse,
+                    opposite_styles,
                     false,
                     None,
                 );
@@ -3519,6 +3666,7 @@ mod budget_work_tests {
                 UndoItemMeta::default(),
                 Default::default(),
                 None,
+                StepTextStyles::None,
                 false,
                 None,
             );
@@ -3574,6 +3722,7 @@ mod budget_work_tests {
                 },
                 Default::default(),
                 None,
+                StepTextStyles::None,
                 false,
                 None,
             );
@@ -3601,6 +3750,7 @@ mod budget_work_tests {
             Default::default(),
             Default::default(),
             None,
+            StepTextStyles::Unknown,
             false,
             None,
         );
@@ -3610,6 +3760,7 @@ mod budget_work_tests {
             Default::default(),
             [cid].into_iter().collect(),
             None,
+            StepTextStyles::None,
             true,
             None,
         );
@@ -4912,6 +5063,221 @@ mod recorded_inverse_tests {
                     "partial coverage dropped remote provenance on uncovered range: {spans:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn collaborative_text_style_pruning_with_persistent_older_unrelated_or_text_edit() {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        // Case A: unrelated Map edit stays at bottom of undo_stack (max_undo_steps = 2).
+        // Case B: adjacent plain text insert on the SAME text stays at bottom of undo_stack.
+        // Case C: different style key ("italic") on the SAME text stays at bottom of undo_stack.
+        for kind in ["unrelated_map", "same_text_insert", "same_text_other_style"] {
+            for budget in [None, Some(8192usize)] {
+                let src = LoroDoc::new_auto_commit();
+                src.set_peer_id(2).unwrap();
+                src.get_text("t").insert_unicode(0, "a").unwrap();
+                src.get_text("t")
+                    .mark(0, 1, "bold", true.into(), PosType::Unicode)
+                    .unwrap();
+                src.commit_then_renew();
+
+                let doc = LoroDoc::new_auto_commit();
+                doc.set_peer_id(1).unwrap();
+                sync_to(&src, &doc);
+
+                let undo = UndoManager::new(&doc);
+                undo.set_merge_interval(0);
+                undo.set_max_undo_steps(2);
+                if let Some(limit) = budget {
+                    undo.set_max_undo_bytes(limit);
+                }
+
+                // Persistent older step S0 at the bottom of undo_stack.
+                match kind {
+                    "unrelated_map" => {
+                        doc.get_map("unrelated").insert("keep", 1).unwrap();
+                    }
+                    "same_text_insert" => {
+                        doc.get_text("t").insert_unicode(1, "b").unwrap();
+                    }
+                    "same_text_other_style" => {
+                        doc.get_text("t")
+                            .mark(0, 1, "italic", true.into(), PosType::Unicode)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                doc.commit_then_renew();
+
+                let mut bytes_at_1 = 0;
+                let mut bytes_at_10 = 0;
+                let mut bytes_at_100 = 0;
+                let mut bytes_at_500 = 0;
+                for i in 1..=500 {
+                    doc.get_text("t")
+                        .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                        .unwrap();
+                    doc.commit_then_renew();
+                    assert!(undo.undo().unwrap(), "{kind} undo failed at round {i}");
+                    assert_eq!(
+                        (undo.undo_count(), undo.redo_count()),
+                        (1, 1),
+                        "{kind} lost old step or redo at round {i} (budget={budget:?}, used={}, prov={})",
+                        undo.used_bytes(),
+                        undo.element_remap.lock().provenance.estimated_bytes()
+                    );
+                    let prov = undo.element_remap.lock().provenance.estimated_bytes();
+                    match i {
+                        1 => bytes_at_1 = prov,
+                        10 => bytes_at_10 = prov,
+                        100 => bytes_at_100 = prov,
+                        500 => bytes_at_500 = prov,
+                        _ => {}
+                    }
+                }
+
+                assert!(
+                    bytes_at_500 > 0 && bytes_at_500 <= 512,
+                    "{kind}: expected bounded provenance, got {bytes_at_500} B"
+                );
+                assert_eq!(bytes_at_1, bytes_at_10, "{kind} grew by round 10");
+                assert_eq!(bytes_at_10, bytes_at_100, "{kind} grew by round 100");
+                assert_eq!(bytes_at_100, bytes_at_500, "{kind} grew by round 500");
+                if let Some(limit) = budget {
+                    assert!(undo.used_bytes() <= limit);
+                } else {
+                    assert!(
+                        undo.used_bytes() < 4096,
+                        "{kind}: unexpected used_bytes={}",
+                        undo.used_bytes()
+                    );
+                }
+
+                // Verify the preserved old step S0 is genuinely undoable and redoable.
+                assert!(undo.undo().unwrap(), "{kind}: failed to undo old step S0");
+                match kind {
+                    "unrelated_map" => {
+                        assert!(doc.get_map("unrelated").get("keep").is_none());
+                        assert!(undo.redo().unwrap());
+                        assert_eq!(
+                            doc.get_map("unrelated").get("keep").unwrap(),
+                            LoroValue::I64(1)
+                        );
+                    }
+                    "same_text_insert" => {
+                        assert_eq!(doc.get_text("t").to_string(), "a");
+                        assert!(undo.redo().unwrap());
+                        assert_eq!(doc.get_text("t").to_string(), "ab");
+                    }
+                    "same_text_other_style" => {
+                        let spans = doc.get_text("t").get_richtext_value();
+                        let attrs = spans.as_list().unwrap()[0]
+                            .as_map()
+                            .unwrap()
+                            .get("attributes")
+                            .unwrap()
+                            .as_map()
+                            .unwrap();
+                        assert!(attrs.get("italic").is_none());
+                        assert_eq!(attrs.get("bold"), Some(&LoroValue::Bool(true)));
+                        assert!(undo.redo().unwrap());
+                        let spans = doc.get_text("t").get_richtext_value();
+                        let attrs = spans.as_list().unwrap()[0]
+                            .as_map()
+                            .unwrap()
+                            .get("attributes")
+                            .unwrap()
+                            .as_map()
+                            .unwrap();
+                        assert_eq!(attrs.get("italic"), Some(&LoroValue::Bool(true)));
+                        assert_eq!(attrs.get("bold"), Some(&LoroValue::Bool(true)));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collaborative_text_style_concurrent_boundary_insert_keeps_remote_writer_for_older_style_step(
+    ) {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(2).unwrap();
+        src.get_text("t").insert_unicode(0, "ac").unwrap();
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        sync_to(&src, &doc);
+
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(10);
+
+        // Older step S0 styles "ac" with bold=false and stays on undo_stack.
+        doc.get_text("t")
+            .mark(0, 2, "bold", false.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+
+        // Peer 2 syncs and overwrites "ac" bold=true (higher lamport than S0).
+        sync_to(&doc, &src);
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+
+        // Peer 1 marks "a" (0..1) bold=false and undoes -> v1 restores remote bold=true on "a".
+        doc.get_text("t")
+            .mark(0, 1, "bold", false.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        sync_to(&doc, &src);
+
+        // Concurrently: peer 1 overwrites "a" again and undoes (v2 fully covers "a",
+        // then an unrelated commit clears v2's redo step), while peer 2 inserts "x"
+        // after "a" (landing between End(v2) and End(v1), inheriting v1).
+        doc.get_text("t")
+            .mark(0, 1, "bold", false.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        doc.get_map("other").insert("k", 1).unwrap();
+        doc.commit_then_renew();
+
+        src.get_text("t").insert_unicode(1, "x").unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+        assert_eq!(doc.get_text("t").to_string(), "axc");
+
+        // Undo the unrelated commit, then undo S0: because S0 styled ("t", "bold"),
+        // v1 was retained until S0 leaves, so "x" keeps peer 2's bold=true.
+        assert!(undo.undo().unwrap());
+        let _ = undo.undo().unwrap();
+        let spans = doc.get_text("t").get_richtext_value();
+        for item in spans.as_list().unwrap().iter() {
+            let map = item.as_map().unwrap();
+            let attrs = map.get("attributes").unwrap().as_map().unwrap();
+            assert_eq!(
+                attrs.get("bold"),
+                Some(&LoroValue::Bool(true)),
+                "concurrent insert into v1's anchor boundary lost remote provenance: {spans:?}"
+            );
         }
     }
 }
