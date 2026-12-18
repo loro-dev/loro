@@ -191,12 +191,15 @@ positions }` (`ProvenanceCore` shared by `values` and `positions`;
 `TextStyleCoverageIndex` paired only with `values`). Plain local restores are not
 stored at all (they always end at this peer). Each recorded restore tracks its
 `NonEmptySpan` and target (`ValueRestoreTarget` / `PositionRestoreTarget`):
-- Single-winner in-place targets (Map key, MovableList element `Set`/`Move`,
-  Tree node move/revive — not recreated elements/nodes or cross-container
-  copies) are indexed by target key (`latest_single`). A later restore on the
-  same target (even when restoring a newer remote op or reverting to a local
-  value) or a remote Map import overwriting that key transitions the prior
-  `RestoreLink`'s `LinkState` to `Superseded { valid_until, pinned_by: None }`.
+- Single-winner targets (Map key, MovableList element `Set`/`Move`/`Delete`,
+  recreated MovableList elements via `RecreatedMovableElem`, and Tree node
+  move/revive — excluding cross-container copies) are indexed by target key
+  (`latest_single`). A later restore on the same target (even when restoring a
+  newer remote op or reverting to a local value), deleting or recreating a
+  MovableList element (superseding the old deleted element id and indexing the
+  new `CompactIdLp::new(written.peer, written.lamport)`), or a remote Map import
+  overwriting that key transitions the prior `RestoreLink`'s `LinkState` to
+  `Superseded { valid_until, pinned_by: None }`.
 - Multi-character Text styles are indexed by `(container, style_key)` inside
   `TextStyleCoverageIndex::active_text_styles`. After an undo/redo step writes
   style marks, `UndoManager::perform` calls

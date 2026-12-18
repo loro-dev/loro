@@ -201,37 +201,71 @@ describe("memory leak regressions", () => {
       keep: { a: 1 },
     });
 
-    // With deferred snapshot state: deleting an unhydrated root must persist in snapshot export
-    // and survive a failed importBatch rollback after an earlier blob actually mutated state.
+    // With deferred snapshot state: deleting an unhydrated root must persist in snapshot export.
     const base = new LoroDoc();
     base.setPeerId(2);
     base.getMap("keep").set("a", 1);
     base.getMap("temp").set("b", 2);
     base.commit();
-    const snap = base.export({ mode: "snapshot" });
-    const lazy = LoroDoc.fromSnapshot(snap);
-    lazy.deleteRootContainer("cid:root-temp:Map");
+    const lazyDeleted = LoroDoc.fromSnapshot(base.export({ mode: "snapshot" }));
+    lazyDeleted.deleteRootContainer("cid:root-temp:Map");
+    expect(
+      LoroDoc.fromSnapshot(lazyDeleted.export({ mode: "snapshot" })).toJSON(),
+    ).toEqual({
+      keep: { a: 1 },
+    });
 
-    const remote = LoroDoc.fromSnapshot(snap);
+    // Mid-batch application failure after an earlier blob already hydrated and mutated
+    // deferred snapshot containers must roll back cleanly via the O(1) journal.
+    const seed = new LoroDoc();
+    seed.setPeerId(1);
+    seed.getMap("keep").set("a", 1);
+    seed.getMap("untouched").set("b", 2);
+    const list = seed.getMovableList("list");
+    for (const v of ["x", "y", "z"]) list.push(v);
+    seed.commit();
+    const seedSnap = seed.export({ mode: "snapshot" });
+    const seedVersion = seed.oplogVersion();
+
+    const remote = LoroDoc.fromSnapshot(seedSnap);
     remote.setPeerId(3);
     remote.getMap("keep").set("a", 99);
     remote.getMap("extra").set("c", 3);
     remote.commit();
-    const validUpdate = remote.export({ mode: "update", from: base.version() });
+    const validUpdate = remote.export({ mode: "update", from: seedVersion });
 
-    // First blob decodes, hydrates, and mutates `keep`/`extra`; second blob fails and rolls back.
-    expect(() => lazy.importBatch([validUpdate, Uint8Array.of(0, 1, 2, 3)])).toThrow(
-      /./u,
-    );
+    // Forge a decodable update whose MovableList move fails during application (`from: 9`).
+    const moveFrom = seed.oplogVersion();
+    seed.getMovableList("list").move(0, 2);
+    seed.commit();
+    const moveJson = seed.exportJsonUpdates(moveFrom);
+    (moveJson.changes[0]!.ops[0]!.content as { from: number }).from = 9;
+    const forgedDoc = new LoroDoc();
+    forgedDoc.import(seedSnap);
+    forgedDoc.detach();
+    forgedDoc.importJsonUpdates(moveJson);
+    const badUpdate = forgedDoc.export({
+      mode: "updates-in-range",
+      spans: [
+        { id: { peer: "1", counter: moveJson.changes[0]!.ops[0]!.counter }, len: 1 },
+      ],
+    });
+
+    const lazy = LoroDoc.fromSnapshot(seedSnap);
+    expect(() => lazy.importBatch([validUpdate, badUpdate])).toThrow(/out of range/u);
     expect(LoroDoc.fromSnapshot(lazy.export({ mode: "snapshot" })).toJSON()).toEqual({
       keep: { a: 1 },
+      untouched: { b: 2 },
+      list: ["x", "y", "z"],
     });
 
     // Subsequent valid import succeeds cleanly after rollback.
     lazy.import(validUpdate);
     expect(LoroDoc.fromSnapshot(lazy.export({ mode: "snapshot" })).toJSON()).toEqual({
       keep: { a: 99 },
+      untouched: { b: 2 },
       extra: { c: 3 },
+      list: ["x", "y", "z"],
     });
   });
 });

@@ -939,6 +939,9 @@ test("omitted cursors and throwing cursor getters do not retain the undo callbac
       undo.setOnPop((_isUndo, value) => popped.push(value.value));
       const callback = () => {
         if (mode === "omitted") return { value: 1 };
+        if (mode === "u8") {
+          return { value: new Uint8Array([1, 2]), cursors: [] };
+        }
         if (mode === "proxy_u8") {
           return { value: new Proxy(new Uint8Array([1, 2]), {}), cursors: [] };
         }
@@ -971,7 +974,7 @@ test("omitted cursors and throwing cursor getters do not retain the undo callbac
         assert.equal(undo.topUndoValue(), 1);
         assert.equal(undo.undo(), true);
         assert.deepEqual(popped, [1]);
-      } else if (mode === "proxy_u8") {
+      } else if (mode === "u8") {
         assert.deepEqual(Array.from(undo.topUndoValue()), [1, 2]);
       } else {
         assert.ok(undo.topUndoValue() == null);
@@ -989,12 +992,12 @@ test("omitted cursors and throwing cursor getters do not retain the undo callbac
       doc.free();
       return ref;
     }
-    const refs = ["normal", "omitted", "proxy_u8", "proxy_u8_throw", "index", "length", "revoked"].map(exercise);
+    const refs = ["normal", "omitted", "u8", "proxy_u8", "proxy_u8_throw", "index", "length", "revoked"].map(exercise);
     let turns = 0;
     setImmediate(function collect() {
       global.gc();
       if (++turns < 15) return setImmediate(collect);
-      assert.equal(errors.length, 4);
+      assert.equal(errors.length, 5);
       for (const ref of refs) assert.equal(ref.deref(), undefined);
     });
   `], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
