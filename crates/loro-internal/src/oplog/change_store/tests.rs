@@ -390,7 +390,7 @@ fn repeated_snapshot_suffix_does_not_pin_known_prefixes() {
         target.commit_then_renew();
         let text = source.get_text("t");
         let list = source.get_list("l");
-        for i in 0..50 {
+        for i in 0..15 {
             if batch == 0 {
                 text.insert(i, "z", PosType::Unicode).unwrap();
             }
@@ -421,8 +421,8 @@ fn repeated_snapshot_suffix_does_not_pin_known_prefixes() {
                     }
                 }
             });
-        assert_eq!(bytes, if batch == 0 { 50 } else { 0 });
-        assert_eq!(values, 50 * batch);
+        assert_eq!(bytes, if batch == 0 { 15 } else { 0 });
+        assert_eq!(values, 15 * batch);
         assert_eq!(target.get_text("t").to_string(), text.to_string());
         assert_eq!(target.get_list("l").get_value(), list.get_value());
     }

@@ -2,8 +2,8 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 use fractional_index::FractionalIndex;
 use loro_common::{
-    ContainerID, FxHashMap, FxHashSet, IdFull, IdLp, Lamport, OrderedMap, OrderedSet, PeerID,
-    TreeID, ID,
+    ContainerID, FxHashMap, FxHashSet, HashMapEntry, IdFull, IdLp, Lamport, OrderedMap, OrderedSet,
+    PeerID, TreeID, ID,
 };
 
 use crate::{
@@ -670,6 +670,8 @@ impl TreeCacheForDiff {
     }
 }
 
+/// Maps each live/root `TreeParentId` (`Unexist` is never stored) to its
+/// non-empty set of direct children.
 #[derive(Debug, Clone, Default)]
 struct TreeParentToChildrenCache {
     cache: FxHashMap<TreeParentId, FxHashSet<TreeID>>,
@@ -680,6 +682,23 @@ impl TreeParentToChildrenCache {
         self.cache.get(&parent)
     }
 
+    fn remove_from_bucket(
+        cache: &mut FxHashMap<TreeParentId, FxHashSet<TreeID>>,
+        parent: TreeParentId,
+        target: TreeID,
+    ) -> bool {
+        let HashMapEntry::Occupied(mut entry) = cache.entry(parent) else {
+            return false;
+        };
+        if !entry.get_mut().remove(&target) {
+            return false;
+        }
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        true
+    }
+
     fn record_change(
         &mut self,
         target: TreeID,
@@ -687,17 +706,9 @@ impl TreeParentToChildrenCache {
         new_parent: TreeParentId,
     ) {
         if !old_parent.is_unexist() {
-            let mut removed = false;
-            let mut empty_parent = None;
-            if let Some(children) = self.cache.get_mut(&old_parent) {
-                if children.remove(&target) {
-                    removed = true;
-                    if children.is_empty() {
-                        empty_parent = Some(old_parent);
-                    }
-                }
-            }
+            let mut removed = Self::remove_from_bucket(&mut self.cache, old_parent, target);
             if !removed {
+                let mut empty_parent = None;
                 for (&parent, children) in self.cache.iter_mut() {
                     if children.remove(&target) {
                         removed = true;
@@ -707,9 +718,9 @@ impl TreeParentToChildrenCache {
                         break;
                     }
                 }
-            }
-            if let Some(parent) = empty_parent {
-                self.cache.remove(&parent);
+                if let Some(parent) = empty_parent {
+                    self.cache.remove(&parent);
+                }
             }
             assert!(
                 removed,

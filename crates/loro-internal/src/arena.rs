@@ -1055,15 +1055,6 @@ impl SharedArena {
             resolver.map(|f| Arc::new(f) as Arc<ParentResolver>);
     }
 
-    pub(crate) fn clear_parent_resolver(&self) {
-        self.containers_write().parent_resolver = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_parent_resolver(&self) -> bool {
-        self.inner.containers.read().parent_resolver.is_some()
-    }
-
     /// Register the op log's [`CreatorResolver`]. See `creator_resolver` in `ArenaContainers`.
     pub(crate) fn set_creator_resolver<F>(&self, resolver: F)
     where

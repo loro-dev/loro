@@ -2306,7 +2306,6 @@ impl DocState {
             self.config.clone(),
             self.peer.clone(),
         );
-        self.arena.clear_parent_resolver();
         self.in_txn = false;
         self.local_rollback_stack.clear();
         self.changed_idx_in_txn.clear();

@@ -63,14 +63,15 @@ pub(crate) struct PendingChanges {
     claims: FxHashMap<PeerID, ClaimedSpans<Arc<Change>>>,
     /// The greatest counter of each peer that a parked change depends on. `changes` has
     /// only the first missing dep of a change, and a local write under any of them
-    /// changes the base the parked change applies on. A change leaves parking only with
-    /// A change leaves parking only with
-    /// its deps in the op log, so an entry stops mattering by itself and is never
-    /// lowered, except by rollback.
+    /// changes the base the parked change applies on. An entry is dropped once the op log
+    /// reaches that counter (`on_change_applied`) or when no parked changes or claims
+    /// remain (`finish_drain`), and restored on rollback.
     awaited: FxHashMap<PeerID, Counter>,
     used_bytes: usize,
     unresolved_predecessor_count: usize,
 }
+
+const CLAIM_ENTRY_BYTES: usize = 64;
 
 fn change_estimated_bytes(change: &Change) -> usize {
     std::mem::size_of::<Change>()
@@ -345,7 +346,7 @@ impl PendingChanges {
             }
         }
         for spans in self.claims.values() {
-            total = total.saturating_add(spans.spans.len().saturating_mul(64));
+            total = total.saturating_add(spans.spans.len().saturating_mul(CLAIM_ENTRY_BYTES));
         }
         self.used_bytes = total;
         self.unresolved_predecessor_count = unresolved;
@@ -420,7 +421,7 @@ impl PendingChanges {
         let spans = self.claims.entry(peer).or_default();
         for (start, end) in gaps {
             spans.hold(start, end, change.clone());
-            self.used_bytes = self.used_bytes.saturating_add(64);
+            self.used_bytes = self.used_bytes.saturating_add(CLAIM_ENTRY_BYTES);
             changed = true;
             if let Some(rollback) = rollback.as_deref_mut() {
                 rollback.claims.push(ClaimEdit::Held { peer, start });
@@ -429,8 +430,8 @@ impl PendingChanges {
         changed
     }
 
-    /// Drop the spans of `peer` the op log has now: its own history answers for them.
-    fn release_claims_below(
+    /// Drop the claims and `awaited` entries of `peer` that the op log now covers.
+    fn on_change_applied(
         &mut self,
         peer: PeerID,
         known_end: Counter,
@@ -442,7 +443,7 @@ impl PendingChanges {
                     break;
                 }
                 let (start, claim) = entry.remove_entry();
-                self.used_bytes = self.used_bytes.saturating_sub(64);
+                self.used_bytes = self.used_bytes.saturating_sub(CLAIM_ENTRY_BYTES);
                 if let Some(rollback) = rollback.as_deref_mut() {
                     rollback
                         .claims
@@ -466,8 +467,13 @@ impl PendingChanges {
         }
     }
 
-    fn has_parked_overlap(&self, peer: PeerID, start: Counter, end: Counter) -> bool {
-        self.changes.values().any(|tree| {
+    fn has_parked_overlap(
+        changes: &FxHashMap<PeerID, OrderedMap<Counter, Vec<PendingChange>>>,
+        peer: PeerID,
+        start: Counter,
+        end: Counter,
+    ) -> bool {
+        changes.values().any(|tree| {
             tree.values()
                 .flatten()
                 .any(|pc| pc.id.peer == peer && pc.id.counter < end && pc.ctr_end() > start)
@@ -476,7 +482,7 @@ impl PendingChanges {
 
     /// Release claimed spans held for a parked change that was discarded (e.g.
     /// `DependsOnTrimmedHistory`) when no other parked change still covers them.
-    fn release_discarded_claim(
+    fn on_change_discarded(
         &mut self,
         change: &Change,
         mut rollback: Option<&mut PendingChangesRollback>,
@@ -484,50 +490,52 @@ impl PendingChanges {
         let peer = change.id.peer;
         let ch_start = change.id.counter;
         let ch_end = change.ctr_end();
-        let candidate_starts: Vec<Counter> = match self.claims.get(&peer) {
-            Some(spans) => spans
-                .overlapping(ch_start, ch_end)
-                .filter(|(s, e, _)| !self.has_parked_overlap(peer, *s, *e))
-                .map(|(s, _, _)| s)
-                .collect(),
-            None => return,
-        };
-        if candidate_starts.is_empty() {
+        let Some(claims) = self.claims.get_mut(&peer) else {
             return;
-        }
-        if let Some(claims) = self.claims.get_mut(&peer) {
-            for start in candidate_starts {
-                if let Some(claim) = claims.spans.remove(&start) {
-                    self.used_bytes = self.used_bytes.saturating_sub(64);
-                    if let Some(rollback) = rollback.as_deref_mut() {
-                        rollback
-                            .claims
-                            .push(ClaimEdit::Released { peer, start, claim });
-                    }
+        };
+        let mut next_start = claims
+            .spans
+            .range(..=ch_start)
+            .next_back()
+            .filter(|(_, claim)| claim.end > ch_start)
+            .map_or(ch_start, |(&s, _)| s);
+        while next_start < ch_end {
+            let Some((&start, claim)) = claims.spans.range(next_start..ch_end).next() else {
+                break;
+            };
+            let claim_end = claim.end;
+            next_start = claim_end.max(start.saturating_add(1));
+            if !Self::has_parked_overlap(&self.changes, peer, start, claim_end) {
+                let claim = claims.spans.remove(&start).unwrap();
+                self.used_bytes = self.used_bytes.saturating_sub(CLAIM_ENTRY_BYTES);
+                if let Some(rollback) = rollback.as_deref_mut() {
+                    rollback
+                        .claims
+                        .push(ClaimEdit::Released { peer, start, claim });
                 }
             }
-            if claims.spans.is_empty() {
-                self.claims.remove(&peer);
-            }
+        }
+        if claims.spans.is_empty() {
+            self.claims.remove(&peer);
         }
     }
 
-    /// Clear remaining `awaited` entries once no parked changes or claims remain.
-    fn clear_awaited_if_idle(&mut self, mut rollback: Option<&mut PendingChangesRollback>) {
-        if !self.changes.is_empty() || !self.claims.is_empty() || self.awaited.is_empty() {
-            return;
-        }
-        for (peer, previous) in self.awaited.drain() {
-            if let Some(rollback) = rollback.as_deref_mut() {
-                rollback.claims.push(ClaimEdit::Awaited {
-                    peer,
-                    previous: Some(previous),
-                });
+    /// Clear remaining `awaited` entries once no parked changes or claims remain,
+    /// and shrink sparse maps after a drain pass.
+    fn finish_drain(&mut self, mut rollback: Option<&mut PendingChangesRollback>) {
+        if self.changes.is_empty() && self.claims.is_empty() && !self.awaited.is_empty() {
+            for (peer, previous) in self.awaited.drain() {
+                if let Some(rollback) = rollback.as_deref_mut() {
+                    rollback.claims.push(ClaimEdit::Awaited {
+                        peer,
+                        previous: Some(previous),
+                    });
+                }
             }
         }
-        if self.awaited.capacity() > 64 {
-            self.awaited.shrink_to_fit();
-        }
+        loro_common::shrink_map_if_sparse(&mut self.changes, 64);
+        loro_common::shrink_map_if_sparse(&mut self.claims, 64);
+        loro_common::shrink_map_if_sparse(&mut self.awaited, 64);
     }
 
     pub(crate) fn version_range(&self) -> VersionRange {
@@ -835,7 +843,7 @@ impl OpLog {
             }
             let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
             self.pending_changes
-                .release_claims_below(id.peer, known_end, rollback);
+                .on_change_applied(id.peer, known_end, rollback);
             let upper_excl = known_end.min(id.counter.saturating_add(1));
             if upper_excl <= 0 {
                 continue;
@@ -866,10 +874,22 @@ impl OpLog {
                         ChangeState::DependsOnTrimmedHistory => {
                             let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
                             self.pending_changes
-                                .release_discarded_claim(&pending_change.change, rollback);
+                                .on_change_discarded(&pending_change.change, rollback);
                             dropped_trimmed = true;
                         }
-                        ChangeState::Applied => {}
+                        ChangeState::Applied => {
+                            if pending_change.id.peer != id.peer {
+                                let peer = pending_change.id.peer;
+                                let peer_known_end = self.dag.vv().get(&peer).copied().unwrap_or(0);
+                                let rollback =
+                                    self.import_rollback.as_mut().map(|r| &mut r.pending);
+                                self.pending_changes.on_change_applied(
+                                    peer,
+                                    peer_known_end,
+                                    rollback,
+                                );
+                            }
+                        }
                         ChangeState::AwaitingMissingDependency(miss_dep) => {
                             self.push_pending_change(miss_dep, pending_change, false)?;
                         }
@@ -878,7 +898,7 @@ impl OpLog {
             }
         }
         let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
-        self.pending_changes.clear_awaited_if_idle(rollback);
+        self.pending_changes.finish_drain(rollback);
         Ok(dropped_trimmed)
     }
 
@@ -1492,6 +1512,12 @@ mod shallow_cut_tests {
         assert_eq!(doc.shallow_since_frontiers(), root);
         assert!(doc.shallow_since_vv().to_vv().includes_id(ID::new(1, 0)));
         assert_eq!(doc.oplog_vv(), cut_vv);
+        {
+            let oplog = doc.oplog().lock();
+            assert_eq!(oplog.pending_changes_len(), 1);
+            assert!(!oplog.pending_changes.claims.is_empty());
+            assert!(!oplog.pending_changes.awaited.is_empty());
+        }
         ParkedBelowCut {
             doc,
             p1,
@@ -1508,6 +1534,19 @@ mod shallow_cut_tests {
         let ParkedBelowCut {
             doc, p1, parked, ..
         } = fx;
+        {
+            let oplog = doc.oplog().lock();
+            assert_eq!(oplog.pending_changes_len(), 0);
+            assert!(
+                oplog.pending_changes.claims.is_empty(),
+                "discarded DependsOnTrimmedHistory change must release its claim"
+            );
+            assert!(
+                oplog.pending_changes.awaited.is_empty(),
+                "awaited map must clear when no pending changes remain"
+            );
+            assert_eq!(oplog.pending_changes.used_bytes(), 0);
+        }
         assert_eq!(doc.oplog_vv(), p1.oplog_vv());
         assert_eq!(doc.state_frontiers(), doc.oplog_frontiers());
         assert_eq!(doc.get_text("t").to_string(), p1.get_text("t").to_string());
@@ -1720,29 +1759,51 @@ mod shallow_cut_tests {
     }
 
     #[test]
-    fn trimmed_dep_pending_change_releases_claim_and_clears_awaited() {
-        let fx = shallow_doc_with_parked_change_below_the_cut();
-        {
-            let oplog = fx.doc.oplog().lock();
-            assert_eq!(oplog.pending_changes_len(), 1);
-            assert!(!oplog.pending_changes.claims.is_empty());
-            assert!(!oplog.pending_changes.awaited.is_empty());
-        }
-        let unlock = fx.p1.export(ExportMode::updates(&fx.cut_vv)).unwrap();
-        assert_eq!(
-            fx.doc.import(&unlock).unwrap_err(),
-            LoroError::ImportUpdatesThatDependsOnOutdatedVersion
-        );
-        let oplog = fx.doc.oplog().lock();
-        assert_eq!(oplog.pending_changes_len(), 0);
+    fn cross_peer_applied_pending_change_releases_claim_and_rolls_back() {
+        let p1 = peer(1);
+        p1.get_map("m").insert("a", 1).unwrap();
+        p1.commit_then_renew();
+        let u_p1 = p1.export(ExportMode::all_updates()).unwrap();
+
+        let p2 = peer(2);
+        p2.import(&u_p1).unwrap();
+        p2.get_map("m").insert("b", 2).unwrap();
+        p2.commit_then_renew();
+        let u_p2 = p2.export(ExportMode::updates(&p1.oplog_vv())).unwrap();
+        let snap_both = p2.export(ExportMode::Snapshot).unwrap();
+
+        let doc = LoroDoc::new_auto_commit();
+        assert!(doc.import(&u_p2).unwrap().pending.is_some());
+        import_snapshot_keeping_pending(&doc, &snap_both);
+
+        let mut oplog = doc.oplog().lock();
+        assert_eq!(oplog.pending_changes_len(), 1);
+        assert!(oplog.pending_changes.claims.contains_key(&2));
+        assert_eq!(oplog.pending_changes.awaited.get(&1), Some(&0));
+
+        // Pop peer 1's slot when peer 2's parked change is already applied in the DAG.
+        // Cross-peer `ChangeState::Applied` must release peer 2's claim and clear `awaited`,
+        // and rollback must restore both.
+        oplog.begin_import_rollback();
+        oplog.try_apply_pending(vec![ID::new(1, 0)], None).unwrap();
+        assert!(oplog.pending_changes.is_empty());
         assert!(
             oplog.pending_changes.claims.is_empty(),
-            "discarded DependsOnTrimmedHistory change must release its claim"
+            "cross-peer ChangeState::Applied must release the popped change's claim"
         );
         assert!(
             oplog.pending_changes.awaited.is_empty(),
-            "awaited map must clear when no pending changes remain"
+            "awaited must clear once cross-peer claim is released"
         );
         assert_eq!(oplog.pending_changes.used_bytes(), 0);
+
+        {
+            let mut state = doc.app_state().lock();
+            oplog.rollback_import(&mut state);
+        }
+        assert_eq!(oplog.pending_changes_len(), 1);
+        assert!(oplog.pending_changes.claims.contains_key(&2));
+        assert_eq!(oplog.pending_changes.awaited.get(&1), Some(&0));
+        assert!(oplog.pending_changes.used_bytes() > 0);
     }
 }

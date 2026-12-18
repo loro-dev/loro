@@ -88,11 +88,7 @@ impl Op {
                 *slice = append_only_bytes::BytesSlice::from_bytes(slice.as_bytes());
             }
             InnerContent::List(InnerListOp::Insert { slice, .. }) => {
-                if let Repr::Shared { values, .. } = &slice.0 {
-                    if values.len() != slice.len() || Arc::strong_count(values) > 1 {
-                        *slice = ValueSlice::new(slice.as_slice().to_vec());
-                    }
-                }
+                slice.detach();
             }
             _ => {}
         }
@@ -432,6 +428,15 @@ impl ValueSlice {
             start: range.start as u32,
             end,
         })
+    }
+
+    /// Detach from a shared block buffer if this slice subsets it or shares ownership.
+    pub(crate) fn detach(&mut self) {
+        if let Repr::Shared { values, .. } = &self.0 {
+            if values.len() != self.len() || Arc::strong_count(values) > 1 {
+                *self = Self::new(self.as_slice().to_vec());
+            }
+        }
     }
 
     /// Points this slice at `to` if it points at `from`.

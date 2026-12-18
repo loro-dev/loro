@@ -160,87 +160,108 @@ loom::lazy_static! {
     static ref DETACHED_EDGES: Mutex<()> = Mutex::new(());
 }
 
-fn check_detached_cycle(target_ptr: usize, child: &Handler) -> LoroResult<()> {
-    let mut visited = FxHashSet::default();
-    let mut stack = vec![child.clone()];
-    while let Some(h) = stack.pop() {
-        match h {
-            Handler::Map(m) => {
-                if let MaybeDetached::Detached(d) = &m.inner {
-                    let ptr = Arc::as_ptr(d) as usize;
-                    if ptr == target_ptr {
-                        return Err(LoroError::ArgErr(
-                            "Cannot insert a detached container into itself or its descendant"
-                                .into(),
-                        ));
-                    }
-                    if visited.insert(ptr) {
-                        let guard = d.lock();
-                        for v in guard.value.values() {
-                            if let ValueOrHandler::Handler(ch) = v {
-                                stack.push(ch.clone());
-                            }
-                        }
-                    }
-                }
+struct DetachedEdgesGuard {
+    _guard: crate::sync::MutexGuard<'static, ()>,
+}
+
+impl DetachedEdgesGuard {
+    fn insert_edge<T>(
+        parent: &Arc<Mutex<DetachedInner<T>>>,
+        child: &Handler,
+        mutate: impl FnOnce(&mut T, ValueOrHandler) -> LoroResult<Option<ValueOrHandler>>,
+    ) -> LoroResult<Option<ValueOrHandler>> {
+        let guard = Self {
+            _guard: DETACHED_EDGES.lock(),
+        };
+        guard.check_detached_cycle(Arc::as_ptr(parent) as usize, child)?;
+        mutate(
+            &mut parent.lock().value,
+            ValueOrHandler::Handler(child.clone()),
+        )
+    }
+
+    fn check_detached_cycle(&self, target_ptr: usize, child: &Handler) -> LoroResult<()> {
+        visit_detached_graph(child, |_, ptr| {
+            if ptr == Some(target_ptr) {
+                return Err(LoroError::ArgErr(
+                    "Cannot insert a detached container into itself or its descendant".into(),
+                ));
             }
-            Handler::List(l) => {
-                if let MaybeDetached::Detached(d) = &l.inner {
+            Ok(())
+        })
+    }
+}
+
+impl Handler {
+    fn detached_children(&self) -> Option<(usize, Vec<Handler>)> {
+        fn collect_values<'a>(values: impl Iterator<Item = &'a ValueOrHandler>) -> Vec<Handler> {
+            values
+                .filter_map(|v| match v {
+                    ValueOrHandler::Handler(h) => Some(h.clone()),
+                    ValueOrHandler::Value(_) => None,
+                })
+                .collect()
+        }
+
+        match self {
+            Handler::Map(m) => match &m.inner {
+                MaybeDetached::Detached(d) => {
                     let ptr = Arc::as_ptr(d) as usize;
-                    if ptr == target_ptr {
-                        return Err(LoroError::ArgErr(
-                            "Cannot insert a detached container into itself or its descendant"
-                                .into(),
-                        ));
-                    }
-                    if visited.insert(ptr) {
-                        let guard = d.lock();
-                        for v in guard.value.iter() {
-                            if let ValueOrHandler::Handler(ch) = v {
-                                stack.push(ch.clone());
-                            }
-                        }
-                    }
+                    let children = collect_values(d.lock().value.values());
+                    Some((ptr, children))
                 }
-            }
-            Handler::MovableList(l) => {
-                if let MaybeDetached::Detached(d) = &l.inner {
+                MaybeDetached::Attached(_) => None,
+            },
+            Handler::List(l) => match &l.inner {
+                MaybeDetached::Detached(d) => {
                     let ptr = Arc::as_ptr(d) as usize;
-                    if ptr == target_ptr {
-                        return Err(LoroError::ArgErr(
-                            "Cannot insert a detached container into itself or its descendant"
-                                .into(),
-                        ));
-                    }
-                    if visited.insert(ptr) {
-                        let guard = d.lock();
-                        for v in guard.value.iter() {
-                            if let ValueOrHandler::Handler(ch) = v {
-                                stack.push(ch.clone());
-                            }
-                        }
-                    }
+                    let children = collect_values(d.lock().value.iter());
+                    Some((ptr, children))
                 }
-            }
-            Handler::Tree(t) => {
-                if let MaybeDetached::Detached(d) = &t.inner {
+                MaybeDetached::Attached(_) => None,
+            },
+            Handler::MovableList(l) => match &l.inner {
+                MaybeDetached::Detached(d) => {
                     let ptr = Arc::as_ptr(d) as usize;
-                    if ptr == target_ptr {
-                        return Err(LoroError::ArgErr(
-                            "Cannot insert a detached container into itself or its descendant"
-                                .into(),
-                        ));
-                    }
-                    if visited.insert(ptr) {
-                        for meta in t.detached_meta_maps() {
-                            stack.push(Handler::Map(meta));
-                        }
-                    }
+                    let children = collect_values(d.lock().value.iter());
+                    Some((ptr, children))
                 }
-            }
-            Handler::Text(_) | Handler::Unknown(_) => {}
+                MaybeDetached::Attached(_) => None,
+            },
+            Handler::Tree(t) => match &t.inner {
+                MaybeDetached::Detached(d) => {
+                    let ptr = Arc::as_ptr(d) as usize;
+                    let children = t
+                        .detached_meta_maps()
+                        .into_iter()
+                        .map(Handler::Map)
+                        .collect();
+                    Some((ptr, children))
+                }
+                MaybeDetached::Attached(_) => None,
+            },
+            Handler::Text(_) | Handler::Unknown(_) => None,
             #[cfg(feature = "counter")]
-            Handler::Counter(_) => {}
+            Handler::Counter(_) => None,
+        }
+    }
+}
+
+fn visit_detached_graph(
+    root: &Handler,
+    mut visit: impl FnMut(&Handler, Option<usize>) -> LoroResult<()>,
+) -> LoroResult<()> {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root.clone()];
+    while let Some(h) = stack.pop() {
+        if let Some((ptr, children)) = h.detached_children() {
+            if !visited.insert(ptr) {
+                continue;
+            }
+            visit(&h, Some(ptr))?;
+            stack.extend(children);
+        } else {
+            visit(&h, None)?;
         }
     }
     Ok(())
@@ -452,49 +473,20 @@ fn attach_new_child_with_txn<H: HandlerTrait>(
 }
 
 fn ensure_handler_not_attached_to_other_doc(handler: &Handler, doc: &LoroDoc) -> LoroResult<()> {
-    if let Some(a) = handler.attached_handler() {
-        if Arc::ptr_eq(&a.doc.inner, &doc.inner) {
-            // Attaching a container of the same doc copies it
-            return ensure_no_unknown_container_in_attached(handler);
-        }
-
-        return Err(LoroError::ArgErr(
-            "Cannot insert a container attached to another LoroDoc".into(),
-        ));
-    }
-
-    let check_values = |values: &mut dyn Iterator<Item = &ValueOrHandler>| {
-        for v in values {
-            if let ValueOrHandler::Handler(h) = v {
-                ensure_handler_not_attached_to_other_doc(h, doc)?;
+    visit_detached_graph(handler, |h, _| {
+        if let Some(a) = h.attached_handler() {
+            if Arc::ptr_eq(&a.doc.inner, &doc.inner) {
+                // Attaching a container of the same doc copies it
+                return ensure_no_unknown_container_in_attached(h);
             }
+
+            return Err(LoroError::ArgErr(
+                "Cannot insert a container attached to another LoroDoc".into(),
+            ));
         }
+
         Ok(())
-    };
-
-    match handler {
-        Handler::Map(m) => match &m.inner {
-            MaybeDetached::Detached(d) => check_values(&mut d.lock().value.values()),
-            MaybeDetached::Attached(_) => Ok(()),
-        },
-        Handler::List(l) => match &l.inner {
-            MaybeDetached::Detached(d) => check_values(&mut d.lock().value.iter()),
-            MaybeDetached::Attached(_) => Ok(()),
-        },
-        Handler::MovableList(l) => match &l.inner {
-            MaybeDetached::Detached(d) => check_values(&mut d.lock().value.iter()),
-            MaybeDetached::Attached(_) => Ok(()),
-        },
-        Handler::Tree(t) => {
-            for meta in t.detached_meta_maps() {
-                ensure_handler_not_attached_to_other_doc(&Handler::Map(meta), doc)?;
-            }
-            Ok(())
-        }
-        Handler::Text(_) | Handler::Unknown(_) => Ok(()),
-        #[cfg(feature = "counter")]
-        Handler::Counter(_) => Ok(()),
-    }
+    })
 }
 
 const UNKNOWN_CONTAINER_CREATION_ERR_SUFFIX: &str = ": the type is unknown to this version of Loro";
@@ -623,11 +615,9 @@ impl<T> MaybeDetached<T> {
             Self::Attached(parent) => parent.with_txn(|txn| attached(txn, child)),
             Self::Detached(parent) => {
                 let handler = child.to_handler();
-                let replaced = {
-                    let _edges = DETACHED_EDGES.lock();
-                    check_detached_cycle(Arc::as_ptr(parent) as usize, &handler)?;
-                    detached(&mut parent.lock().value, ValueOrHandler::Handler(handler))?
-                };
+                let replaced = DetachedEdgesGuard::insert_edge(parent, &handler, |inner, val| {
+                    detached(inner, val)
+                })?;
                 // Releasing an attached child may drop the last document handle.
                 drop(replaced);
                 Ok(child)
@@ -3889,6 +3879,8 @@ impl MapHandler {
     {
         match &self.inner {
             MaybeDetached::Detached(m) => {
+                // Clone and release the node lock before invoking `f` so user callbacks
+                // cannot deadlock by re-entering or reading other detached containers.
                 let entries = m.lock().value.clone();
                 for (k, v) in entries {
                     f(&k, v);
@@ -5308,5 +5300,67 @@ mod test {
             detached.get_slice_deep_value(0, 1),
             Err(LoroError::MisuseDetachedContainer { .. })
         ));
+    }
+
+    #[test]
+    fn detached_container_cycles_are_rejected() {
+        // Map self-cycle
+        let m1 = MapHandler::new_detached();
+        assert!(m1.insert_container("self", m1.clone()).is_err());
+
+        // Map <-> Map mutual cycle
+        let m2 = MapHandler::new_detached();
+        m1.insert_container("m2", m2.clone()).unwrap();
+        assert!(m2.insert_container("m1", m1.clone()).is_err());
+
+        // List self-cycle & mutual cycle with Map
+        let l1 = ListHandler::new_detached();
+        assert!(l1.insert_container(0, l1.clone()).is_err());
+        m2.insert_container("l1", l1.clone()).unwrap();
+        assert!(l1.insert_container(0, m1.clone()).is_err());
+
+        // MovableList insert_container & set_container cycle
+        let ml = MovableListHandler::new_detached();
+        assert!(ml.insert_container(0, ml.clone()).is_err());
+        ml.insert(0, 1).unwrap();
+        assert!(ml.set_container(0, ml.clone()).is_err());
+
+        // Detached Tree -> node meta Map -> Tree cycle
+        let tree = crate::handler::TreeHandler::new_detached();
+        let node = tree.create(None.into()).unwrap();
+        let meta = tree.get_meta(node).unwrap();
+        assert!(meta.insert_container("tree", tree.clone()).is_err());
+
+        // Dropping all detached handlers must not leak or deadlock; attaching valid graph works.
+        let doc = LoroDoc::new_auto_commit();
+        doc.get_map("root").insert_container("m1", m1).unwrap();
+        doc.commit_then_renew();
+        assert_ne!(doc.get_deep_value(), LoroValue::Null);
+    }
+
+    #[test]
+    fn concurrent_detached_edges_cannot_close_a_cycle() {
+        let rounds = if cfg!(miri) { 2 } else { 16 };
+        let children = if cfg!(miri) { 4 } else { 100 };
+        for _ in 0..rounds {
+            let a = MapHandler::new_detached();
+            let b = MapHandler::new_detached();
+            for i in 0..children {
+                a.insert_container(&i.to_string(), MapHandler::new_detached())
+                    .unwrap();
+                b.insert_container(&i.to_string(), MapHandler::new_detached())
+                    .unwrap();
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let ab = scope.spawn(|| {
+                    start.wait();
+                    a.insert_container("b", b.clone()).is_ok()
+                });
+                start.wait();
+                let ba = b.insert_container("a", a.clone()).is_ok();
+                assert_ne!(ab.join().unwrap(), ba);
+            });
+        }
     }
 }

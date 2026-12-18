@@ -1,6 +1,6 @@
 # Arena Parent Links
 
-Verified against code 2026-12-04.
+Verified against code 2026-12-18.
 
 `SharedArena` (`crates/loro-internal/src/arena.rs`) stores each container's
 parent. Liveness (`DocState::is_deleted`), paths (`DocState::get_path`,
@@ -78,9 +78,11 @@ lock, and event emission (`with_ancestors`) under no document lock. So:
   with writers. JSONPath (`jsonpath/jsonpath_impl.rs::DocBackend`) reads/decodes
   through `DocState` and looks up `SharedArena` IDs separately.
 
-It holds weak references to the change store, so the arena does not keep the
-store alive. `SharedArena::fork` drops it (it would read the source document's
-op log).
+It holds weak references to the change store (`creator_resolver`) and to the
+state KV store (`parent_resolver` via `WeakKvWrapper` in
+`InnerStore::ensure_parent_resolver_installed`), so the arena does not keep
+either store alive when dropped or reset. `SharedArena::fork` drops both (they
+would read the source document's stores).
 
 ## When there is no parent
 

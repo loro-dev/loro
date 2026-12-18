@@ -1,27 +1,86 @@
-use crate::FxHashMap;
+use crate::{shrink_map_if_sparse, FxHashMap, HashMapEntry};
 use serde::{Deserialize, Serialize};
-use std::slice;
 use std::sync::LazyLock;
 use std::{
     fmt::Display,
-    num::NonZeroU64,
     ops::Deref,
     sync::{Arc, Mutex, Weak},
 };
-
-const INLINE_TAG: u8 = 0b_01;
-const TAG_MASK: u64 = 0b_11;
-const LEN_OFFSET: u64 = 4;
-const LEN_MASK: u64 = 0xF0;
 
 #[derive(Clone)]
 pub struct InternalString {
     data: InternalStringData,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum InlineLen {
+    L0 = 1,
+    L1 = 2,
+    L2 = 3,
+    L3 = 4,
+    L4 = 5,
+    L5 = 6,
+    L6 = 7,
+    L7 = 8,
+}
+
+#[derive(Clone, Copy)]
+struct InlineStr {
+    // Encodes `len + 1` in `1..=8`, leaving `0` and `9..=255` as niches so both
+    // `InternalString` and `Option<InternalString>` share the same compact layout
+    // (8B on 32-bit targets, 16B on 64-bit targets).
+    len_plus_one: InlineLen,
+    buf: [u8; 7],
+}
+
+impl InlineStr {
+    const MAX_LEN: usize = 7;
+
+    const fn empty() -> Self {
+        Self {
+            len_plus_one: InlineLen::L0,
+            buf: [0; Self::MAX_LEN],
+        }
+    }
+
+    #[inline]
+    fn try_from_str(s: &str) -> Option<Self> {
+        let len_plus_one = match s.len() {
+            0 => InlineLen::L0,
+            1 => InlineLen::L1,
+            2 => InlineLen::L2,
+            3 => InlineLen::L3,
+            4 => InlineLen::L4,
+            5 => InlineLen::L5,
+            6 => InlineLen::L6,
+            7 => InlineLen::L7,
+            _ => return None,
+        };
+        let mut buf = [0u8; Self::MAX_LEN];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Some(Self { len_plus_one, buf })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        (self.len_plus_one as u8 - 1) as usize
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `InlineStr` is private to this module and is only constructed by
+        // `Self::empty()` (`len == 0`) or `Self::try_from_str(s)` (`s` is valid UTF-8
+        // of length `len <= 7` copied into `buf[..len]`). Neither field is mutated
+        // afterwards, so `self.len() <= self.buf.len()` and `&self.buf[..self.len()]`
+        // is valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len()]) }
+    }
+}
+
 #[derive(Clone)]
 enum InternalStringData {
-    Inline(NonZeroU64),
+    Inline(InlineStr),
     Dynamic(Arc<InternedStr>),
 }
 
@@ -80,11 +139,8 @@ impl<'de> Deserialize<'de> for InternalString {
 
 impl Default for InternalString {
     fn default() -> Self {
-        let v: u64 = INLINE_TAG as u64;
         Self {
-            // SAFETY: `INLINE_TAG` (`0b01`) is non-zero, so `v != 0`. The encoded
-            // length in bits 4..8 is 0, so the empty slice is trivially valid UTF-8.
-            data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
+            data: InternalStringData::Inline(InlineStr::empty()),
         }
     }
 }
@@ -92,28 +148,9 @@ impl Default for InternalString {
 impl InternalString {
     pub fn as_str(&self) -> &str {
         match &self.data {
-            InternalStringData::Inline(inline) => {
-                let len = ((inline.get() & LEN_MASK) >> LEN_OFFSET) as usize;
-                let src = inline_atom_slice(inline);
-                // SAFETY: Every `Inline` value is constructed by `Default` (`len == 0`) or
-                // `From<&str>` (`len <= 7`), which stores `len` in `LEN_MASK` and copies a
-                // valid UTF-8 `&str` of exact length `len` into `src[..len]` without ever
-                // mutating it afterwards. Thus `len <= src.len()` and `&src[..len]` is valid UTF-8.
-                unsafe { std::str::from_utf8_unchecked(&src[..len]) }
-            }
+            InternalStringData::Inline(inline) => inline.as_str(),
             InternalStringData::Dynamic(dynamic) => &dynamic.0,
         }
-    }
-}
-
-impl InternalStringData {
-    fn new_inline(inline: NonZeroU64) -> Self {
-        debug_assert_eq!((inline.get() & TAG_MASK) as u8, INLINE_TAG);
-        Self::Inline(inline)
-    }
-
-    fn new_dynamic(dynamic: Arc<InternedStr>) -> Self {
-        Self::Dynamic(dynamic)
     }
 }
 
@@ -126,54 +163,15 @@ impl AsRef<str> for InternalString {
 impl From<&str> for InternalString {
     #[inline]
     fn from(s: &str) -> Self {
-        if s.len() <= 7 {
-            let mut v: u64 = (INLINE_TAG as u64) | ((s.len() as u64) << LEN_OFFSET);
-            let arr = inline_atom_slice_mut(&mut v);
-            arr[..s.len()].copy_from_slice(s.as_bytes());
+        if let Some(inline) = InlineStr::try_from_str(s) {
             Self {
-                // SAFETY: `inline_atom_slice_mut` only writes to the 7 non-tag bytes
-                // (bytes 1..8 on little-endian, 0..7 on big-endian), leaving the lowest
-                // byte intact with `INLINE_TAG` (`0b01`) set, so `v != 0`.
-                data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
+                data: InternalStringData::Inline(inline),
             }
         } else {
-            let ans: Arc<InternedStr> = get_or_init_internalized_string(s);
             Self {
-                data: InternalStringData::new_dynamic(ans),
+                data: InternalStringData::Dynamic(get_or_init_internalized_string(s)),
             }
         }
-    }
-}
-
-#[inline(always)]
-fn inline_atom_slice(x: &NonZeroU64) -> &[u8] {
-    let x: *const NonZeroU64 = x;
-    let mut data = x.cast::<u8>();
-    // SAFETY: `NonZeroU64` has size 8 with all 8 bytes initialized (no padding), and
-    // `u8` has alignment 1. Skipping the lowest byte (byte 0 on little-endian; byte 7
-    // on big-endian) leaves 7 contiguous initialized bytes within `x`, validly borrowed
-    // for the lifetime of `x`.
-    unsafe {
-        if cfg!(target_endian = "little") {
-            data = data.add(1);
-        }
-        slice::from_raw_parts(data, 7)
-    }
-}
-
-#[inline(always)]
-fn inline_atom_slice_mut(x: &mut u64) -> &mut [u8] {
-    let x: *mut u64 = x;
-    let mut data = x.cast::<u8>();
-    // SAFETY: `u64` has size 8 with all 8 bytes initialized (no padding), `x` is
-    // uniquely borrowed, and `u8` has alignment 1. Skipping the lowest byte (byte 0 on
-    // little-endian; byte 7 on big-endian) yields 7 contiguous mutable bytes within `x`
-    // without touching the tag/length byte, valid for the lifetime of `x`.
-    unsafe {
-        if cfg!(target_endian = "little") {
-            data = data.add(1);
-        }
-        slice::from_raw_parts_mut(data, 7)
     }
 }
 
@@ -220,12 +218,10 @@ impl Drop for InternedStr {
         // the allocator cannot free or reuse `self`'s address until after `drop` returns.
         // Therefore `std::ptr::eq(entry.get().as_ptr(), self)` is true if and only if
         // the map still points to this exact dying `InternedStr` instance.
-        if let std::collections::hash_map::Entry::Occupied(entry) = set.entry(self.0.clone()) {
+        if let HashMapEntry::Occupied(entry) = set.entry(self.0.clone()) {
             if std::ptr::eq(entry.get().as_ptr(), self) {
                 entry.remove();
-                if set.capacity() > 128 && set.len() * 4 < set.capacity() {
-                    set.shrink_to_fit();
-                }
+                shrink_map_if_sparse(&mut set, 128);
             }
         }
     }
@@ -289,13 +285,13 @@ mod tests {
     }
 
     #[test]
-    fn test_string_cache() {
-        let s1 = InternalString::from("hello");
-        let s3 = InternalString::from("world");
-
-        // Content should match
-        assert_eq!("hello", s1.as_str());
-        assert_eq!(s3.as_str(), "world");
+    fn option_internal_string_uses_niche() {
+        assert_eq!(
+            std::mem::size_of::<Option<InternalString>>(),
+            std::mem::size_of::<InternalString>()
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<InternalString>(), 8);
     }
 
     #[cfg(all(miri, target_pointer_width = "32"))]

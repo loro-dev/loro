@@ -245,7 +245,7 @@ mod cache {
     }
 
     impl RichtextState {
-        pub(super) fn clear_cache(&mut self) {
+        pub(crate) fn clear_cache(&mut self) {
             self.cached_cursor = None;
         }
 
@@ -1433,10 +1433,6 @@ impl RichtextState {
             .saturating_add(bytes_len)
             .saturating_add(entity_len.saturating_mul(24))
             .saturating_add(style_bytes)
-    }
-
-    pub(crate) fn reclaim_auxiliary_caches(&mut self) {
-        self.clear_cache();
     }
 
     pub(crate) fn from_chunks<I: Iterator<Item = impl Into<RichtextStateChunk>>>(i: I) -> Self {

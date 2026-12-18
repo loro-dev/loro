@@ -1509,9 +1509,10 @@ impl InnerStore {
         if self.parent_resolver_installed {
             return;
         }
-        let kv = self.kv.arc_clone();
+        let kv = self.kv.downgrade();
         self.arena
             .set_parent_resolver(Some(move |child_id: ContainerID| {
+                let kv = kv.upgrade()?;
                 let k = child_id.to_bytes();
                 let v = kv.get(&k)?;
                 let c = ContainerWrapper::new_from_bytes(v);
@@ -2004,5 +2005,28 @@ mod tests {
         store.remove_created(&created);
         assert_eq!(store.live_pages, 0);
         assert!(store.pages.is_empty());
+    }
+
+    #[test]
+    fn dropping_inner_store_releases_parent_resolver_kv_store() {
+        let arena = SharedArena::new();
+        arena.set_creator_resolver(|_, _| crate::arena::CreatorOp::Absent);
+        let root_id = ContainerID::new_root("root", ContainerType::Map);
+        let child_id = ContainerID::new_normal(ID::new(1, 0), ContainerType::Text);
+        let child_idx = arena.register_container(&child_id);
+        let value = encoded_container_header(ContainerType::Text, Some(root_id));
+        let bytes = kv_bytes_with_entry(child_id, value);
+
+        let mut store = InnerStore::new(arena.clone(), Configure::default());
+        store.decode_twice(bytes, Bytes::new()).unwrap();
+        let kv_weak = store.kv.downgrade();
+        assert!(kv_weak.upgrade().is_some());
+
+        drop(store);
+        assert!(
+            kv_weak.upgrade().is_none(),
+            "parent_resolver must hold a Weak KvStore so dropping InnerStore frees it"
+        );
+        assert_eq!(arena.get_parent(child_idx), None);
     }
 }

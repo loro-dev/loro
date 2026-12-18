@@ -1,6 +1,6 @@
 # Dead Container Cache
 
-Verified against code 2026-11-23; `presence` and `is_deleted_uncached` 2026-12-04.
+Verified against code 2026-12-18; `presence` and `is_deleted_uncached` 2026-12-04.
 
 `DocState::is_deleted` (`crates/loro-internal/src/state/dead_containers_cache.rs`)
 answers whether a container is unreachable from a root: it walks the arena
@@ -60,9 +60,9 @@ walk and assert that no cached entry on the chain contradicts the result.
 
 `DeadContainersCache::clear_revivable` replaces the set with a fresh empty set,
 releasing its allocation. Its entries are plain `ContainerIdx` values, so this
-does not walk the table. The full `clear` also uses this path for `revivable`;
-it retains the `final_deletions` allocation. Reusing the revivable table with
-`HashSet::clear` would scan its peak capacity whenever a deleted-container
+does not walk the table. The full `clear` replaces both `final_deletions` and
+`revivable` with fresh empty sets, releasing both allocations. Reusing a large
+table with `HashSet::clear` would scan its peak capacity whenever a deleted-container
 query inserts even one entry before the next move, making a loop of queries
 and moves quadratic after caching many deleted containers. Empty caches need
 no allocation.

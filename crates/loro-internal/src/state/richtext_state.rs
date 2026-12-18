@@ -1150,7 +1150,7 @@ impl RichtextState {
 
     pub(crate) fn reclaim_auxiliary_caches(&mut self) {
         match &mut self.state {
-            TextStorage::Rich(inner) => inner.reclaim_auxiliary_caches(),
+            TextStorage::Rich(inner) => inner.clear_cache(),
             TextStorage::Packed(packed) => packed.compact_sources(),
             TextStorage::Loader(_) => {}
         }
