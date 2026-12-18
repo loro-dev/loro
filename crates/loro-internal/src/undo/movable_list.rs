@@ -96,16 +96,19 @@ impl ElementRemap {
         self.pending_text_style_rechecks = Vec::new();
     }
 
-    pub(super) fn needs_provenance_prune(&self) -> bool {
-        self.provenance.needs_prune() || self.position_provenance.needs_prune()
+    pub(super) fn needs_provenance_prune(&self, stack_shrunk: bool) -> bool {
+        self.provenance.needs_prune(stack_shrunk)
+            || self.position_provenance.needs_prune(stack_shrunk)
     }
 
     pub(super) fn prune_provenance(
         &mut self,
         live_spans: &[(loro_common::Counter, loro_common::Counter)],
+        stack_shrunk: bool,
     ) -> bool {
-        let values = self.provenance.prune(live_spans);
-        let positions = self.position_provenance.prune(live_spans);
+        let values = self.provenance.needs_prune(stack_shrunk) && self.provenance.prune(live_spans);
+        let positions = self.position_provenance.needs_prune(stack_shrunk)
+            && self.position_provenance.prune(live_spans);
         values || positions
     }
 

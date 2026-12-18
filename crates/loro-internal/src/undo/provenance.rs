@@ -12,9 +12,11 @@
 //! what was restored from what ([`Provenance`]). `undo::ownership` applies
 //! the rule to a step.
 
+use std::sync::{Arc, Weak};
+
 use loro_common::{
-    CompactIdLp, Counter, FxHashMap, HasIdSpan, IdLp, IdSpan, InternalString, Lamport, PeerID,
-    TreeID, ID,
+    CompactIdLp, Counter, FxHashMap, FxHashSet, HasIdSpan, IdLp, IdSpan, InternalString, Lamport,
+    PeerID, TreeID, ID,
 };
 use smallvec::SmallVec;
 
@@ -86,6 +88,58 @@ struct TextStyleTargetKey {
     style_key: InternalString,
 }
 
+/// Interns merged `pinned_by` span slices via weak references so repeated
+/// covered text-style entries sharing the same older overlapping step set
+/// reuse one allocation without retaining dead slices.
+#[derive(Clone, Debug, Default)]
+struct PinnedPool {
+    entries: SmallVec<[Weak<[(Counter, Counter)]>; 4]>,
+}
+
+impl PartialEq for PinnedPool {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PinnedPool {}
+
+impl PinnedPool {
+    fn intern(&mut self, pins: &[(Counter, Counter)]) -> Arc<[(Counter, Counter)]> {
+        let mut found: Option<Arc<[(Counter, Counter)]>> = None;
+        self.entries.retain(|w| {
+            let Some(arc) = w.upgrade() else {
+                return false;
+            };
+            if found.is_none() && &*arc == pins {
+                found = Some(arc);
+            }
+            true
+        });
+        if let Some(arc) = found {
+            return arc;
+        }
+        let arc: Arc<[(Counter, Counter)]> = Arc::from(pins);
+        self.entries.push(Arc::downgrade(&arc));
+        arc
+    }
+
+    fn prune_dead(&mut self) {
+        self.entries.retain(|w| w.strong_count() > 0);
+        if self.entries.is_empty() && self.entries.spilled() {
+            self.entries = SmallVec::new();
+        }
+    }
+
+    fn estimated_extra_bytes(&self) -> usize {
+        if self.entries.spilled() {
+            self.entries.capacity() * std::mem::size_of::<Weak<[(Counter, Counter)]>>()
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RestoreLink {
     /// The op whose value/position `written` restored. May be path-compressed
@@ -99,10 +153,11 @@ struct RestoreLink {
     /// be dropped once no live step overlaps `[written_start, valid_until)` and
     /// none of `pinned_by` remains on the stacks.
     valid_until: Option<Counter>,
-    /// Older live steps whose anchor span actually overlapped `written` when
-    /// this expandable text style became covered (or conservatively could
-    /// overlap it). `None` for all non-expandable / disjoint / non-text entries.
-    pinned_by: Option<Box<[(Counter, Counter)]>>,
+    /// Merged, sorted, disjoint counter spans of older live steps whose CRDT
+    /// anchor span overlapped `written` when this expandable text style became
+    /// covered (shared via `Arc` across entries with identical pin sets).
+    /// `None` for all non-expandable / disjoint / non-text entries.
+    pinned_by: Option<Arc<[(Counter, Counter)]>>,
 }
 
 /// An older live step on `undo_stack`/`redo_stack` that may style a text
@@ -132,25 +187,32 @@ pub(crate) struct Provenance {
     latest_single: FxHashMap<SingleTargetKey, IdLp>,
     /// Non-superseded restore ops per `(text_container, style_key)`.
     active_text_styles: FxHashMap<TextStyleTargetKey, SmallVec<[IdLp; 2]>>,
+    /// Weak interning pool for shared `pinned_by` slices.
+    pinned_pool: PinnedPool,
     /// Number of entries in `restored_from` with `valid_until.is_some()`.
     superseded_count: usize,
     /// True when at least one entry may still point to another key in
     /// `restored_from`.
     has_chains: bool,
+    /// True when a new chain or superseded entry was added since the last
+    /// `prune` pass, so `prune` should run even if no stack item was removed.
+    prune_dirty: bool,
 }
 
 impl Provenance {
     pub(super) fn estimated_bytes(&self) -> usize {
         let links = self.restored_from.capacity() * std::mem::size_of::<(IdLp, RestoreLink)>();
-        let pinned: usize = self
-            .restored_from
-            .values()
-            .map(|l| {
-                l.pinned_by
-                    .as_ref()
-                    .map_or(0, |b| b.len() * std::mem::size_of::<(Counter, Counter)>())
-            })
-            .sum();
+        let mut seen_pinned: FxHashSet<usize> = FxHashSet::default();
+        let mut pinned = 0usize;
+        for link in self.restored_from.values() {
+            if let Some(arc) = &link.pinned_by {
+                let ptr = Arc::as_ptr(arc).cast::<()>() as usize;
+                if seen_pinned.insert(ptr) {
+                    pinned += arc.len() * std::mem::size_of::<(Counter, Counter)>()
+                        + 2 * std::mem::size_of::<usize>();
+                }
+            }
+        }
         let singles =
             self.latest_single.capacity() * std::mem::size_of::<(SingleTargetKey, IdLp)>();
         let text_table = self.active_text_styles.capacity()
@@ -166,12 +228,33 @@ impl Provenance {
                 }
             })
             .sum();
-        links + pinned + singles + text_table + text_spilled
+        links
+            + pinned
+            + self.pinned_pool.estimated_extra_bytes()
+            + singles
+            + text_table
+            + text_spilled
+    }
+
+    #[cfg(test)]
+    pub(super) fn pinned_span_stats(&self) -> (usize, usize, usize) {
+        let mut total_spans = 0usize;
+        let mut unique_spans = 0usize;
+        let mut distinct_arcs: FxHashSet<usize> = FxHashSet::default();
+        for link in self.restored_from.values() {
+            if let Some(arc) = &link.pinned_by {
+                total_spans += arc.len();
+                if distinct_arcs.insert(Arc::as_ptr(arc).cast::<()>() as usize) {
+                    unique_spans += arc.len();
+                }
+            }
+        }
+        (total_spans, unique_spans, distinct_arcs.len())
     }
 
     #[inline]
-    pub(super) fn needs_prune(&self) -> bool {
-        self.superseded_count > 0 || self.has_chains
+    pub(super) fn needs_prune(&self, stack_shrunk: bool) -> bool {
+        (self.superseded_count > 0 || self.has_chains) && (self.prune_dirty || stack_shrunk)
     }
 
     #[inline]
@@ -183,21 +266,26 @@ impl Provenance {
         &mut self,
         op: IdLp,
         valid_until: Counter,
-        pinned_by: Option<Box<[(Counter, Counter)]>>,
+        pinned_by: Option<Arc<[(Counter, Counter)]>>,
     ) {
         let Some(link) = self.restored_from.get_mut(&op) else {
             return;
         };
         let valid_until = valid_until.max(link.written_end);
         if let Some(existing) = link.valid_until {
-            link.valid_until = Some(existing.min(valid_until));
-            if pinned_by.is_none() {
+            if valid_until < existing {
+                link.valid_until = Some(valid_until);
+                self.prune_dirty = true;
+            }
+            if pinned_by.is_none() && link.pinned_by.is_some() {
                 link.pinned_by = None;
+                self.prune_dirty = true;
             }
         } else {
             link.valid_until = Some(valid_until);
             link.pinned_by = pinned_by;
             self.superseded_count += 1;
+            self.prune_dirty = true;
         }
     }
 
@@ -251,9 +339,10 @@ impl Provenance {
                 continue;
             }
             let key = StyleKey::Key(style_key.clone());
-            let mut superseded: SmallVec<[(IdLp, Option<Box<[(Counter, Counter)]>>); 4]> =
+            let mut superseded: SmallVec<[(IdLp, Option<Arc<[(Counter, Counter)]>>); 4]> =
                 SmallVec::new();
             let restored_from = &self.restored_from;
+            let pinned_pool = &mut self.pinned_pool;
             let _ = state.with_state_mut(*container, |container_state| {
                 let Some(richtext) = container_state.as_richtext_state_mut() else {
                     return;
@@ -274,7 +363,7 @@ impl Provenance {
                                 let written_start = restored_from
                                     .get(&op_id)
                                     .map_or(Counter::MAX, |l| l.written_start);
-                                let mut pins: SmallVec<[(Counter, Counter); 2]> = SmallVec::new();
+                                let mut pins: SmallVec<[(Counter, Counter); 4]> = SmallVec::new();
                                 for step in older_steps {
                                     if step.span.1 > written_start {
                                         continue;
@@ -301,11 +390,30 @@ impl Provenance {
                                             }
                                         }
                                     };
-                                    if overlaps && !pins.contains(&step.span) {
+                                    if overlaps {
                                         pins.push(step.span);
                                     }
                                 }
-                                (!pins.is_empty()).then(|| pins.into_vec().into_boxed_slice())
+                                if pins.is_empty() {
+                                    None
+                                } else {
+                                    // Merge overlapping/adjacent half-open spans without crossing
+                                    // uncovered gaps: any-overlap against the union is identical.
+                                    pins.sort_unstable_by_key(|&(s, _)| s);
+                                    let mut merged_len = 0usize;
+                                    for i in 0..pins.len() {
+                                        let (start, end) = pins[i];
+                                        if merged_len > 0 && start <= pins[merged_len - 1].1 {
+                                            pins[merged_len - 1].1 =
+                                                pins[merged_len - 1].1.max(end);
+                                        } else {
+                                            pins[merged_len] = (start, end);
+                                            merged_len += 1;
+                                        }
+                                    }
+                                    pins.truncate(merged_len);
+                                    Some(pinned_pool.intern(&pins))
+                                }
                             };
                             superseded.push((op_id, pinned));
                             false
@@ -329,7 +437,8 @@ impl Provenance {
     ///
     /// Returns `true` if any entry was removed.
     pub(super) fn prune(&mut self, live_spans: &[(Counter, Counter)]) -> bool {
-        if self.restored_from.is_empty() || !self.needs_prune() {
+        self.prune_dirty = false;
+        if self.restored_from.is_empty() || (self.superseded_count == 0 && !self.has_chains) {
             return false;
         }
         debug_assert!(live_spans
@@ -385,9 +494,11 @@ impl Provenance {
             self.restored_from = FxHashMap::default();
             self.latest_single = FxHashMap::default();
             self.active_text_styles = FxHashMap::default();
+            self.pinned_pool = PinnedPool::default();
             self.superseded_count = 0;
             self.has_chains = false;
         } else if removed {
+            self.pinned_pool.prune_dead();
             if self.restored_from.capacity() > 8
                 && self.restored_from.len() * 2 < self.restored_from.capacity()
             {
@@ -459,6 +570,7 @@ impl Provenance {
 
         if restores_tracked {
             self.has_chains = true;
+            self.prune_dirty = true;
         }
         if let Some(key) = single_key {
             if let Some(prev_id) = self.latest_single.insert(key, written) {
@@ -642,7 +754,8 @@ mod tests {
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(4)));
         assert!(!p.is_own_effective_op(&step(1, 7, 8), local(6)));
         assert!(p.is_own_effective_op(&step(1, 6, 6), local(6)));
-        assert!(!p.needs_prune());
+        assert!(!p.needs_prune(false));
+        assert!(!p.needs_prune(true));
     }
 
     #[test]

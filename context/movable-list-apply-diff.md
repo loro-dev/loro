@@ -207,9 +207,14 @@ end at this peer). Each recorded restore tracks its counter span and target:
 - `Provenance::prune` compresses restore chains in place past intermediate ops
   that no remaining undo/redo step overlaps (preserving `step.contains` for
   live steps and original remote authors) and drops superseded entries once no
-  live step overlaps their expiry window. Untouched remote-restored targets
-  (`valid_until == None`) stay intact across unrelated edits until both stacks
-  empty.
+  live step overlaps their expiry window or `pinned_by` spans (which are merged
+  for adjacent/overlapping steps and shared via a weak `Arc` pool to keep memory
+  O(n)). Pruning only runs when provenance became dirty (new chain or
+  superseding) or a stack actually lost an item (`provenance_stack_shrunk`), so
+  normal commits perform zero live-span scans and budget eviction defers
+  live-span sweeps until `stack_bytes <= max_undo_bytes`. Untouched
+  remote-restored targets (`valid_until == None`) stay intact across unrelated
+  edits until both stacks empty.
 
 The byte budget includes these tables. Emptying both stacks by eviction
 or explicit clearing releases them and the last popped selection. A step

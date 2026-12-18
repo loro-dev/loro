@@ -597,6 +597,9 @@ pub(crate) struct UndoManagerInner {
     element_remap: Arc<Mutex<movable_list::ElementRemap>>,
     remap_bytes: usize,
     remap_cutoff: Option<(Counter, loro_common::Lamport)>,
+    /// True when at least one item has been removed from `undo_stack` or
+    /// `redo_stack` since the last provenance prune pass.
+    provenance_stack_shrunk: bool,
     processing_undo: bool,
     /// Inverses of the commits made while `processing_undo`: the undo/redo's
     /// own ops, whose inverse is the opposite stack's item. `None` once one
@@ -2222,6 +2225,8 @@ impl Default for Stack {
 #[cfg(test)]
 thread_local! {
     static UNDO_SIZE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROVENANCE_LIVE_SPAN_SCANS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 impl UndoManagerInner {
@@ -2234,6 +2239,7 @@ impl UndoManagerInner {
             element_remap: Default::default(),
             remap_bytes: 0,
             remap_cutoff: None,
+            provenance_stack_shrunk: false,
             processing_undo: false,
             processing_inverses: None,
             paused: false,
@@ -2291,7 +2297,10 @@ impl UndoManagerInner {
 
     fn finish_checkpoint(&mut self, latest_counter: Counter) {
         self.next_counter = latest_counter;
-        self.redo_stack.clear();
+        if !self.redo_stack.is_empty() {
+            self.redo_stack.clear();
+            self.provenance_stack_shrunk = true;
+        }
         self.trim_undo_stack();
     }
 
@@ -2404,6 +2413,14 @@ impl UndoManagerInner {
     }
 
     fn collect_live_spans(&self) -> SmallVec<[(Counter, Counter); 16]> {
+        #[cfg(test)]
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| {
+            let (calls, items) = c.get();
+            c.set((
+                calls + 1,
+                items + self.undo_stack.len() + self.redo_stack.len(),
+            ));
+        });
         let mut spans: SmallVec<[(Counter, Counter); 16]> = SmallVec::new();
         for stack in [&self.undo_stack, &self.redo_stack] {
             for (items, _) in &stack.stack {
@@ -2479,6 +2496,7 @@ impl UndoManagerInner {
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             self.last_popped_selection = None;
             self.remap_cutoff = None;
+            self.provenance_stack_shrunk = false;
             if self.remap_bytes != 0 {
                 *self.container_remap.lock() = FxHashMap::default();
                 self.element_remap.lock().clear();
@@ -2512,9 +2530,19 @@ impl UndoManagerInner {
                 changed = true;
             }
         }
-        if self.remap_bytes != 0 && self.element_remap.lock().needs_provenance_prune() {
+        let stack_shrunk = std::mem::take(&mut self.provenance_stack_shrunk);
+        if self.remap_bytes != 0
+            && self
+                .element_remap
+                .lock()
+                .needs_provenance_prune(stack_shrunk)
+        {
             let live_spans = self.collect_live_spans();
-            if self.element_remap.lock().prune_provenance(&live_spans) {
+            if self
+                .element_remap
+                .lock()
+                .prune_provenance(&live_spans, stack_shrunk)
+            {
                 changed = true;
             }
         }
@@ -2546,11 +2574,11 @@ impl UndoManagerInner {
         if self.undo_stack.cached_bytes.is_none() || self.redo_stack.cached_bytes.is_none() {
             UNDO_SIZE_WALKS.with(|n| n.set(n.get() + 1));
         }
-        let mut used_bytes = self
+        let mut stack_bytes = self
             .undo_stack
             .ensure_cached_bytes()
-            .saturating_add(self.redo_stack.ensure_cached_bytes())
-            .saturating_add(self.remap_bytes);
+            .saturating_add(self.redo_stack.ensure_cached_bytes());
+        let mut used_bytes = stack_bytes.saturating_add(self.remap_bytes);
         while used_bytes > self.max_undo_bytes {
             let before = used_bytes;
             if !self.undo_stack.is_empty() {
@@ -2560,15 +2588,27 @@ impl UndoManagerInner {
             } else {
                 break;
             }
-            self.release_expired_remaps();
-            used_bytes = self
+            self.provenance_stack_shrunk = true;
+            stack_bytes = self
                 .undo_stack
                 .ensure_cached_bytes()
-                .saturating_add(self.redo_stack.ensure_cached_bytes())
-                .saturating_add(self.remap_bytes);
+                .saturating_add(self.redo_stack.ensure_cached_bytes());
+            // Only sweep expired remaps mid-loop once stack_bytes alone fits in
+            // the budget (so freeing remaps can stop eviction) or both stacks
+            // are empty. Otherwise we must pop another item regardless, avoiding
+            // repeated full-stack live-span scans on every pop.
+            if stack_bytes <= self.max_undo_bytes
+                || (self.undo_stack.is_empty() && self.redo_stack.is_empty())
+            {
+                self.release_expired_remaps();
+            }
+            used_bytes = stack_bytes.saturating_add(self.remap_bytes);
             if used_bytes >= before && self.undo_stack.is_empty() && self.redo_stack.is_empty() {
                 break;
             }
+        }
+        if self.provenance_stack_shrunk {
+            self.release_expired_remaps();
         }
     }
 
@@ -2664,6 +2704,7 @@ impl UndoManagerInner {
     fn trim_undo_stack(&mut self) {
         while self.undo_stack.len() > self.max_stack_size {
             self.undo_stack.pop_front();
+            self.provenance_stack_shrunk = true;
         }
         self.shrink_to_fit();
     }
@@ -2861,6 +2902,9 @@ impl UndoManager {
             )
         };
         let skipped = inner.stack_mut(kind).drop_dead_top_steps(&mut judge);
+        if skipped > 0 {
+            inner.provenance_stack_shrunk = true;
+        }
         inner.skipped_dead_steps += skipped;
     }
 
@@ -3244,7 +3288,11 @@ impl UndoManager {
             let mut inner = lock.borrow_mut();
             inner.processing_undo = true;
             inner.processing_inverses = Some(Vec::new());
-            inner.stack_mut(kind).pop()
+            let popped = inner.stack_mut(kind).pop();
+            if popped.is_some() {
+                inner.provenance_stack_shrunk = true;
+            }
+            popped
         };
         let _guard = ProcessingUndoGuard {
             inner: self.inner.clone(),
@@ -3533,6 +3581,7 @@ impl UndoManager {
         let mut inner = lock.borrow_mut();
         inner.undo_stack.clear();
         inner.redo_stack.clear();
+        inner.provenance_stack_shrunk = true;
         inner.release_expired_remaps();
     }
 
@@ -3540,7 +3589,10 @@ impl UndoManager {
     pub fn clear_redo(&self) {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
-        inner.redo_stack.clear();
+        if !inner.redo_stack.is_empty() {
+            inner.redo_stack.clear();
+            inner.provenance_stack_shrunk = true;
+        }
         inner.release_expired_remaps();
     }
 
@@ -3548,7 +3600,10 @@ impl UndoManager {
     pub fn clear_undo(&self) {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
-        inner.undo_stack.clear();
+        if !inner.undo_stack.is_empty() {
+            inner.undo_stack.clear();
+            inner.provenance_stack_shrunk = true;
+        }
         inner.release_expired_remaps();
     }
 
@@ -5416,5 +5471,250 @@ mod recorded_inverse_tests {
             assert!(undo.redo().unwrap());
             assert_eq!(bold_at_ends(&doc), (Some(true), Some(true)));
         }
+    }
+
+    #[test]
+    fn collaborative_pinned_text_style_spans_stay_linear_for_contiguous_and_dispersed_steps() {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        // Contiguous overlapping older steps: adjacent half-open spans merge into
+        // a single span and all covered links share one Arc.
+        for n in [32usize, 64, 128, 256] {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_text("t").insert_unicode(0, "ac").unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            sync_to(&src, &doc);
+
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(n + 1);
+
+            for k in 0..n {
+                doc.get_text("t")
+                    .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+            }
+            sync_to(&doc, &src);
+            src.get_text("t")
+                .mark(0, 2, "bold", true.into(), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+            sync_to(&src, &doc);
+
+            for _ in 0..n {
+                doc.get_text("t")
+                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+            }
+
+            let (total_spans, unique_spans, distinct_arcs) =
+                undo.element_remap.lock().provenance.pinned_span_stats();
+            let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
+            assert_eq!(unique_spans, 1, "n={n}: contiguous spans should merge to 1");
+            assert_eq!(
+                distinct_arcs, 1,
+                "n={n}: identical pin sets should share 1 Arc"
+            );
+            assert_eq!(
+                total_spans,
+                n - 1,
+                "n={n}: expected linear total spans ({}), got {total_spans}",
+                n - 1
+            );
+            assert!(
+                prov_bytes < 48_000,
+                "n={n}: provenance bytes grew super-linearly: {prov_bytes} B"
+            );
+        }
+
+        // Dispersed (non-adjacent) overlapping older steps: gaps are NOT bridged,
+        // yet identical dispersed pin sets still share 1 Arc (O(n) not O(n^2)),
+        // and clearing the older overlapping steps releases all pinned entries.
+        {
+            let n = 64usize;
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_text("t").insert_unicode(0, "ac").unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            sync_to(&src, &doc);
+
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(2 * n + 2);
+
+            for k in 0..n {
+                doc.get_text("t")
+                    .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+                // Interleaved non-style commit creates a real counter gap between style steps.
+                doc.get_map("gap").insert("k", k as i64).unwrap();
+                doc.commit_then_renew();
+            }
+            sync_to(&doc, &src);
+            src.get_text("t")
+                .mark(0, 2, "bold", true.into(), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+            sync_to(&src, &doc);
+
+            for _ in 0..n {
+                doc.get_text("t")
+                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+            }
+
+            let (_total_spans, unique_spans, distinct_arcs) =
+                undo.element_remap.lock().provenance.pinned_span_stats();
+            assert_eq!(unique_spans, n, "dispersed spans must not bridge gaps");
+            assert_eq!(distinct_arcs, 1, "dispersed pin sets should share 1 Arc");
+
+            // Dropping all older overlapping steps via clear_undo releases v1..v62
+            // (leaving only v63 overlapped by R_64 on redo_stack); one normal
+            // commit then clears R_64 and drops v63 as well.
+            undo.clear_undo();
+            let (after_clear_undo, _, _) = undo.element_remap.lock().provenance.pinned_span_stats();
+            assert_eq!(after_clear_undo, n);
+            doc.get_map("gap").insert("clear_redo", 1).unwrap();
+            doc.commit_then_renew();
+            let (after_total, _, after_arcs) =
+                undo.element_remap.lock().provenance.pinned_span_stats();
+            assert_eq!((after_total, after_arcs), (0, 0));
+            assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 512);
+        }
+    }
+
+    #[test]
+    fn collaborative_pinned_provenance_does_not_scan_live_spans_on_normal_commits_or_budget_trim() {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(2).unwrap();
+        src.get_text("t").insert_unicode(0, "ac").unwrap();
+        src.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        sync_to(&src, &doc);
+
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(usize::MAX);
+
+        for k in 0..2 {
+            doc.get_text("t")
+                .mark(0, 2, "bold", (k % 2 == 0).into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+        }
+        sync_to(&doc, &src);
+        src.get_text("t")
+            .mark(0, 2, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+
+        for _ in 0..2 {
+            doc.get_text("t")
+                .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+        }
+
+        // Clear redo with one normal commit.
+        doc.get_map("normal").insert("reset_redo", 1).unwrap();
+        doc.commit_then_renew();
+        assert_eq!((undo.undo_count(), undo.redo_count()), (3, 0));
+
+        // 1000 normal commits with a pinned superseded provenance entry must
+        // perform ZERO live-span scans.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        let normal = doc.get_map("normal");
+        for i in 0..1000i64 {
+            normal.insert("y", i).unwrap();
+            doc.commit_then_renew();
+        }
+        let (normal_calls, normal_items) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert_eq!((undo.undo_count(), undo.redo_count()), (1003, 0));
+        assert_eq!(
+            (normal_calls, normal_items),
+            (0, 0),
+            "normal commits scanned live spans despite no stack removal or provenance change"
+        );
+
+        // Add a remote import touching `"normal"` + a few more commits so
+        // undo_stack has multiple rows and budget eviction stops with surviving
+        // items rather than draining the entire stack.
+        src.get_map("normal").insert("sep", 1).unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+        for i in 0..5i64 {
+            normal.insert("tail", i).unwrap();
+            doc.commit_then_renew();
+        }
+
+        // Budget eviction across ~1008 items must NOT scan live spans on every pop,
+        // and once the older bold steps at the front are evicted, the pinned entry drops.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        undo.set_max_undo_bytes(4096);
+        let (trim_calls, trim_items) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert!(undo.used_bytes() <= 4096);
+        assert!(
+            undo.undo_count() > 0,
+            "expected surviving tail items under 4096 B budget"
+        );
+        assert!(
+            trim_calls <= 8 && trim_items < 200,
+            "budget eviction scanned too often: calls={trim_calls}, items={trim_items}"
+        );
+        assert_eq!(
+            undo.element_remap.lock().provenance.pinned_span_stats(),
+            (0, 0, 0),
+            "evicting older overlapping steps should release pinned provenance"
+        );
+
+        // Emptying via budget 0 clears provenance completely without scanning.
+        PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.set((0, 0)));
+        undo.set_max_undo_bytes(0);
+        assert_eq!((undo.undo_count(), undo.redo_count()), (0, 0));
+        assert_eq!(undo.element_remap.lock().provenance.estimated_bytes(), 0);
+        let (zero_calls, _) = PROVENANCE_LIVE_SPAN_SCANS.with(|c| c.get());
+        assert_eq!(zero_calls, 0);
+
+        // Remote Map overwrite still marks prune_dirty and sweeps once redo clears.
+        undo.set_max_undo_bytes(usize::MAX);
+        src.get_map("rm").insert("k", 1).unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+        doc.get_map("rm").insert("k", 2).unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        assert!(undo.element_remap.lock().provenance.estimated_bytes() > 0);
+        sync_to(&doc, &src);
+        src.get_map("rm").insert("k", 3).unwrap();
+        src.commit_then_renew();
+        sync_to(&src, &doc);
+        doc.get_map("rm").insert("other", 1).unwrap();
+        doc.commit_then_renew();
+        assert_eq!(undo.element_remap.lock().provenance.estimated_bytes(), 0);
     }
 }
