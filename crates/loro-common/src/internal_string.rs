@@ -82,7 +82,8 @@ impl Default for InternalString {
     fn default() -> Self {
         let v: u64 = INLINE_TAG as u64;
         Self {
-            // SAFETY: INLINE_TAG is non-zero
+            // SAFETY: `INLINE_TAG` (`0b01`) is non-zero, so `v != 0`. The encoded
+            // length in bits 4..8 is 0, so the empty slice is trivially valid UTF-8.
             data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
         }
     }
@@ -91,12 +92,15 @@ impl Default for InternalString {
 impl InternalString {
     pub fn as_str(&self) -> &str {
         match &self.data {
-            InternalStringData::Inline(inline) => unsafe {
-                let len = (inline.get() & LEN_MASK) >> LEN_OFFSET;
+            InternalStringData::Inline(inline) => {
+                let len = ((inline.get() & LEN_MASK) >> LEN_OFFSET) as usize;
                 let src = inline_atom_slice(inline);
-                // SAFETY: the chosen range is guaranteed to be valid str
-                std::str::from_utf8_unchecked(&src[..(len as usize)])
-            },
+                // SAFETY: Every `Inline` value is constructed by `Default` (`len == 0`) or
+                // `From<&str>` (`len <= 7`), which stores `len` in `LEN_MASK` and copies a
+                // valid UTF-8 `&str` of exact length `len` into `src[..len]` without ever
+                // mutating it afterwards. Thus `len <= src.len()` and `&src[..len]` is valid UTF-8.
+                unsafe { std::str::from_utf8_unchecked(&src[..len]) }
+            }
             InternalStringData::Dynamic(dynamic) => &dynamic.0,
         }
     }
@@ -127,7 +131,9 @@ impl From<&str> for InternalString {
             let arr = inline_atom_slice_mut(&mut v);
             arr[..s.len()].copy_from_slice(s.as_bytes());
             Self {
-                // SAFETY: The tag is 1
+                // SAFETY: `inline_atom_slice_mut` only writes to the 7 non-tag bytes
+                // (bytes 1..8 on little-endian, 0..7 on big-endian), leaving the lowest
+                // byte intact with `INLINE_TAG` (`0b01`) set, so `v != 0`.
                 data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
             }
         } else {
@@ -141,29 +147,33 @@ impl From<&str> for InternalString {
 
 #[inline(always)]
 fn inline_atom_slice(x: &NonZeroU64) -> &[u8] {
+    let x: *const NonZeroU64 = x;
+    let mut data = x.cast::<u8>();
+    // SAFETY: `NonZeroU64` has size 8 with all 8 bytes initialized (no padding), and
+    // `u8` has alignment 1. Skipping the lowest byte (byte 0 on little-endian; byte 7
+    // on big-endian) leaves 7 contiguous initialized bytes within `x`, validly borrowed
+    // for the lifetime of `x`.
     unsafe {
-        let x: *const NonZeroU64 = x;
-        let mut data = x as *const u8;
-        // All except the lowest byte, which is first in little-endian, last in big-endian.
         if cfg!(target_endian = "little") {
-            data = data.offset(1);
+            data = data.add(1);
         }
-        let len = 7;
-        slice::from_raw_parts(data, len)
+        slice::from_raw_parts(data, 7)
     }
 }
 
 #[inline(always)]
 fn inline_atom_slice_mut(x: &mut u64) -> &mut [u8] {
+    let x: *mut u64 = x;
+    let mut data = x.cast::<u8>();
+    // SAFETY: `u64` has size 8 with all 8 bytes initialized (no padding), `x` is
+    // uniquely borrowed, and `u8` has alignment 1. Skipping the lowest byte (byte 0 on
+    // little-endian; byte 7 on big-endian) yields 7 contiguous mutable bytes within `x`
+    // without touching the tag/length byte, valid for the lifetime of `x`.
     unsafe {
-        let x: *mut u64 = x;
-        let mut data = x as *mut u8;
-        // All except the lowest byte, which is first in little-endian, last in big-endian.
         if cfg!(target_endian = "little") {
-            data = data.offset(1);
+            data = data.add(1);
         }
-        let len = 7;
-        slice::from_raw_parts_mut(data, len)
+        slice::from_raw_parts_mut(data, 7)
     }
 }
 
@@ -205,6 +215,11 @@ impl Drop for InternedStr {
     fn drop(&mut self) {
         let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
         // A concurrent lookup can replace our dead weak entry before we get the lock.
+        // Non-ABA invariant: while `InternedStr::drop(&mut self)` is executing, `Arc`
+        // still holds its implicit weak reference to `self`'s `ArcInner` allocation, so
+        // the allocator cannot free or reuse `self`'s address until after `drop` returns.
+        // Therefore `std::ptr::eq(entry.get().as_ptr(), self)` is true if and only if
+        // the map still points to this exact dying `InternedStr` instance.
         if let std::collections::hash_map::Entry::Occupied(entry) = set.entry(self.0.clone()) {
             if std::ptr::eq(entry.get().as_ptr(), self) {
                 entry.remove();
@@ -237,6 +252,41 @@ fn get_or_init_internalized_string(s: &str) -> Arc<InternedStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_inline_boundaries_and_utf8() {
+        let def = InternalString::default();
+        assert_eq!(def.as_str(), "");
+        assert_eq!(def, InternalString::from(""));
+
+        // Cover every inline byte length 0..=7 plus the 8-byte dynamic boundary,
+        // including multi-byte UTF-8 sequences.
+        let cases = [
+            "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+            "é",     // 2 bytes
+            "中",    // 3 bytes
+            "🦀",    // 4 bytes
+            "中🦀",  // 7 bytes (inline max)
+            "中🦀!", // 8 bytes (dynamic min)
+            "αβγ",   // 6 bytes
+            "αβγ!",  // 7 bytes
+            "αβγ!!", // 8 bytes
+        ];
+        for &s in &cases {
+            let a = InternalString::from(s);
+            let b = a.clone();
+            assert_eq!(a.as_str(), s);
+            assert_eq!(&*b, s);
+            assert_eq!(a, b);
+            assert_eq!(String::from(&a), s);
+            assert_eq!(format!("{a}"), s);
+            if s.len() <= 7 {
+                assert!(matches!(a.data, InternalStringData::Inline(_)));
+            } else {
+                assert!(matches!(a.data, InternalStringData::Dynamic(_)));
+            }
+        }
+    }
 
     #[test]
     fn test_string_cache() {
@@ -296,20 +346,29 @@ mod tests {
             let set = STRING_SET.lock().unwrap();
             assert!(set.contains_key(target.as_str()));
         }
-        let set = STRING_SET.lock().unwrap();
-        assert!(!set.contains_key(target.as_str()));
+        {
+            let set = STRING_SET.lock().unwrap();
+            assert!(!set.contains_key(target.as_str()));
+        }
+        // Re-interning the same string after full eviction works cleanly.
+        let s3 = InternalString::from(target.as_str());
+        assert_eq!(s3.as_str(), target.as_str());
+        drop(s3);
+        assert!(!STRING_SET.lock().unwrap().contains_key(target.as_str()));
     }
 
     #[test]
     fn concurrent_reintern_preserves_the_live_entry() {
         let key = "concurrent_reintern_preserves_the_live_entry";
+        let rounds = if cfg!(miri) { 16 } else { 500 };
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    for _ in 0..500 {
+                    for _ in 0..rounds {
                         let first = get_or_init_internalized_string(key);
                         let second = get_or_init_internalized_string(key);
                         assert!(Arc::ptr_eq(&first, &second));
+                        assert_eq!(&*first.0, key);
                     }
                 });
             }
@@ -320,7 +379,7 @@ mod tests {
     #[test]
     fn concurrent_drop_does_not_leak_interned_strings() {
         let prefix = "concurrent_drop_leak_check_";
-        let n = 4000usize;
+        let n = if cfg!(miri) { 32 } else { 4000usize };
         let strings: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
         let pair_a: Vec<InternalString> = strings
             .iter()
