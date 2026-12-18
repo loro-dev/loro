@@ -14,22 +14,26 @@ use super::{
 /// Cap the transient UTF-8 JSON staging buffer when a global memory budget is active
 /// so a read-only `toJSON()` cannot grow WASM linear memory past the configured limit
 /// before falling back to the streaming object builder.
+///
+/// Uses the O(1) atomic allocator / linear-memory counters directly instead of
+/// `global_memory_stats()` so per-container reads never walk all live documents.
 #[inline]
 pub(super) fn fast_path_byte_cap() -> usize {
     let budget = loro_internal::global_memory_budget();
     if budget.max_wasm_linear_bytes.is_none() && budget.max_heap_bytes.is_none() {
         return usize::MAX;
     }
-    let stats = loro_internal::global_memory_stats();
     let mut cap = usize::MAX;
     if let Some(max_lin) = budget.max_wasm_linear_bytes {
         // Divide by 8 so Vec doubling (old + 2x new) and allocator page rounding
         // never push WASM linear memory past `max_wasm_linear_bytes`.
-        let headroom = max_lin.saturating_sub(stats.wasm_linear_memory_bytes) / 8;
+        let headroom =
+            max_lin.saturating_sub(loro_internal::memory::wasm_linear_memory_bytes()) / 8;
         cap = cap.min(usize::try_from(headroom).unwrap_or(usize::MAX));
     }
     if let Some(max_heap) = budget.max_heap_bytes {
-        let headroom = max_heap.saturating_sub(stats.allocated_heap_bytes) / 8;
+        let headroom =
+            max_heap.saturating_sub(loro_internal::memory::tracked_allocated_heap_bytes()) / 8;
         cap = cap.min(usize::try_from(headroom).unwrap_or(usize::MAX));
     }
     cap

@@ -1470,12 +1470,28 @@ mod test {
         let _ = doc.get_movable_list("mlist").get_last_editor_at(0);
         let _ = doc.get_text("text").version_id();
 
-        let state = doc.app_state().lock();
-        for (_, entry) in state.store.store.iter_entries() {
+        {
+            let state = doc.app_state().lock();
+            for (_, entry) in state.store.store.iter_entries() {
+                assert!(
+                    entry.is_flushed(),
+                    "read-only handler query unexpectedly dirtied a flushed container ({:?})",
+                    entry.kind()
+                );
+            }
+            // Populate page state-byte caches once, then verify repeated read-only
+            // queries on an already-materialized tree keep those caches intact.
+            let _ = state.store.store.estimated_state_bytes();
+        }
+        assert!(!doc.get_tree("tree").is_node_unexist(&root));
+        {
+            let state = doc.app_state().lock();
             assert!(
-                entry.is_flushed(),
-                "read-only handler query unexpectedly dirtied a flushed container ({:?})",
-                entry.kind()
+                state
+                    .store
+                    .store
+                    .all_page_state_byte_caches_populated_for_test(),
+                "read-only get_container on materialized state must preserve cached_state_bytes"
             );
         }
     }

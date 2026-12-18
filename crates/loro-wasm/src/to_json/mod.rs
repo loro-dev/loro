@@ -296,6 +296,13 @@ mod tests {
             .unwrap();
         special.insert("nan", f64::NAN).unwrap();
 
+        // A 6,000-key cold map (~75 KiB JSON) is not at an exact FxHashMap capacity
+        // boundary; open_cold must not overestimate a rehash table and eject it.
+        let wide = src.get_map("wide_6000");
+        for i in 0..6000 {
+            wide.insert(&format!("k{i}"), i as i64).unwrap();
+        }
+
         let fit = READ_CACHE_MIN_CONTAINERS - 2; // root + 126 children = 127
         let over = READ_CACHE_MIN_CONTAINERS - 1; // root + 127 children = 128
         make_list_of_maps(&src, "fit_127", fit, |i| (i as i64).into());
@@ -357,6 +364,13 @@ mod tests {
         doc.get_tree("t").create(TreeParentId::Root).unwrap();
         assert!(matches!(
             budget::try_to_json_string(&doc, Some(&leaf_id), limits).unwrap(),
+            budget::JsonFastPath::Done { visited: 1, .. }
+        ));
+
+        // 6,000-key cold map (~75 KiB) stays on the JSON fast path instead of overestimating rehash.
+        let wide_id = ContainerID::new_root("wide_6000", ContainerType::Map);
+        assert!(matches!(
+            budget::try_to_json_string(&doc, Some(&wide_id), limits).unwrap(),
             budget::JsonFastPath::Done { visited: 1, .. }
         ));
 

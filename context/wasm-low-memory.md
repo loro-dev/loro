@@ -153,10 +153,15 @@ handler queries (`BasicHandler::with_state` / `MaybeDetached::with_attached_stat
 borrow `&State` via `get_or_create_imm` so reads such as `TreeHandler::get_nodes_under`
 do not mark clean flushed containers dirty. Larger single-container subtrees
 (`>= READ_CACHE_MIN_CONTAINERS` containers or `> 256 KiB`) fall through to
-`SnapshotRead::Container` (bailing out in one pass above 8,192 dirty overrides;
-`stamp` is `None` for `Container` reads, so early return leaves `pages` unmutated)
-and automatically qualify for `ReadCache` once `>= READ_CACHE_MIN_CONTAINERS`
-containers are visited. State access ends before `JsValueSink` calls JS.
+`SnapshotRead::Container` (which pre-checks whether dirty wrappers exceed 8,192
+before materializing any overlay values, and uses `KvStore::get_bounded` so
+oversized cold single-value blocks are rejected without decoding twice or
+polluting the warm block cache) and automatically qualify for `ReadCache` once
+`>= READ_CACHE_MIN_CONTAINERS` containers are visited. `budget::fast_path_byte_cap`
+reads the O(1) allocator and linear-memory counters directly instead of calling
+`global_memory_stats()`, and `InnerStore::get_container` preserves
+`StorePage::cached_state_bytes` when a container is already materialized. State
+access ends before `JsValueSink` calls JS.
 Reentrant edits from JS see a live document while this read continues on its
 original snapshot. `ContainerWrapper` can borrow the leading postcard text for
 the duration of the visit. Avoid registering every cold descendant in the arena

@@ -70,6 +70,11 @@ impl KvWrapper {
         kv.get(key)
     }
 
+    pub(crate) fn get_bounded(&self, key: &[u8], max_bytes: usize) -> crate::kv_store::BoundedGet {
+        let kv = self.kv.lock();
+        kv.get_bounded(key, max_bytes)
+    }
+
     pub(crate) fn keys(&self) -> FxHashSet<Vec<u8>> {
         let kv = self.kv.lock();
         kv.scan_keys(Bound::Unbounded, Bound::Unbounded)

@@ -505,10 +505,17 @@ impl InnerStore {
         }
         let epoch = self.access_epoch;
         let ctx = Self::make_ctx(&self.config, &self.peer);
-        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        let page = self.pages.get_mut(page_idx)?.as_mut()?;
+        let entry = page.slots.get_mut(offset)?.as_mut()?;
+        debug_assert_eq!(entry.kind(), idx.get_type());
         entry.set_last_access_epoch(epoch);
+        let was_fully = entry.is_fully_materialized_state();
         let dropped = entry.decode_state(idx, ctx).unwrap();
         self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
+        if !was_fully && entry.is_materialized_state() {
+            page.cached_state_bytes.set(None);
+        }
         Some(entry.get_state(idx, ctx))
     }
 
@@ -870,7 +877,20 @@ impl InnerStore {
         {
             return Ok(None);
         }
-        let is_container_read = matches!(read, crate::SnapshotRead::Container);
+        // A large number of *clean* wrappers is common just after export.
+        // Only modified ones need an overlay; check their count up front before
+        // materializing any overlay values so bailing out above 8,192 dirty
+        // wrappers never allocates unrelated container snapshots.
+        if matches!(read, crate::SnapshotRead::Container)
+            && self.live_pages > CONTAINER_READ_MAX_OVERLAY / PAGE_SIZE
+            && self
+                .iter_entries()
+                .filter(|(_, entry)| !entry.is_flushed())
+                .nth(CONTAINER_READ_MAX_OVERLAY)
+                .is_some()
+        {
+            return Ok(None);
+        }
         let mut overlay = FxHashMap::default();
         let epoch = if cache { self.kv.read_epoch() } else { None };
         // After a flush or a new KV generation even entries with an old
@@ -896,13 +916,6 @@ impl InnerStore {
             let Some(marker) = entry.dirty_read_stamp(stamp.as_ref()) else {
                 continue;
             };
-            // A large number of *clean* wrappers is common just after export.
-            // Only modified ones need an overlay; bail out in one pass once
-            // dirty overrides exceed the single-container cap (`stamp` is
-            // `None` for `Container` reads, so nothing in `pages` was mutated).
-            if is_container_read && overlay.len() >= CONTAINER_READ_MAX_OVERLAY {
-                return Ok(None);
-            }
             let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
             let id = self.arena.get_container_id(idx).unwrap();
             let value = if let Some(s) = marker
@@ -1004,20 +1017,28 @@ impl InnerStore {
         max_children: usize,
         max_bytes: usize,
     ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
-        match self.try_read_ephemeral(
-            idx,
-            |entry, ctx| entry.try_get_shallow_value_bounded(idx, ctx, max_children, max_bytes),
-            |bytes, ctx| {
-                if bytes.len() > max_bytes {
-                    return Ok(None);
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
+            if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
+                debug_assert_eq!(entry.kind(), idx.get_type());
+                let was_fully = entry.is_fully_materialized_state();
+                let res = entry.try_get_shallow_value_bounded(idx, ctx, max_children, max_bytes);
+                if !was_fully && entry.is_materialized_state() {
+                    page.cached_state_bytes.set(None);
                 }
+                return res;
+            }
+        }
+        let id = self.arena.get_container_id(idx).unwrap();
+        match self.kv.get_bounded(&id.to_bytes(), max_bytes) {
+            crate::kv_store::BoundedGet::ExceedsLimit => Ok(None),
+            crate::kv_store::BoundedGet::Found(bytes) => {
                 ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx).map(Some)
-            },
-        )? {
-            Some(bounded) => Ok(bounded),
-            None => Ok(Some(crate::state::ContainerShallowValue::Value(
-                idx.get_type().default_value(),
-            ))),
+            }
+            crate::kv_store::BoundedGet::Missing => Ok(Some(
+                crate::state::ContainerShallowValue::Value(idx.get_type().default_value()),
+            )),
         }
     }
 
@@ -1373,6 +1394,14 @@ impl InnerStore {
         }
 
         self.iter_entries().all(|(_, c)| c.is_state_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn all_page_state_byte_caches_populated_for_test(&self) -> bool {
+        self.pages
+            .iter()
+            .flatten()
+            .all(|page| page.cached_state_bytes.get().is_some())
     }
 
     #[cfg(test)]

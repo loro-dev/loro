@@ -538,13 +538,20 @@ impl ColdPostcard {
         self.scan_container_inner(Some(id), false, rehash_for_deep_value, on_child)
     }
 
+    /// Whether this cold map sits at an exact `FxHashMap` capacity boundary and
+    /// therefore may need a temporary rehash table to match `DocState::deep_value_of`.
+    #[inline]
+    pub fn may_rehash_for_deep_value(&self) -> bool {
+        self.is_map() && crate::state::fx_map_at_exact_capacity(self.len)
+    }
+
     /// Compute the rehashed top-level entry offsets for `deep_value_key_order`
     /// only when this cold map sits at an exact `FxHashMap` capacity boundary.
     pub fn rehash_map_for_deep_value(
         &self,
         id: &ContainerID,
     ) -> LoroResult<Option<Vec<ColdMapEntryOffsets>>> {
-        if !self.is_map() || !crate::state::fx_map_at_exact_capacity(self.len) {
+        if !self.may_rehash_for_deep_value() {
             return Ok(None);
         }
         self.scan_container(id, true, |_| {})

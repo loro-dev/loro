@@ -447,7 +447,7 @@ fn open_cold<'a>(
             entries: Cow::Borrowed(entries),
             index: 0,
         }
-    } else if rehash_if_map && is_map {
+    } else if rehash_if_map && cold.may_rehash_for_deep_value() {
         let est_rehash_bytes = len
             .saturating_mul(
                 std::mem::size_of::<(&str, usize, usize, usize)>()
