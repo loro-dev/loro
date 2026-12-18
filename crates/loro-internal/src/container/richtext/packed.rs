@@ -111,17 +111,17 @@ impl Sources {
         if self.sources.len() <= 64 {
             return;
         }
-        let mut remap = vec![u16::MAX; self.sources.len()];
+        let mut remap: Vec<Option<u16>> = vec![None; self.sources.len()];
         let mut new_sources = Self::default();
         for page in tree.iter() {
             for run in &page.runs {
                 let old_idx = run.source as usize;
-                if remap[old_idx] == u16::MAX {
+                if remap[old_idx].is_none() {
                     let key = self.sources[old_idx];
                     let new_idx = new_sources.sources.len() as u16;
                     new_sources.sources.push(key);
                     new_sources.index.insert(key, new_idx);
-                    remap[old_idx] = new_idx;
+                    remap[old_idx] = Some(new_idx);
                 }
             }
         }
@@ -133,7 +133,8 @@ impl Sources {
             let next = tree.next_elem(c);
             if let Some(page) = tree.get_elem_mut(c.leaf) {
                 for run in &mut page.runs {
-                    run.source = remap[run.source as usize];
+                    run.source = remap[run.source as usize]
+                        .expect("every live run source must be present in remap");
                 }
             }
             cursor = next;
@@ -1289,5 +1290,61 @@ mod tests {
         // Clearing the tree resets `sources` completely.
         tree.delete(0, len_before);
         assert_eq!(tree.sources.len(), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn source_compaction_preserves_last_source_index_across_multiple_runs() {
+        let mut tree = PackedText::default();
+        // Fill all 65,536 source slots with alternating peers so source index u16::MAX
+        // (65535) belongs to peer 2.
+        for i in 0..Sources::MAX_SOURCES {
+            let peer = if i % 2 == 0 { 1 } else { 2 };
+            let id = IdFull::new(peer, i as i32, (i as u32) * 2);
+            assert!(tree.insert(i, "a", 1, id));
+        }
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+        // Append 2048 more characters from the exact same source (index u16::MAX) so it
+        // spans multiple leaves/runs.
+        let last_idx = Sources::MAX_SOURCES - 1;
+        let last_base = IdFull::new(2, last_idx as i32, (last_idx as u32) * 2);
+        let tail = "b".repeat(2048);
+        assert!(tree.insert(
+            Sources::MAX_SOURCES,
+            &tail,
+            2048,
+            IdFull::new(2, last_base.counter + 1, last_base.lamport + 1),
+        ));
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+
+        // Trigger compaction via a brand-new 3rd peer on a full table: must fail cleanly
+        // without corrupting any run's source index (especially source 65535).
+        assert!(!tree.insert(0, "x", 1, IdFull::new(3, 0, 0)));
+
+        let verify_tail_author = |tree: &PackedText| {
+            let mut checked = 0usize;
+            for chunk in tree.chunks() {
+                if let RichtextStateChunk::Text(t) = chunk {
+                    let b_count = t.bytes().iter().filter(|&&b| b == b'b').count();
+                    if b_count > 0 {
+                        let id = t.id_full();
+                        assert_eq!(
+                            id.peer, 2,
+                            "source u16::MAX run was corrupted to peer {}",
+                            id.peer
+                        );
+                        checked += b_count;
+                    }
+                }
+            }
+            assert_eq!(checked, 2048);
+        };
+        verify_tail_author(&tree);
+
+        // Also delete an earlier source so compaction actually rewrites all runs and
+        // remaps source u16::MAX across multiple leaves.
+        tree.delete(0, 1);
+        assert!(tree.insert(0, "x", 1, IdFull::new(3, 0, 0)));
+        verify_tail_author(&tree);
     }
 }

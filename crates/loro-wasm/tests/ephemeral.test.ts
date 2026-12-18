@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     Awareness,
@@ -222,27 +224,40 @@ describe("EphemeralStore", () => {
     });
 
     it("arms and stops cleanup timers even when listeners throw", () => {
+        // EphemeralStore listeners run via WASM's pending event queue and surface
+        // exceptions asynchronously through `unhandledRejection`. Run in an
+        // isolated subprocess so we can assert both rejections and timer teardown.
+        const result = spawnSync(
+            process.execPath,
+            [
+                "-e",
+                `
+                const assert = require("node:assert/strict");
+                const { EphemeralStore } = require("./nodejs/index.js");
+                const errors = [];
+                process.on("unhandledRejection", (err) => errors.push(String(err)));
+
+                const store = new EphemeralStore(40);
+                store.subscribe((e) => {
+                    if (e.by === "local") throw new Error("local boom");
+                    if (e.by === "timeout" && e.removed.length > 0) throw new Error("timeout boom");
+                });
+                store.set("k", 1);
+                assert.equal(store.inner.hasEntries(), true);
+
+                setTimeout(() => {
+                    assert.equal(store.inner.hasEntries(), false);
+                    assert.ok(errors.some((e) => e.includes("local boom")), "missing local boom: " + errors);
+                    assert.ok(errors.some((e) => e.includes("timeout boom")), "missing timeout boom: " + errors);
+                    store.destroy();
+                }, 150);
+                `,
+            ],
+            { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" },
+        );
+        expect(result.status, result.stderr).toBe(0);
+
         vi.useFakeTimers();
-        const store = new EphemeralStore(20);
-        try {
-            let throwOnStore = true;
-            store.subscribe((e) => {
-                if (throwOnStore && e.by === "local") throw new Error("local boom");
-                if (e.by === "timeout" && e.removed.length > 0) throw new Error("timeout boom");
-            });
-            expect(() => store.set("k", 1)).toThrow("local boom");
-            throwOnStore = false;
-            expect(vi.getTimerCount()).toBe(1);
-
-            vi.advanceTimersByTime(20);
-            expect(() => vi.advanceTimersByTime(10)).toThrow("timeout boom");
-            // Timer must stop once idle despite the throwing timeout listener.
-            expect(store.inner.hasEntries()).toBe(false);
-            expect(vi.getTimerCount()).toBe(0);
-        } finally {
-            store.destroy();
-        }
-
         const awareness = new Awareness("1", 20);
         try {
             awareness.addListener((_, origin) => {

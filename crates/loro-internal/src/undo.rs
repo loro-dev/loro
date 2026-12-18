@@ -1545,6 +1545,8 @@ impl Drop for ProcessingUndoGuard {
             let mut inner = lock.borrow_mut();
             inner.processing_undo = false;
             inner.processing_inverses = None;
+            let remap_bytes = inner.tables.lock().estimated_bytes();
+            inner.remap_bytes = remap_bytes;
             inner.reconcile_tables();
         }
     }
@@ -3544,19 +3546,30 @@ impl UndoManager {
             }
             drop(outcome.commit);
             self.finish_text_style_coverage_rechecks(doc, &outcome.touched_text_styles);
+            let committed_counter = get_counter_end(doc, self.peer());
             {
                 let inner = self.lock_inner();
-                inner.borrow_mut().record_removed_span(span.span);
-                // The containers the step recreated start with what the
-                // stacks recorded for their originals.
-                if !outcome.new_copies.is_empty() {
+                {
                     let mut inner = inner.borrow_mut();
-                    inner
-                        .stack_mut(kind)
-                        .copy_recorded_changes(&outcome.new_copies, Some(&remote_diff));
-                    inner
-                        .stack_mut(kind.opposite())
-                        .copy_recorded_changes(&outcome.new_copies, None);
+                    // The undo/redo ops are already committed to `doc`: advance
+                    // `next_counter` and sync `remap_bytes` before calling user
+                    // callbacks (`on_pop`/`on_push`), so a callback panic cannot
+                    // cause a later checkpoint to swallow these committed ops or
+                    // leave stale `remap_bytes == 0` blocking cleanup.
+                    inner.next_counter = committed_counter;
+                    let remap_bytes = inner.tables.lock().estimated_bytes();
+                    inner.remap_bytes = remap_bytes;
+                    inner.record_removed_span(span.span);
+                    // The containers the step recreated start with what the
+                    // stacks recorded for their originals.
+                    if !outcome.new_copies.is_empty() {
+                        inner
+                            .stack_mut(kind)
+                            .copy_recorded_changes(&outcome.new_copies, Some(&remote_diff));
+                        inner
+                            .stack_mut(kind.opposite())
+                            .copy_recorded_changes(&outcome.new_copies, None);
+                    }
                 }
                 let mut is_some = false;
 
@@ -5644,5 +5657,145 @@ mod recorded_inverse_tests {
         for mode in ["forward", "reverse", "shrink"] {
             run_drained_budget_check(64, mode);
         }
+    }
+
+    #[test]
+    fn movable_list_repeated_remote_delete_undo_keeps_provenance_bounded_and_preserves_author() {
+        // Case 1: Single remote element deleted and repeatedly undone/redone with max_undo_steps=1.
+        {
+            let p1 = LoroDoc::new_auto_commit();
+            p1.set_peer_id(1).unwrap();
+            p1.get_movable_list("ml").insert(0, "remote").unwrap();
+            p1.commit_then_renew();
+
+            let p2 = LoroDoc::new_auto_commit();
+            p2.set_peer_id(2).unwrap();
+            sync_to(&p1, &p2);
+
+            let undo = UndoManager::new(&p2);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+
+            let ml = p2.get_movable_list("ml");
+            ml.delete(0, 1).unwrap();
+            p2.commit_then_renew();
+
+            assert_provenance_plateaus(
+                &undo,
+                64,
+                8,
+                2048,
+                |p| p.estimated_bytes(),
+                |_| {
+                    assert!(undo.undo().unwrap());
+                    assert_eq!(ml.len(), 1);
+                    assert!(undo.redo().unwrap());
+                    assert_eq!(ml.len(), 0);
+                },
+            );
+            assert!(
+                undo.used_bytes() < 4096,
+                "expected bounded total undo bytes, got {}",
+                undo.used_bytes()
+            );
+
+            // Final undo restores the element while keeping peer 1 as its original author:
+            // peer 2's earlier local step (if any) must not claim ownership of peer 1's value.
+            assert!(undo.undo().unwrap());
+            assert_eq!(ml.get(0), Some(LoroValue::String("remote".into())));
+            let tables = undo.tables.lock();
+            assert!(
+                tables.provenance.values.estimated_bytes() > 0,
+                "live recreated remote element must retain its remote provenance"
+            );
+        }
+
+        // Case 2: Deleting 100 remote elements under a 64 KiB undo budget keeps redo across rounds.
+        {
+            let p1 = LoroDoc::new_auto_commit();
+            p1.set_peer_id(1).unwrap();
+            let ml1 = p1.get_movable_list("ml");
+            for i in 0..100i64 {
+                ml1.insert(i as usize, i).unwrap();
+            }
+            p1.commit_then_renew();
+
+            let p2 = LoroDoc::new_auto_commit();
+            p2.set_peer_id(2).unwrap();
+            sync_to(&p1, &p2);
+
+            let undo = UndoManager::new(&p2);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            undo.set_max_undo_bytes(64 * 1024);
+
+            let ml2 = p2.get_movable_list("ml");
+            ml2.delete(0, 100).unwrap();
+            p2.commit_then_renew();
+
+            for round in 0..12 {
+                assert!(undo.undo().unwrap(), "round {round}: undo failed");
+                assert_eq!(ml2.len(), 100);
+                assert!(
+                    undo.can_redo(),
+                    "round {round}: lost redo under 64 KiB budget (used={})",
+                    undo.used_bytes()
+                );
+                assert!(undo.redo().unwrap(), "round {round}: redo failed");
+                assert_eq!(ml2.len(), 0);
+                assert!(undo.used_bytes() <= 64 * 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn on_pop_panic_advances_next_counter_and_releases_tables_on_clear() {
+        let p1 = LoroDoc::new_auto_commit();
+        p1.set_peer_id(1).unwrap();
+        let ml1 = p1.get_movable_list("ml");
+        for i in 0..20i64 {
+            ml1.insert(i as usize, i).unwrap();
+        }
+        p1.commit_then_renew();
+
+        let p2 = LoroDoc::new_auto_commit();
+        p2.set_peer_id(2).unwrap();
+        sync_to(&p1, &p2);
+
+        let undo = UndoManager::new(&p2);
+        undo.set_merge_interval(0);
+        let ml2 = p2.get_movable_list("ml");
+        ml2.delete(0, 20).unwrap();
+        p2.commit_then_renew();
+
+        undo.set_on_pop(Some(Box::new(|_, _, _| panic!("boom in on_pop"))));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = undo.undo();
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            ml2.len(),
+            20,
+            "committed undo should have restored elements"
+        );
+
+        undo.set_on_pop(None);
+        undo.clear();
+        assert_eq!(
+            undo.tables.lock().estimated_bytes(),
+            0,
+            "clear after on_pop panic must release provenance/remap tables"
+        );
+
+        let map = p2.get_map("unrelated");
+        map.insert("k", 1).unwrap();
+        p2.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        assert_eq!(map.get("k"), None);
+        assert_eq!(
+            ml2.len(),
+            20,
+            "undoing subsequent unrelated edit must not swallow the prior committed undo"
+        );
     }
 }

@@ -400,6 +400,8 @@ export function singlePeerImportStatus(peer, start, end) {
     return { success, pending: null };
 }
 export function isArrayChecked(value) { return Array.isArray(value); }
+export function isUint8ArrayChecked(value) { return value instanceof Uint8Array; }
+export function isMapChecked(value) { return value instanceof Map; }
 export function arrayLen(arr) { return arr.length >>> 0; }
 export function objectEntries(obj) { return Object.entries(obj); }
 export function mapEntries(map) { return Array.from(map.entries()); }
@@ -412,6 +414,10 @@ extern "C" {
     fn set_import_range(map: &Map, peer: u64, start: Counter, end: Counter);
     #[wasm_bindgen(catch, js_name = isArrayChecked)]
     pub(crate) fn is_array_checked(value: &JsValue) -> JsResult<bool>;
+    #[wasm_bindgen(catch, js_name = isUint8ArrayChecked)]
+    pub(crate) fn is_uint8_array_checked(value: &JsValue) -> JsResult<bool>;
+    #[wasm_bindgen(catch, js_name = isMapChecked)]
+    pub(crate) fn is_map_checked(value: &JsValue) -> JsResult<bool>;
     #[wasm_bindgen(catch, js_name = arrayLen)]
     pub(crate) fn js_array_len(arr: &Array) -> JsResult<u32>;
     #[wasm_bindgen(catch, js_name = objectEntries)]
@@ -420,6 +426,11 @@ extern "C" {
     pub(crate) fn map_entries_checked(map: &Map) -> JsResult<Array>;
     #[wasm_bindgen(catch, js_name = hasOwnSymbols)]
     pub(crate) fn has_own_symbols(obj: &Object) -> JsResult<bool>;
+}
+
+pub(crate) fn read_uint8_array_checked(val: &JsValue) -> JsResult<Vec<u8>> {
+    let (view, len) = crate::normalize_u8_view(val)?;
+    crate::read_u8_view(&view, len).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 pub(crate) fn js_array_get(arr: &Array, index: u32) -> JsResult<JsValue> {
@@ -685,12 +696,12 @@ fn read_value<const PARSE_IDS: bool>(js: &JsValue) -> JsResult<LoroValue> {
     })? {
         return Ok(LoroValue::List(LoroListValue::from(vec)));
     } else if js.is_object() {
-        if js.is_instance_of::<Uint8Array>() {
-            let typed_array = js.unchecked_ref::<Uint8Array>();
-            return Ok(LoroValue::Binary(typed_array.to_vec().into()));
+        if is_uint8_array_checked(js)? {
+            return Ok(LoroValue::Binary(read_uint8_array_checked(js)?.into()));
         }
 
-        if let Some(map) = js.dyn_ref::<Map>() {
+        if is_map_checked(js)? {
+            let map = js.unchecked_ref::<Map>();
             return js_entries_to_loro_map::<PARSE_IDS>(
                 map_entries_checked(map)?,
                 "Invalid map entry",
@@ -834,8 +845,8 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                     out.extend_from_slice(s.as_bytes());
                 } else if let Some(s) = val.as_string() {
                     crate::json_write::write_json_str_vec(&mut out, &s);
-                } else if val.is_instance_of::<Uint8Array>() {
-                    let bytes = val.unchecked_ref::<Uint8Array>().to_vec();
+                } else if is_uint8_array_checked(&val)? {
+                    let bytes = read_uint8_array_checked(&val)?;
                     let encoded = encode_loro_binary_string(&bytes);
                     crate::json_write::write_json_str_vec(&mut out, &encoded);
                 } else if is_array_checked(&val)? {
@@ -851,7 +862,8 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                         len,
                         depth: depth + 1,
                     });
-                } else if let Some(map) = val.dyn_ref::<Map>() {
+                } else if is_map_checked(&val)? {
+                    let map = val.unchecked_ref::<Map>();
                     push_json_entries(map_entries_checked(map)?, depth, &mut out, &mut stack)?;
                 } else if val.is_object() {
                     let obj = val.unchecked_ref::<Object>();
@@ -1202,7 +1214,7 @@ fn js_to_delta_attributes(val: &JsValue) -> JsResult<Option<FxHashMap<String, Lo
     if val.is_undefined() || val.is_null() {
         return Ok(None);
     }
-    if !val.is_object() || is_array_checked(val)? || val.is_instance_of::<Uint8Array>() {
+    if !val.is_object() || is_array_checked(val)? || is_uint8_array_checked(val)? {
         return Err(JsValue::from_str(
             "Invalid TextDelta attributes: expected an object",
         ));

@@ -2428,6 +2428,11 @@ mod pending_store {
     }
 
     #[inline]
+    pub(super) fn abort_drain() {
+        IS_CALLING.set(false);
+    }
+
+    #[inline]
     pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
         sync_prim::with_pending(|pending| match pending.queue.pop_front() {
             Some(call) => Some(call),
@@ -2489,6 +2494,14 @@ pub fn callPendingEvents() {
     if !pending_store::try_enter_drain() {
         return;
     }
+
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            pending_store::abort_drain();
+        }
+    }
+    let _guard = DrainGuard;
 
     while let Some(call) = pending_store::pop_or_finish_drain() {
         match call {

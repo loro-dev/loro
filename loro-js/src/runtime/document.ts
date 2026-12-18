@@ -205,17 +205,6 @@ interface DeferredSnapshotState {
   readonly deletedContainers: Map<string, CodecContainerId>;
 }
 
-function cloneDeferredSnapshotState(state: DeferredSnapshotState): DeferredSnapshotState {
-  return {
-    ...state,
-    hydratedContainers: new Set(state.hydratedContainers),
-    hydratingContainers: new Set(state.hydratingContainers),
-    containerDepths: new Map(state.containerDepths),
-    dirtyContainers: new Set(state.dirtyContainers),
-    deletedContainers: new Map(state.deletedContainers),
-  };
-}
-
 interface IndexedHistoryOperation {
   readonly record: HistoryRecord;
   readonly operation: DecodedOperation;
@@ -520,7 +509,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       throw new TypeError("only root containers can be deleted directly");
     this.#roots.delete(parsed.name);
     this.#containers.delete(formatContainerId(parsed));
-    this.#deferredSnapshotState?.deletedContainers.set(formatContainerId(parsed), parsed);
+    this.#markDeferredDeleted(formatContainerId(parsed), parsed);
   }
 
   setHideEmptyRootContainers(hide: boolean): void {
@@ -4444,6 +4433,52 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     return container;
   }
 
+  #markDeferredDirty(key: string): void {
+    const deferred = this.#deferredSnapshotState;
+    if (deferred === undefined || deferred.dirtyContainers.has(key)) return;
+    if (this.#importUndo) {
+      this.#importUndo.push(() => deferred.dirtyContainers.delete(key));
+    }
+    deferred.dirtyContainers.add(key);
+  }
+
+  #markDeferredHydrated(key: string): void {
+    const deferred = this.#deferredSnapshotState;
+    if (deferred === undefined || deferred.hydratedContainers.has(key)) return;
+    if (this.#importUndo) {
+      this.#importUndo.push(() => deferred.hydratedContainers.delete(key));
+    }
+    deferred.hydratedContainers.add(key);
+  }
+
+  #setDeferredDepth(key: string, depth: bigint): void {
+    const deferred = this.#deferredSnapshotState;
+    if (deferred === undefined) return;
+    if (this.#importUndo) {
+      const had = deferred.containerDepths.has(key);
+      const prev = deferred.containerDepths.get(key);
+      this.#importUndo.push(() => {
+        if (had) deferred.containerDepths.set(key, prev!);
+        else deferred.containerDepths.delete(key);
+      });
+    }
+    deferred.containerDepths.set(key, depth);
+  }
+
+  #markDeferredDeleted(key: string, parsed: CodecContainerId): void {
+    const deferred = this.#deferredSnapshotState;
+    if (deferred === undefined) return;
+    if (this.#importUndo) {
+      const had = deferred.deletedContainers.has(key);
+      const prev = deferred.deletedContainers.get(key);
+      this.#importUndo.push(() => {
+        if (had) deferred.deletedContainers.set(key, prev!);
+        else deferred.deletedContainers.delete(key);
+      });
+    }
+    deferred.deletedContainers.set(key, parsed);
+  }
+
   _ensureContainerHydrated(container: LoroContainer): void {
     const deferred = this.#deferredSnapshotState;
     const id = container._codecId;
@@ -4454,8 +4489,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     const entry = getLazyStateSnapshotContainer(deferred.store, id);
     if (entry === undefined) {
-      deferred.hydratedContainers.add(key);
-      deferred.dirtyContainers.add(key);
+      this.#markDeferredHydrated(key);
+      this.#markDeferredDirty(key);
       return;
     }
 
@@ -4472,8 +4507,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         deferred.counters.get(id) ?? entry.wrapper.state,
       );
       this.#markSnapshotSequence(container, deferred.version);
-      deferred.containerDepths.set(key, entry.wrapper.depth);
-      deferred.hydratedContainers.add(key);
+      this.#setDeferredDepth(key, entry.wrapper.depth);
+      this.#markDeferredHydrated(key);
     } finally {
       deferred.hydratingContainers.delete(key);
     }
@@ -4555,7 +4590,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const childId = this.#childIdForOperation(operation, preferredChild.kind());
       preferredChild._attach(this, childId, container);
       this.#containers.set(preferredChild.id, preferredChild);
-      this.#deferredSnapshotState?.dirtyContainers.add(preferredChild.id);
+      this.#markDeferredDirty(preferredChild.id);
     }
     if (!appendToTrailingListInsert(pending.operations, operation)) {
       pending.operations.push(operation);
@@ -4587,7 +4622,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       true,
       this.#hasEventSubscribers() ? pending : undefined,
     );
-    this.#deferredSnapshotState?.dirtyContainers.add(container.id);
+    this.#markDeferredDirty(container.id);
     finishEvent?.();
     return operation;
   }
@@ -5232,10 +5267,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       pendingHistory: new Map(this.#pendingHistory),
       seenCommittedPeers: new Set(this.#seenCommittedPeers),
       deferredSnapshotHistory: this.#deferredSnapshotHistory,
-      deferredSnapshotState:
-        this.#deferredSnapshotState === undefined
-          ? undefined
-          : cloneDeferredSnapshotState(this.#deferredSnapshotState),
+      // Journaled per write (`#markDeferred*`): cloning all hydrated sets on
+      // every incremental import would turn O(1) imports into O(containers).
+      deferredSnapshotState: this.#deferredSnapshotState,
       // Journaled per write (`#journalSnapshotSequence`): a document can hold
       // one entry per hydrated sequence, too many to copy on every import.
       snapshotSequences: pristine
@@ -5576,7 +5610,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           recording,
         );
         if (only === undefined) {
-          this.#deferredSnapshotState?.dirtyContainers.add(container.id);
+          this.#markDeferredDirty(container.id);
         }
         finishEvent?.();
       }
@@ -6349,7 +6383,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         ) {
           this.#getOrCreateContainer(id);
         }
-        lazy.dirtyContainers.add(key);
+        this.#markDeferredDirty(key);
       }
       const entry = this.#snapshotSequences.get(key);
       if (entry === undefined) continue;
@@ -6516,7 +6550,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     this.#journalSnapshotSequence(key);
     this.#snapshotSequences.set(key, { ...entry, applied });
-    this.#deferredSnapshotState?.dirtyContainers.add(key);
+    this.#markDeferredDirty(key);
   }
 
   /**

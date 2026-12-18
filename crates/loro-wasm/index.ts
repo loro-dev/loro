@@ -125,6 +125,10 @@ declare global {
   }
 }
 
+const SYMBOL_DISPOSE: typeof Symbol.dispose =
+  (Symbol as { dispose?: typeof Symbol.dispose }).dispose ??
+  (Symbol.for("Symbol.dispose") as typeof Symbol.dispose);
+
 type PeriodicHandleState<T> =
   | {
       readonly alive: true;
@@ -134,11 +138,11 @@ type PeriodicHandleState<T> =
   | { readonly alive: false };
 
 class ManagedPeriodicHandle<T extends { free(): void }> {
-  #state: PeriodicHandleState<T>;
-  readonly #name: string;
-  readonly #intervalMs: number;
-  readonly #isIdle: (inner: T) => boolean;
-  readonly #onTick: (inner: T) => void;
+  private state: PeriodicHandleState<T>;
+  private readonly name: string;
+  private readonly intervalMs: number;
+  private readonly isIdle: (inner: T) => boolean;
+  private readonly onTick: (inner: T) => void;
 
   constructor(options: {
     readonly name: string;
@@ -147,18 +151,18 @@ class ManagedPeriodicHandle<T extends { free(): void }> {
     readonly isIdle: (inner: T) => boolean;
     readonly onTick: (inner: T) => void;
   }) {
-    this.#name = options.name;
-    this.#intervalMs = options.intervalMs;
-    this.#isIdle = options.isIdle;
-    this.#onTick = options.onTick;
-    this.#state = { alive: true, inner: options.inner, timer: undefined };
+    this.name = options.name;
+    this.intervalMs = options.intervalMs;
+    this.isIdle = options.isIdle;
+    this.onTick = options.onTick;
+    this.state = { alive: true, inner: options.inner, timer: undefined };
   }
 
   require(): T {
-    if (!this.#state.alive) {
-      throw new Error(`${this.#name} has been destroyed`);
+    if (!this.state.alive) {
+      throw new Error(`${this.name} has been destroyed`);
     }
-    return this.#state.inner;
+    return this.state.inner;
   }
 
   mutate<R>(fn: (inner: T) => R): R {
@@ -166,46 +170,48 @@ class ManagedPeriodicHandle<T extends { free(): void }> {
     try {
       return fn(inner);
     } finally {
-      this.#ensureTimer();
+      this.ensureTimer();
     }
   }
 
   destroy(onBeforeFree?: () => void): void {
-    if (!this.#state.alive) return;
-    const { inner, timer } = this.#state;
+    if (!this.state.alive) return;
+    const { inner, timer } = this.state;
     // Transition state and clear the timer before callbacks or freeing `inner`
     // so reentrant destroy/mutations from listeners are safe and idempotent.
-    this.#state = { alive: false };
+    this.state = { alive: false };
     if (timer !== undefined) clearInterval(timer);
     try {
       onBeforeFree?.();
     } finally {
-      inner.free();
+      if ((inner as { __wbg_ptr?: number }).__wbg_ptr !== 0) {
+        inner.free();
+      }
     }
   }
 
-  #ensureTimer(): void {
-    const state = this.#state;
-    if (!state.alive || state.timer !== undefined || this.#isIdle(state.inner)) {
+  private ensureTimer(): void {
+    const state = this.state;
+    if (!state.alive || state.timer !== undefined || this.isIdle(state.inner)) {
       return;
     }
     const timer = setInterval(() => {
-      const current = this.#state;
+      const current = this.state;
       if (!current.alive) {
         clearInterval(timer);
         return;
       }
       try {
-        this.#onTick(current.inner);
+        this.onTick(current.inner);
       } finally {
-        if (!this.#state.alive || this.#isIdle(this.#state.inner)) {
+        if (!this.state.alive || this.isIdle(this.state.inner)) {
           clearInterval(timer);
-          if (this.#state.alive && this.#state.timer === timer) {
-            this.#state.timer = undefined;
+          if (this.state.alive && this.state.timer === timer) {
+            this.state.timer = undefined;
           }
         }
       }
-    }, this.#intervalMs);
+    }, this.intervalMs);
     state.timer = timer;
   }
 }
@@ -219,13 +225,13 @@ class ManagedPeriodicHandle<T extends { free(): void }> {
  * The timeout is in milliseconds. This can be used to handle the offline state of a peer.
  */
 export class Awareness<T extends Value = Value> {
-  readonly #handle: ManagedPeriodicHandle<AwarenessWasm<T>>;
-  readonly #peer: PeerID;
-  readonly #listeners: Set<AwarenessListener> = new Set();
+  private readonly handle: ManagedPeriodicHandle<AwarenessWasm<T>>;
+  private readonly peer: PeerID;
+  private readonly listeners: Set<AwarenessListener> = new Set();
 
   constructor(peer: PeerID, timeout: number = 30000) {
-    this.#peer = peer;
-    this.#handle = new ManagedPeriodicHandle({
+    this.peer = peer;
+    this.handle = new ManagedPeriodicHandle({
       name: "Awareness",
       inner: new AwarenessWasm(peer, timeout),
       intervalMs: timeout / 2,
@@ -233,7 +239,7 @@ export class Awareness<T extends Value = Value> {
       onTick: (inner) => {
         const removed = inner.removeOutdated();
         if (removed.length > 0) {
-          this.#listeners.forEach((listener) => {
+          this.listeners.forEach((listener) => {
             listener({ updated: [], added: [], removed }, "timeout");
           });
         }
@@ -242,24 +248,24 @@ export class Awareness<T extends Value = Value> {
   }
 
   get inner(): AwarenessWasm<T> {
-    return this.#handle.require();
+    return this.handle.require();
   }
 
   apply(bytes: Uint8Array, origin = "remote") {
-    this.#handle.mutate((inner) => {
+    this.handle.mutate((inner) => {
       const { updated, added } = inner.apply(bytes);
-      this.#listeners.forEach((listener) => {
+      this.listeners.forEach((listener) => {
         listener({ updated, added, removed: [] }, origin);
       });
     });
   }
 
   setLocalState(state: T) {
-    this.#handle.mutate((inner) => {
-      const wasEmpty = inner.getState(this.#peer) == null;
+    this.handle.mutate((inner) => {
+      const wasEmpty = inner.getState(this.peer) == null;
       inner.setLocalState(state);
       const peer = inner.peer();
-      this.#listeners.forEach((listener) => {
+      this.listeners.forEach((listener) => {
         listener(
           wasEmpty
             ? { updated: [], added: [peer], removed: [] }
@@ -271,7 +277,7 @@ export class Awareness<T extends Value = Value> {
   }
 
   getLocalState(): T | undefined {
-    return this.inner.getState(this.#peer);
+    return this.inner.getState(this.peer);
   }
 
   getAllStates(): Record<PeerID, T> {
@@ -287,12 +293,12 @@ export class Awareness<T extends Value = Value> {
   }
 
   addListener(listener: AwarenessListener) {
-    this.#handle.require();
-    this.#listeners.add(listener);
+    this.handle.require();
+    this.listeners.add(listener);
   }
 
   removeListener(listener: AwarenessListener) {
-    this.#listeners.delete(listener);
+    this.listeners.delete(listener);
   }
 
   peers(): PeerID[] {
@@ -300,8 +306,8 @@ export class Awareness<T extends Value = Value> {
   }
 
   destroy() {
-    this.#handle.destroy(() => {
-      this.#listeners.clear();
+    this.handle.destroy(() => {
+      this.listeners.clear();
     });
   }
 
@@ -309,7 +315,7 @@ export class Awareness<T extends Value = Value> {
     this.destroy();
   }
 
-  [Symbol.dispose]() {
+  [SYMBOL_DISPOSE]() {
     this.destroy();
   }
 }
@@ -354,10 +360,10 @@ export class Awareness<T extends Value = Value> {
 export class EphemeralStore<
   T extends Record<string, Value> = Record<string, Value>,
 > {
-  readonly #handle: ManagedPeriodicHandle<EphemeralStoreWasm>;
+  private readonly handle: ManagedPeriodicHandle<EphemeralStoreWasm>;
 
   constructor(timeout: number = 30000) {
-    this.#handle = new ManagedPeriodicHandle({
+    this.handle = new ManagedPeriodicHandle({
       name: "EphemeralStore",
       inner: new EphemeralStoreWasm(timeout),
       intervalMs: timeout / 2,
@@ -367,19 +373,19 @@ export class EphemeralStore<
   }
 
   get inner(): EphemeralStoreWasm {
-    return this.#handle.require();
+    return this.handle.require();
   }
 
   apply(bytes: Uint8Array) {
-    this.#handle.mutate((inner) => inner.apply(bytes));
+    this.handle.mutate((inner) => inner.apply(bytes));
   }
 
   set<K extends keyof T>(key: K, value: T[K]) {
-    this.#handle.mutate((inner) => inner.set(key as string, value));
+    this.handle.mutate((inner) => inner.set(key as string, value));
   }
 
   delete<K extends keyof T>(key: K) {
-    this.#handle.mutate((inner) => inner.delete(key as string));
+    this.handle.mutate((inner) => inner.delete(key as string));
   }
 
   get<K extends keyof T>(key: K): T[K] | undefined {
@@ -403,14 +409,14 @@ export class EphemeralStore<
   }
 
   destroy() {
-    this.#handle.destroy();
+    this.handle.destroy();
   }
 
   free() {
     this.destroy();
   }
 
-  [Symbol.dispose]() {
+  [SYMBOL_DISPOSE]() {
     this.destroy();
   }
 

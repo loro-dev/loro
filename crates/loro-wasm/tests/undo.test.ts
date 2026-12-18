@@ -913,9 +913,11 @@ describe("undo", () => {
     };
     const { unsub, ref } = setup();
     if (ref && typeof global.gc === "function") {
-      for (let i = 0; i < 15 && ref.deref() !== undefined; i++) {
-        global.gc();
+      // Do not call `ref.deref()` before GC: WeakRef.prototype.deref() keeps
+      // the target alive for the remainder of the current job.
+      for (let i = 0; i < 15; i++) {
         await new Promise((r) => setImmediate(r));
+        global.gc();
       }
       expect(ref.deref()).toBeUndefined();
     }
@@ -937,6 +939,17 @@ test("omitted cursors and throwing cursor getters do not retain the undo callbac
       undo.setOnPop((_isUndo, value) => popped.push(value.value));
       const callback = () => {
         if (mode === "omitted") return { value: 1 };
+        if (mode === "proxy_u8") {
+          return { value: new Proxy(new Uint8Array([1, 2]), {}), cursors: [] };
+        }
+        if (mode === "proxy_u8_throw") {
+          return {
+            value: new Proxy(new Uint8Array([1]), {
+              get() { throw Error("proxy_u8"); },
+            }),
+            cursors: [],
+          };
+        }
         let cursors = [];
         if (mode === "index") {
           Object.defineProperty(cursors, 0, { get() { throw Error("index"); } });
@@ -958,20 +971,30 @@ test("omitted cursors and throwing cursor getters do not retain the undo callbac
         assert.equal(undo.topUndoValue(), 1);
         assert.equal(undo.undo(), true);
         assert.deepEqual(popped, [1]);
+      } else if (mode === "proxy_u8") {
+        assert.deepEqual(Array.from(undo.topUndoValue()), [1, 2]);
       } else {
         assert.ok(undo.topUndoValue() == null);
       }
+      // Verify the global WASM pending event queue is never wedged for other docs.
+      const other = new LoroDoc();
+      let fired = 0;
+      other.subscribe(() => { fired += 1; });
+      other.getText("t").insert(0, "b");
+      other.commit();
+      assert.equal(fired, 1, "mode " + mode + " wedged global pending events");
+      other.free();
       text.free();
       undo.free();
       doc.free();
       return ref;
     }
-    const refs = ["normal", "omitted", "index", "length", "revoked"].map(exercise);
+    const refs = ["normal", "omitted", "proxy_u8", "proxy_u8_throw", "index", "length", "revoked"].map(exercise);
     let turns = 0;
     setImmediate(function collect() {
       global.gc();
       if (++turns < 15) return setImmediate(collect);
-      assert.equal(errors.length, 3);
+      assert.equal(errors.length, 4);
       for (const ref of refs) assert.equal(ref.deref(), undefined);
     });
   `], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });

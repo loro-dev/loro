@@ -202,16 +202,36 @@ describe("memory leak regressions", () => {
     });
 
     // With deferred snapshot state: deleting an unhydrated root must persist in snapshot export
-    // and survive failed import rollback.
+    // and survive a failed importBatch rollback after an earlier blob actually mutated state.
     const base = new LoroDoc();
     base.setPeerId(2);
     base.getMap("keep").set("a", 1);
     base.getMap("temp").set("b", 2);
     base.commit();
-    const lazy = LoroDoc.fromSnapshot(base.export({ mode: "snapshot" }));
+    const snap = base.export({ mode: "snapshot" });
+    const lazy = LoroDoc.fromSnapshot(snap);
     lazy.deleteRootContainer("cid:root-temp:Map");
-    expect(() => lazy.import(Uint8Array.of(0, 1, 2, 3))).toThrow(/./u);
-    const reExported = LoroDoc.fromSnapshot(lazy.export({ mode: "snapshot" }));
-    expect(reExported.toJSON()).toEqual({ keep: { a: 1 } });
+
+    const remote = LoroDoc.fromSnapshot(snap);
+    remote.setPeerId(3);
+    remote.getMap("keep").set("a", 99);
+    remote.getMap("extra").set("c", 3);
+    remote.commit();
+    const validUpdate = remote.export({ mode: "update", from: base.version() });
+
+    // First blob decodes, hydrates, and mutates `keep`/`extra`; second blob fails and rolls back.
+    expect(() => lazy.importBatch([validUpdate, Uint8Array.of(0, 1, 2, 3)])).toThrow(
+      /./u,
+    );
+    expect(LoroDoc.fromSnapshot(lazy.export({ mode: "snapshot" })).toJSON()).toEqual({
+      keep: { a: 1 },
+    });
+
+    // Subsequent valid import succeeds cleanly after rollback.
+    lazy.import(validUpdate);
+    expect(LoroDoc.fromSnapshot(lazy.export({ mode: "snapshot" })).toJSON()).toEqual({
+      keep: { a: 99 },
+      extra: { c: 3 },
+    });
   });
 });

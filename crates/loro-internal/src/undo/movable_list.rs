@@ -1841,13 +1841,13 @@ impl Plan {
             || LoroError::NotFoundError("MovableList undo element or anchor disappeared".into());
         for edit in edits {
             match edit {
-                Edit::Delete(id) => list.delete_with_txn(
-                    txn,
-                    resolve_index(id, remapped, containers)?
-                        .1
-                        .ok_or_else(missing)?,
-                    1,
-                )?,
+                Edit::Delete(id) => {
+                    let (resolved_id, index) = resolve_index(id, remapped, containers)?;
+                    let index = index.ok_or_else(missing)?;
+                    txn.with_restores(Restores::movable_delete(resolved_id), |txn| {
+                        list.delete_with_txn(txn, index, 1)
+                    })?;
+                }
                 Edit::Place {
                     id,
                     insert,
@@ -1876,7 +1876,7 @@ impl Plan {
                             ));
                         }
                         // The insert is the new element's value and position.
-                        let restores = Restores::copied(value_id, position);
+                        let restores = Restores::movable_recreated(old_id, value_id, position);
                         let value = remap_value(&value, containers);
                         txn.with_restores(restores, |txn| match value {
                             LoroValue::Container(cid) => {

@@ -280,6 +280,12 @@ pub(crate) enum ValueRestoreTarget {
         op: Option<IdLp>,
         elem: loro_common::CompactIdLp,
     },
+    /// Recreated MovableList element value: supersedes the deleted `old_elem`
+    /// and tracks the newly inserted element (`CompactIdLp::from(written)`).
+    RecreatedMovableElem {
+        op: IdLp,
+        old_elem: loro_common::CompactIdLp,
+    },
     /// Multi-character Text style key.
     TextStyle {
         op: Option<IdLp>,
@@ -296,6 +302,12 @@ pub(crate) enum PositionRestoreTarget {
     MovableElem {
         op: Option<IdLp>,
         elem: loro_common::CompactIdLp,
+    },
+    /// Recreated MovableList element position: supersedes the deleted `old_elem`
+    /// and tracks the newly inserted element (`CompactIdLp::from(written)`).
+    RecreatedMovableElem {
+        op: IdLp,
+        old_elem: loro_common::CompactIdLp,
     },
     /// Single-winner Tree node placement (in-place move or revive).
     TreeNode { op: Option<IdLp>, node: TreeID },
@@ -348,6 +360,30 @@ impl Restores {
         }
     }
 
+    pub(crate) fn movable_recreated(
+        old_elem: loro_common::CompactIdLp,
+        value: IdLp,
+        position: IdLp,
+    ) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::RecreatedMovableElem {
+                op: value,
+                old_elem,
+            }),
+            position: Some(PositionRestoreTarget::RecreatedMovableElem {
+                op: position,
+                old_elem,
+            }),
+        }
+    }
+
+    pub(crate) fn movable_delete(elem: loro_common::CompactIdLp) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::MovableElem { op: None, elem }),
+            position: Some(PositionRestoreTarget::MovableElem { op: None, elem }),
+        }
+    }
+
     pub(crate) fn copied_value(op: Option<IdLp>) -> Self {
         Self {
             value: op.map(ValueRestoreTarget::Copied),
@@ -359,13 +395,6 @@ impl Restores {
         Self {
             value: None,
             position: op.map(PositionRestoreTarget::Copied),
-        }
-    }
-
-    pub(crate) fn copied(value: IdLp, position: IdLp) -> Self {
-        Self {
-            value: Some(ValueRestoreTarget::Copied(value)),
-            position: Some(PositionRestoreTarget::Copied(position)),
         }
     }
 

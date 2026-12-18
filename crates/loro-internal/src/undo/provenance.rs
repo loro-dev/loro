@@ -898,6 +898,24 @@ impl ProvenancePair {
                 op,
                 None,
             ),
+            ValueRestoreTarget::RecreatedMovableElem { op, old_elem } => {
+                if let Some(c) = container {
+                    self.values.supersede_single(
+                        &SingleTargetKey::MovableElem(c, old_elem),
+                        written_span.end,
+                    );
+                }
+                (
+                    container.map(|c| {
+                        SingleTargetKey::MovableElem(
+                            c,
+                            CompactIdLp::new(written.peer, written.lamport),
+                        )
+                    }),
+                    Some(op),
+                    None,
+                )
+            }
             ValueRestoreTarget::TextStyle { op, key } => (None, op, container.map(|c| (c, key))),
             ValueRestoreTarget::Copied(op) => (None, Some(op), None),
         };
@@ -931,6 +949,23 @@ impl ProvenancePair {
         let (single_key, restored_op) = match restored {
             PositionRestoreTarget::MovableElem { op, elem } => {
                 (container.map(|c| SingleTargetKey::MovableElem(c, elem)), op)
+            }
+            PositionRestoreTarget::RecreatedMovableElem { op, old_elem } => {
+                if let Some(c) = container {
+                    self.positions.supersede_single(
+                        &SingleTargetKey::MovableElem(c, old_elem),
+                        written_span.end,
+                    );
+                }
+                (
+                    container.map(|c| {
+                        SingleTargetKey::MovableElem(
+                            c,
+                            CompactIdLp::new(written.peer, written.lamport),
+                        )
+                    }),
+                    Some(op),
+                )
             }
             PositionRestoreTarget::TreeNode { op, node } => {
                 (container.map(|c| SingleTargetKey::TreeNode(c, node)), op)

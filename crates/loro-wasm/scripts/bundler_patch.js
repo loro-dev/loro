@@ -85,5 +85,6 @@ if (wasmModuleOrExports && wasmModuleOrExports.__wbindgen_start) {
 
   finalize(instance.exports ?? instance);
 }
+// End bundler wasm initialization.
 
 export * from "./loro_wasm_bg.js";
