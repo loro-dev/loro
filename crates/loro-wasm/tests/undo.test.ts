@@ -891,41 +891,40 @@ describe("undo", () => {
     expect(list.toArray()).toEqual(before);
   });
 
-  test("setOnPush handles omitted cursors without leaking or crashing", () => {
-    const doc = new LoroDoc();
-    const undo = new UndoManager(doc, { mergeInterval: 0 });
-    const popped: unknown[] = [];
-    undo.setOnPush((() => ({ value: "custom-meta" })) as any);
-    undo.setOnPop((_isUndo, value) => {
-      popped.push(value.value);
-    });
-    for (let i = 0; i < 10; i++) {
-      doc.getText("text").insert(i, "a");
+  test("doc.free cleans up self-referencing subscribe unsub closure", async () => {
+    const WeakRefCtor = (global as unknown as {
+      WeakRef?: new <T extends object>(target: T) => { deref(): T | undefined };
+    }).WeakRef;
+    const setup = () => {
+      const doc = new LoroDoc();
+      let fired = 0;
+      let unsub!: () => void;
+      const callback = () => {
+        fired += 1;
+        if (fired > 10) unsub();
+      };
+      const ref = WeakRefCtor ? new WeakRefCtor(callback) : undefined;
+      unsub = doc.subscribe(callback);
+      doc.getText("t").insert(0, "a");
       doc.commit();
+      expect(fired).toBe(1);
+      doc.free();
+      return { unsub, ref };
+    };
+    const { unsub, ref } = setup();
+    if (ref && typeof global.gc === "function") {
+      for (let i = 0; i < 15 && ref.deref() !== undefined; i++) {
+        global.gc();
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(ref.deref()).toBeUndefined();
     }
-    expect(undo.undo()).toBe(true);
-    expect(popped).toEqual(["custom-meta"]);
-    undo.free();
-    doc.free();
-  });
-
-  test("doc.free cleans up self-referencing subscribe unsub closure", () => {
-    const doc = new LoroDoc();
-    let fired = 0;
-    const unsub = doc.subscribe(() => {
-      fired += 1;
-      if (fired > 10) unsub();
-    });
-    doc.getText("t").insert(0, "a");
-    doc.commit();
-    expect(fired).toBe(1);
-    doc.free();
     // Calling unsub after doc.free() must be a safe no-op.
     unsub();
   });
 });
 
-test("throwing cursor getters do not retain the undo callback or publish partial metadata", () => {
+test("omitted cursors and throwing cursor getters do not retain the undo callback or publish partial metadata", () => {
   const result = spawnSync(process.execPath, ["--expose-gc", "-e", `
     const assert = require("node:assert/strict");
     const { LoroDoc, UndoManager } = require("./nodejs/index.js");
@@ -934,7 +933,10 @@ test("throwing cursor getters do not retain the undo callback or publish partial
     function exercise(mode) {
       const doc = new LoroDoc();
       const undo = new UndoManager(doc, { mergeInterval: 0 });
+      const popped = [];
+      undo.setOnPop((_isUndo, value) => popped.push(value.value));
       const callback = () => {
+        if (mode === "omitted") return { value: 1 };
         let cursors = [];
         if (mode === "index") {
           Object.defineProperty(cursors, 0, { get() { throw Error("index"); } });
@@ -952,14 +954,19 @@ test("throwing cursor getters do not retain the undo callback or publish partial
       const text = doc.getText("t");
       text.insert(0, "a");
       doc.commit();
-      if (mode === "normal") assert.equal(undo.topUndoValue(), 1);
-      else assert.ok(undo.topUndoValue() == null);
+      if (mode === "normal" || mode === "omitted") {
+        assert.equal(undo.topUndoValue(), 1);
+        assert.equal(undo.undo(), true);
+        assert.deepEqual(popped, [1]);
+      } else {
+        assert.ok(undo.topUndoValue() == null);
+      }
       text.free();
       undo.free();
       doc.free();
       return ref;
     }
-    const refs = ["normal", "index", "length", "revoked"].map(exercise);
+    const refs = ["normal", "omitted", "index", "length", "revoked"].map(exercise);
     let turns = 0;
     setImmediate(function collect() {
       global.gc();

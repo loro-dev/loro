@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     Awareness,
     EphemeralStore,
@@ -7,6 +7,10 @@ import {
     setDebug,
     EphemeralStoreEvent,
 } from "../bundler/index";
+
+afterEach(() => {
+    vi.useRealTimers();
+});
 
 describe("EphemeralStore", () => {
     it("set and get", () => {
@@ -32,7 +36,8 @@ describe("EphemeralStore", () => {
         expect(storeB.getAllStates()).toEqual({ "key1": { foo: "bar" } });
     });
 
-    it("should remove outdated", async () => {
+    it("should remove outdated", () => {
+        vi.useFakeTimers();
         setDebug();
         let outdated: string[] = [];
         const store = new EphemeralStoreWasm(5);
@@ -40,15 +45,17 @@ describe("EphemeralStore", () => {
             if (e.removed.length > 0) {
                 outdated = e.removed;
             }
-        })
+        });
         store.set("key1", { foo: "bar" });
-        await new Promise((r) => setTimeout(r, 10));
+        vi.advanceTimersByTime(10);
         store.removeOutdated();
         expect(outdated).toEqual(["key1"]);
         expect(store.getAllStates()).toEqual({});
+        store.free();
     });
 
-    it("wrapped", async () => {
+    it("wrapped", () => {
+        vi.useFakeTimers();
         const store = new EphemeralStore(10);
         let i = 0;
         const listener = ((e) => {
@@ -84,9 +91,11 @@ describe("EphemeralStore", () => {
         const bytes = b.encode("key2");
         store.apply(bytes);
         expect(store.getAllStates()).toEqual({ "key1": "123", "key2": "223" });
-        await new Promise((r) => setTimeout(r, 20));
+        vi.advanceTimersByTime(20);
         expect(store.getAllStates()).toEqual({});
         expect(i).toBeGreaterThanOrEqual(3);
+        store.destroy();
+        b.destroy();
     });
 
     it("consistency", () => {
@@ -172,7 +181,8 @@ describe("EphemeralStore", () => {
         expect(store.getAllStates()).toEqual({ "a": 2, "b": 2, "c": 3 });
     });
 
-    it("expires deletion tombstones and frees on destroy", async () => {
+    it("expires deletion tombstones, throws after destroy, and handles Symbol.dispose", () => {
+        vi.useFakeTimers();
         const store = new EphemeralStore(20);
         store.set("k", "v");
         expect(store.inner.hasEntries()).toBe(true);
@@ -182,14 +192,16 @@ describe("EphemeralStore", () => {
         expect(store.getAllStates()).toEqual({});
         expect(store.inner.hasEntries()).toBe(true);
 
-        await new Promise((r) => setTimeout(r, 60));
+        vi.advanceTimersByTime(60);
         expect(store.inner.hasEntries()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
 
         // Deleting directly on an empty store also starts cleanup and expires the tombstone.
         store.delete("ghost");
         expect(store.inner.hasEntries()).toBe(true);
-        await new Promise((r) => setTimeout(r, 60));
+        vi.advanceTimersByTime(60);
         expect(store.inner.hasEntries()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
 
         // destroy() frees inner WASM memory and is idempotent.
         store.subscribe(() => {
@@ -197,6 +209,58 @@ describe("EphemeralStore", () => {
         });
         store.destroy();
         store.destroy();
+        expect(() => store.inner).toThrow(/EphemeralStore has been destroyed/);
+        expect(() => store.get("k")).toThrow(/EphemeralStore has been destroyed/);
+        expect(() => store.set("k", "v")).toThrow(/EphemeralStore has been destroyed/);
+        expect(() => store.getAllStates()).toThrow(/EphemeralStore has been destroyed/);
+
+        const disposable = new EphemeralStore(20);
+        disposable.set("x", 1);
+        disposable[Symbol.dispose]();
+        expect(() => disposable.get("x")).toThrow(/EphemeralStore has been destroyed/);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("arms and stops cleanup timers even when listeners throw", () => {
+        vi.useFakeTimers();
+        const store = new EphemeralStore(20);
+        try {
+            let throwOnStore = true;
+            store.subscribe((e) => {
+                if (throwOnStore && e.by === "local") throw new Error("local boom");
+                if (e.by === "timeout" && e.removed.length > 0) throw new Error("timeout boom");
+            });
+            expect(() => store.set("k", 1)).toThrow("local boom");
+            throwOnStore = false;
+            expect(vi.getTimerCount()).toBe(1);
+
+            vi.advanceTimersByTime(20);
+            expect(() => vi.advanceTimersByTime(10)).toThrow("timeout boom");
+            // Timer must stop once idle despite the throwing timeout listener.
+            expect(store.inner.hasEntries()).toBe(false);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            store.destroy();
+        }
+
+        const awareness = new Awareness("1", 20);
+        try {
+            awareness.addListener((_, origin) => {
+                if (origin === "local") throw new Error("awareness local boom");
+                if (origin === "timeout") throw new Error("awareness timeout boom");
+            });
+            expect(() => awareness.setLocalState({ v: 1 })).toThrow("awareness local boom");
+            expect(vi.getTimerCount()).toBe(1);
+
+            vi.advanceTimersByTime(20);
+            expect(() => vi.advanceTimersByTime(10)).toThrow("awareness timeout boom");
+            expect(awareness.inner.isEmpty()).toBe(true);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            awareness[Symbol.dispose]();
+        }
+        expect(() => awareness.getLocalState()).toThrow(/Awareness has been destroyed/);
+        expect(() => awareness.setLocalState({ v: 2 })).toThrow(/Awareness has been destroyed/);
     });
 });
 describe("destroy during notification", () => {
@@ -239,7 +303,8 @@ describe("destroy during notification", () => {
         }
     });
 
-    it("can destroy either wrapper during a cleanup tick", async () => {
+    it("can destroy either wrapper during a cleanup tick", () => {
+        vi.useFakeTimers();
         const store = new EphemeralStore(20);
         const local = new Awareness("1", 20);
         const remote = new Awareness("2", 20);
@@ -260,12 +325,15 @@ describe("destroy during notification", () => {
             store.set("k", 1);
             remote.setLocalState(1);
             local.apply(remote.encodeAll());
-            await new Promise(resolve => setTimeout(resolve, 100));
+            vi.advanceTimersByTime(100);
             expect(expired).toEqual(new Set(["store", "awareness"]));
+            expect(() => store.get("k")).toThrow(/EphemeralStore has been destroyed/);
+            expect(() => local.getLocalState()).toThrow(/Awareness has been destroyed/);
         } finally {
             store.destroy();
             local.destroy();
             remote.destroy();
         }
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

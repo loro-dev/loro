@@ -437,11 +437,17 @@ through more active documents than fit can be substantially slower. Call
 `pool.close()` to discard the file and free the active handles. Save application
 data separately for durability.
 
-`TemporaryStorage` in `disk.cjs` indexes free blocks by size and by end offset.
-Removing a slot moves the last slot into it and updates the end index. Releasing
-the tail can then truncate across k adjacent free blocks in O(k) expected time.
-Reusing a block removes it from both indexes before writing. A failed write
-returns the block to both indexes.
+`disk.cjs` separates POSIX fd lifecycle (`openUnlinkedTempFd(dir)` +
+`TemporaryStorage`) from the pure-data `FreeBlockIndex` (`alloc(size)`,
+`free(off, block)`, `trimTail()`, `clear()`, `get end()`). `FreeBlockIndex`
+indexes free blocks by size class and by end offset; removing a slot moves the
+last slot into it and updates the end index, and `trimTail()` coalesces across
+`k` adjacent trailing free blocks in `O(k)` expected time. `TemporaryStorage`
+allocates from `_index` before writing; on any `writeSync` failure it returns
+the block via `_index.free(off, block)` and calls `_trimEnd()` so trailing
+partial writes are truncated via `ftruncateSync`. `stats.fileBytes` tracks the OS
+file extent (`Math.max(fileBytes, off + size)` on write, and `_index.end` after
+`ftruncateSync` succeeds in `_trimEnd()`).
 
 ## Regression checks
 
