@@ -60,8 +60,12 @@ impl AwarenessWasm {
 
     /// Encodes the state of the given peers.
     pub fn encode(&self, peers: Array) -> JsResult<Vec<u8>> {
-        let mut peer_vec = Vec::with_capacity(peers.length() as usize);
-        for peer in peers.iter() {
+        let peers_val: JsValue = peers.into();
+        let arr = crate::convert::expect_js_array(&peers_val, "Expected an array of peers")?;
+        let len = crate::convert::js_array_len(arr)?;
+        let mut peer_vec = Vec::with_capacity((len as usize).min(1024));
+        for i in 0..len {
+            let peer = crate::convert::js_array_get(arr, i)?;
             peer_vec.push(js_peer_to_peer(peer)?);
         }
         Ok(self.inner.encode(&peer_vec))
@@ -165,7 +169,11 @@ delegate_wasm!(EphemeralStoreWasm {
     fn removeOutdated(&self) => self.inner.remove_outdated();
 
     /// If the state is empty.
-    fn isEmpty(&self) -> bool => self.inner.get_all_states().is_empty();
+    fn isEmpty(&self) -> bool => self.inner.is_empty();
+
+    /// Returns true if any entries exist internally, including deletion tombstones
+    /// that still need periodic expiration cleanup.
+    fn hasEntries(&self) -> bool => self.inner.has_entries();
 
     fn keys(&self) -> Vec<String> => self.inner.keys();
 });

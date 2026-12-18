@@ -88,11 +88,11 @@ use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use loro_delta::DeltaItem;
 
 use super::{
-    movable_list::{self, ElementRemap},
+    movable_list,
     ownership::{self, Ownership},
     provenance::StepOps,
     remap::ContainerView,
-    DiffBatch, LocalInverse, SealedInverse, StepMode,
+    DiffBatch, LocalInverse, SealedInverse, StepMode, UndoTables,
 };
 use crate::{
     event::Diff, loro::resolve_container_remap, state::Presence, version::Frontiers, LoroDoc,
@@ -214,8 +214,7 @@ pub(crate) fn dead_step_inverse(
     id_span: IdSpan,
     inverse: &LocalInverse,
     later: &DiffBatch,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
-    element_remap: &ElementRemap,
+    tables: &UndoTables,
 ) -> Option<DiffBatch> {
     #[cfg(test)]
     super::dead_steps_tests::JUDGED.with(|n| n.set(n.get() + 1));
@@ -242,12 +241,12 @@ pub(crate) fn dead_step_inverse(
         &spans,
         inverse,
         later,
-        container_remap,
+        &tables.container_remap,
         StepMode::DryRun,
     )?;
 
     // Rule 1 (context/undo-log.md, "Which ops an undo may revert").
-    let rule = Ownership::new(step, element_remap);
+    let rule = Ownership::new(step, &tables.provenance);
     let tree_placed_by = prepared.sealed.tree.placements();
     let owned = ownership::keep_owned(
         doc,
@@ -270,7 +269,7 @@ pub(crate) fn dead_step_inverse(
         prepared.lists,
         Default::default(),
         &prepared.view.map,
-        element_remap,
+        &tables.element_remap,
         &rule,
     );
 

@@ -984,6 +984,7 @@ impl State {
         match self {
             State::TreeState(s) => s.reclaim_auxiliary_caches(),
             State::RichtextState(s) => s.reclaim_auxiliary_caches(),
+            State::MovableListState(s) => s.reclaim_auxiliary_caches(),
             _ => {}
         }
     }
@@ -3563,6 +3564,7 @@ impl DocState {
                 &cache.indices,
             ));
         }
+        self.dead_containers_cache.clear();
         freed
     }
 

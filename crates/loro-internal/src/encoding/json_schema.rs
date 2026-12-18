@@ -499,11 +499,12 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
             ));
         }
 
+        let mut text_buf = None;
         for op in json_ops {
             let next_counter = validate_json_op_step(expected_counter, &op).map_err(|msg| {
                 LoroError::DecodeError(format!("invalid json op counter: {msg}").into_boxed_str())
             })?;
-            let op = decode_op(op, arena, peer_map)?;
+            let op = decode_op(op, arena, peer_map, &mut text_buf)?;
             validate_json_op_created_container_ids(id.peer, &op)?;
             ops.push(op);
             expected_counter = next_counter;
@@ -751,6 +752,7 @@ fn decode_op(
     op: json::JsonOp,
     arena: &SharedArena,
     mut peers: &Option<Vec<PeerID>>,
+    text_buf: &mut Option<append_only_bytes::AppendOnlyBytes>,
 ) -> LoroResult<Op> {
     let json::JsonOp {
         counter,
@@ -764,10 +766,15 @@ fn decode_op(
         ContainerType::Text => match content {
             JsonOpContent::Text(text) => match text {
                 json::TextOp::Insert { pos, text } => {
-                    let (slice, result) = arena.alloc_str_with_slice(&text);
+                    let text_buf =
+                        text_buf.get_or_insert_with(append_only_bytes::AppendOnlyBytes::new);
+                    let start = text_buf.len();
+                    text_buf.push_str(&text);
+                    let slice = text_buf.slice(start..);
+                    let unicode_len = text.chars().count() as u32;
                     InnerContent::List(InnerListOp::InsertText {
                         slice,
-                        unicode_len: (result.end - result.start) as u32,
+                        unicode_len,
                         pos,
                     })
                 }
@@ -2221,5 +2228,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(json.changes[0].ops.len(), 2);
+    }
+
+    #[test]
+    fn json_import_does_not_grow_str_arena() {
+        use crate::cursor::PosType;
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        let text = src.get_text("t");
+        let payload = "hello world! ".repeat(500);
+        text.insert(0, &payload, PosType::Unicode).unwrap();
+        src.commit_then_renew();
+
+        let json = src
+            .export_json_updates(&Default::default(), &src.oplog_vv(), false)
+            .unwrap();
+        let dst = LoroDoc::new_auto_commit();
+        dst.import_json_updates(json).unwrap();
+        assert_eq!(dst.get_text("t").to_string(), payload);
+        assert_eq!(
+            dst.arena.utf16_len(),
+            0,
+            "import_json_updates must not grow permanent StrArena::bytes"
+        );
     }
 }

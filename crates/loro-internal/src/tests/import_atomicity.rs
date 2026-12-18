@@ -1565,3 +1565,37 @@ fn dropping_doc_with_poisoned_lock_does_not_panic_or_abort() {
     }));
     assert!(unwound.is_err());
 }
+
+#[test]
+fn failed_snapshot_import_does_not_pin_rolled_back_kv_store() {
+    use crate::handler::{HandlerTrait, MapHandler};
+    use crate::tests::blob_utils::{assemble_snapshot_blob, snapshot_sections};
+
+    let src = peer(1);
+    let map = src.get_map("m");
+    let child = map
+        .insert_container("child", MapHandler::new_detached())
+        .unwrap();
+    child.insert("k", "v").unwrap();
+    src.commit_then_renew();
+
+    // Corrupt oplog section while keeping state section valid so `state.store.decode`
+    // installs `parent_resolver` and a later step triggers `reset_to_empty_for_failed_snapshot_import`.
+    let mut sections = snapshot_sections(&src);
+    let mut bad_oplog = sections.oplog_bytes.to_vec();
+    if let Some(last) = bad_oplog.last_mut() {
+        *last ^= 0xff;
+    }
+    sections.oplog_bytes = bad_oplog.into();
+    let bad_blob = assemble_snapshot_blob(&sections);
+
+    let dst = LoroDoc::new_auto_commit();
+    assert!(dst.import(&bad_blob).is_err());
+
+    // `parent_resolver` holds only a `WeakKvWrapper` to the store's KV; resetting `store`
+    // on rollback drops the discarded KV store, so registering `child` afterwards cannot
+    // recover its parent link from the rolled-back snapshot KV.
+    let child_idx = dst.arena.register_container(&child.id());
+    assert_eq!(dst.arena.get_parent(child_idx), None);
+    assert!(dst.app_state().lock().is_deleted(child_idx));
+}

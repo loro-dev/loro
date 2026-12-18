@@ -1830,15 +1830,17 @@ impl LoroDoc {
         post_transform_base: Option<&DiffBatch>,
         before_diff: &mut dyn FnMut(&DiffBatch),
     ) -> LoroResult<CommitWhenDrop<'_>> {
-        self.undo_internal_with(
-            id_span,
-            None,
-            container_remap,
-            post_transform_base,
-            before_diff,
-            &mut None,
-            &mut Default::default(),
-        )
+        let mut tables =
+            crate::undo::UndoTables::from_container_remap(std::mem::take(container_remap));
+        let res =
+            self.undo_internal_with(id_span, None, &mut tables, post_transform_base, &mut None);
+        *container_remap = tables.container_remap;
+        res.map(|r| {
+            if let Some(ref diff) = r.before_diff {
+                before_diff(diff);
+            }
+            r.commit
+        })
     }
 
     /// [`Self::undo_internal`]. When the step is rejected because it would
@@ -1849,17 +1851,14 @@ impl LoroDoc {
     /// one (see `crate::undo::LocalInverse`). When `id_span` is one run, it
     /// replaces checking the document out at the span's last op and its deps.
     /// See context/undo-log.md.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn undo_internal_with(
         &self,
         id_span: IdSpan,
         inverse: Option<&crate::undo::LocalInverse>,
-        container_remap: &mut FxHashMap<ContainerID, ContainerID>,
+        tables: &mut crate::undo::UndoTables,
         post_transform_base: Option<&DiffBatch>,
-        before_diff: &mut dyn FnMut(&DiffBatch),
         rejected_step: &mut Option<DiffBatch>,
-        element_remap: &mut crate::undo::movable_list::ElementRemap,
-    ) -> LoroResult<CommitWhenDrop<'_>> {
+    ) -> LoroResult<UndoStepOutcome<'_>> {
         let _exclusive = self.txn.lock_exclusive();
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -1886,7 +1885,7 @@ impl LoroDoc {
         let latest_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
 
-        let stored_remap: &FxHashMap<ContainerID, ContainerID> = container_remap;
+        let stored_remap: &FxHashMap<ContainerID, ContainerID> = &tables.container_remap;
         // Share recorded-step preparation with `dead_steps::dead_step_inverse`
         // so non-verified single-run undo never touches history.
         #[cfg_attr(not(any(test, debug_assertions)), allow(unused_mut))]
@@ -1909,7 +1908,7 @@ impl LoroDoc {
                     &spans,
                     &step,
                     &latest_frontiers,
-                    element_remap,
+                    &tables.element_remap,
                 )? {
                     prepared = None;
                 }
@@ -1971,14 +1970,14 @@ impl LoroDoc {
             &mut inverse_lists,
             &latest_frontiers,
             &all_scopes,
-            element_remap,
+            &tables.element_remap,
             &view.map,
             &step,
         )?;
         // The one place the step is held to the collaboration rule: what it
         // may revert, and what it restores (`undo::ownership`).
         let (decided, mut movable_plans) = {
-            let rule = crate::undo::ownership::Ownership::new(step, element_remap);
+            let rule = crate::undo::ownership::Ownership::new(step, &tables.provenance);
             let decided = crate::undo::ownership::decide(
                 self,
                 &crate::undo::ownership::Step {
@@ -1991,7 +1990,7 @@ impl LoroDoc {
                 &mut diff,
                 &mut inverse_lists,
                 &mut view,
-                element_remap,
+                &tables.element_remap,
             );
             let movable_plans = crate::undo::movable_list::prepare(
                 self,
@@ -1999,7 +1998,7 @@ impl LoroDoc {
                 inverse_lists,
                 revived_lists,
                 &view.map,
-                element_remap,
+                &tables.element_remap,
                 &rule,
             );
             (decided, movable_plans)
@@ -2074,7 +2073,7 @@ impl LoroDoc {
                     .ok_or_else(|| {
                         LoroError::NotFoundError("MovableList undo container disappeared".into())
                     })?;
-                plan.apply_with_txn(&list, transaction, &mut view.map, element_remap)?;
+                plan.apply_with_txn(&list, transaction, &mut view.map, &mut tables.element_remap)?;
                 #[cfg(test)]
                 if RUN_APPLY_DIFF_HOOK_AFTER_NATIVE_PLAN.with(|flag| flag.replace(false)) {
                     after_apply_diff_handler()?;
@@ -2097,7 +2096,7 @@ impl LoroDoc {
                     &mut view.map,
                     true,
                     &mut movable_plans,
-                    element_remap,
+                    &mut tables.element_remap,
                     deferred,
                 )
             } else {
@@ -2122,36 +2121,39 @@ impl LoroDoc {
             .lock()
             .as_mut()
             .map_or_else(Vec::new, |txn| txn.take_restore_log());
-        element_remap.end_step(applied.is_ok());
+        let created_element_copies = tables.element_remap.end_step(applied.is_ok());
         applied?;
         let followed = view.into_entries();
         // The containers this step recreated. The undo manager hands each
         // copy the changes its stacks recorded for the original.
         let mut recreated = Vec::new();
+        let mut new_copies = Vec::new();
         for (original, copy) in followed.iter() {
-            if container_remap.get(original) != Some(copy) {
+            if tables.container_remap.get(original) != Some(copy) {
                 recreated.push(original.clone());
-                element_remap.note_copy(original.clone(), copy.clone());
+                new_copies.push((original.clone(), copy.clone()));
             }
         }
-        container_remap.extend(followed);
-        crate::undo::provenance::Provenance::record_log(
-            &mut element_remap.provenance,
-            &mut element_remap.position_provenance,
-            restored,
-        );
-        if let Some(mut event_a) = last_event_a {
+        tables.container_remap.extend(followed);
+        let touched_text_styles = tables.provenance.record_log(restored);
+        let before_diff = last_event_a.map(|mut event_a| {
             // The stacks' recorded changes are rebased over the step on the
             // containers it wrote.
             ContainerView::onto_copies(&followed_copies, &mut event_a);
             // For a container the step recreated, the inverse is its whole
             // content: nothing its earlier recorded changes are rebased over.
             event_a.remove_containers(&recreated);
-            before_diff(&event_a);
-        }
-        Ok(CommitWhenDrop {
-            doc: self,
-            default_options: CommitOptions::new().origin("undo"),
+            event_a
+        });
+        Ok(UndoStepOutcome {
+            commit: CommitWhenDrop {
+                doc: self,
+                default_options: CommitOptions::new().origin("undo"),
+            },
+            before_diff,
+            new_copies,
+            touched_text_styles,
+            created_element_copies,
         })
     }
 
@@ -2207,7 +2209,7 @@ impl LoroDoc {
         spans: &[(IdSpan, Frontiers)],
         step: &crate::undo::provenance::StepOps,
         latest_frontiers: &Frontiers,
-        element_remap: &mut crate::undo::movable_list::ElementRemap,
+        element_remap: &crate::undo::movable_list::ElementRemap,
     ) -> LoroResult<bool> {
         // Compare the recorded inverse against a checkout of the same span
         // (skipping if a shallow root trimmed history so scopes differ).
@@ -2405,6 +2407,36 @@ impl LoroDoc {
             > 0
     }
 
+    fn with_undo_restores_by<R>(
+        &self,
+        resolve: impl FnOnce(&Transaction) -> Option<crate::txn::Restores>,
+        write: impl FnOnce() -> LoroResult<R>,
+    ) -> LoroResult<R> {
+        if !self.may_record_undo_restores() {
+            return write();
+        }
+        struct ClearRestoreGuard<'a>(&'a LoroDoc);
+        impl Drop for ClearRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(txn) = self.0.txn.lock().as_mut() {
+                    txn.set_restores(None);
+                }
+            }
+        }
+        let armed = {
+            let mut guard = self.txn.lock();
+            guard
+                .as_mut()
+                .and_then(|txn| {
+                    let restores = resolve(txn)?;
+                    Some(txn.set_restores(Some(restores)))
+                })
+                .unwrap_or(false)
+        };
+        let _clear = armed.then_some(ClearRestoreGuard(self));
+        write()
+    }
+
     /// Run `write`, one write of an undo/redo step: the op it emits is
     /// recorded as restoring `restores` (see `txn::RestoreRecorder`). Does
     /// nothing more than `write` outside such a step.
@@ -2413,18 +2445,7 @@ impl LoroDoc {
         restores: crate::txn::Restores,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
-        if !self.may_record_undo_restores() {
-            return write();
-        }
-        let announce = |restores| {
-            if let Some(txn) = self.txn.lock().as_mut() {
-                txn.set_restores(restores);
-            }
-        };
-        announce(Some(restores));
-        let ans = write();
-        announce(None);
-        ans
+        self.with_undo_restores_by(|_| Some(restores), write)
     }
 
     /// [`Self::with_undo_restores`] for a move or creation of `node`, as the
@@ -2432,31 +2453,25 @@ impl LoroDoc {
     /// restores (`Transaction::record_restores`).
     pub(crate) fn with_undo_tree_restores<R>(
         &self,
-        node: loro_common::TreeID,
+        named: loro_common::TreeID,
+        in_place_target: Option<loro_common::TreeID>,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
-        if !self.may_record_undo_restores() {
-            return write();
-        }
-        let restores = self
-            .txn
-            .lock()
-            .as_ref()
-            .and_then(|txn| txn.tree_restores(node));
-        match restores {
-            Some(restores) => self.with_undo_restores(restores, write),
-            None => write(),
-        }
+        self.with_undo_restores_by(|txn| txn.tree_restores(named, in_place_target), write)
     }
 
     /// Record that ops an undo/redo step already wrote restore earlier ops.
     pub(crate) fn push_undo_restores(
         &self,
-        restored: Vec<(loro_common::IdLp, crate::txn::Restores)>,
+        restored: Vec<(
+            loro_common::IdLp,
+            Option<ContainerIdx>,
+            crate::txn::Restores,
+        )>,
     ) {
         if let Some(txn) = self.txn.lock().as_mut() {
-            for (written, restores) in restored {
-                txn.push_restore(written, restores);
+            for (written, container, restores) in restored {
+                txn.push_restore(written, container, restores);
             }
         }
     }
@@ -5747,6 +5762,15 @@ impl Drop for BatchImportGuard<'_> {
 pub struct CommitWhenDrop<'a> {
     doc: &'a LoroDoc,
     default_options: CommitOptions,
+}
+
+pub(crate) struct UndoStepOutcome<'a> {
+    pub(crate) commit: CommitWhenDrop<'a>,
+    pub(crate) before_diff: Option<DiffBatch>,
+    pub(crate) new_copies: Vec<(ContainerID, ContainerID)>,
+    pub(crate) touched_text_styles:
+        smallvec::SmallVec<[(ContainerIdx, InternalString, loro_common::Counter); 2]>,
+    pub(crate) created_element_copies: bool,
 }
 
 impl Drop for CommitWhenDrop<'_> {

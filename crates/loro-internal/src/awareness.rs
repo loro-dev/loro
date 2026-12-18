@@ -20,6 +20,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::change::{get_sys_timestamp, Timestamp};
 use crate::{SubscriberSetWithQueue, Subscription};
 
+#[inline]
+fn is_expired(now: Timestamp, ts: Timestamp, timeout: Timestamp) -> bool {
+    now.saturating_sub(ts) > timeout
+}
+
 /// `Awareness` is a structure that tracks the ephemeral state of peers.
 ///
 /// It can be used to synchronize cursor positions, selections, and the names of the peers.
@@ -66,7 +71,7 @@ impl Awareness {
     ) -> Vec<u8> {
         let now = get_sys_timestamp() as Timestamp;
         let peers_info: Vec<_> = entries
-            .filter(|(_, info)| now - info.timestamp <= self.timeout)
+            .filter(|(_, info)| !is_expired(now, info.timestamp, self.timeout))
             .map(|(peer, info)| EncodedPeerInfo {
                 peer: *peer,
                 record: info.state.clone(),
@@ -156,13 +161,14 @@ impl Awareness {
         let now = get_sys_timestamp() as Timestamp;
         let mut removed = Vec::new();
         self.peers.retain(|id, v| {
-            if now - v.timestamp > self.timeout {
+            if is_expired(now, v.timestamp, self.timeout) {
                 removed.push(*id);
                 false
             } else {
                 true
             }
         });
+        loro_common::shrink_map_if_sparse(&mut self.peers, 64);
 
         removed
     }
@@ -314,7 +320,7 @@ impl EphemeralStore {
             .load(std::sync::atomic::Ordering::Relaxed);
         let states = self.inner.states.lock();
         if let Some(peer_state) = states.get(key) {
-            if now - peer_state.timestamp > timeout {
+            if is_expired(now, peer_state.timestamp, timeout) {
                 return vec![];
             }
             peers_info.push(EncodedState {
@@ -338,7 +344,7 @@ impl EphemeralStore {
         let states = self.inner.states.lock();
         let peers_info: Vec<_> = states
             .iter()
-            .filter(|(_, peer_state)| now - peer_state.timestamp <= timeout)
+            .filter(|(_, peer_state)| !is_expired(now, peer_state.timestamp, timeout))
             .map(|(key, peer_state)| EncodedState {
                 key,
                 value: peer_state.state.clone(),
@@ -373,7 +379,7 @@ impl EphemeralStore {
             timestamp,
         } in peers_info
         {
-            if now - timestamp > timeout {
+            if is_expired(now, timestamp, timeout) {
                 continue;
             }
 
@@ -442,7 +448,7 @@ impl EphemeralStore {
         let mut removed = Vec::new();
         let mut states = self.inner.states.lock();
         states.retain(|key, state| {
-            if now - state.timestamp > timeout {
+            if is_expired(now, state.timestamp, timeout) {
                 if state.state.is_some() {
                     removed.push(key.clone());
                 }
@@ -451,6 +457,7 @@ impl EphemeralStore {
                 true
             }
         });
+        loro_common::shrink_map_if_sparse(&mut states, 64);
         drop(states);
         if !self.inner.subscribers.inner().is_empty() {
             self.inner.subscribers.emit(
@@ -471,6 +478,17 @@ impl EphemeralStore {
             .iter()
             .filter_map(|(k, v)| v.state.as_ref().map(|s| (k.clone(), s.clone())))
             .collect()
+    }
+
+    /// Returns `true` if there are no live (non-tombstone) entries stored.
+    pub fn is_empty(&self) -> bool {
+        !self.inner.states.lock().values().any(|s| s.state.is_some())
+    }
+
+    /// Returns `true` if there are any stored entries, including deletion tombstones
+    /// waiting to expire.
+    pub fn has_entries(&self) -> bool {
+        !self.inner.states.lock().is_empty()
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -570,5 +588,77 @@ impl EphemeralStore {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_expired_saturates_future_timestamps() {
+        assert!(!is_expired(100, 200, 10));
+        assert!(!is_expired(100, i64::MAX, 10));
+        assert!(!is_expired(100, 90, 10));
+        assert!(is_expired(101, 90, 10));
+
+        // Future timestamps must not underflow or drop entries in encode / apply / remove_outdated.
+        let store = EphemeralStore::new(10);
+        let future_ts = (get_sys_timestamp() as Timestamp).saturating_add(60_000);
+        let payload = postcard::to_allocvec(&vec![EncodedState {
+            key: "future",
+            value: Some(LoroValue::from(42)),
+            timestamp: future_ts,
+        }])
+        .unwrap();
+        store.apply(&payload).unwrap();
+        assert!(!store.is_empty());
+        assert!(!store.encode("future").is_empty());
+        assert!(!store.encode_all().is_empty());
+        store.remove_outdated();
+        assert_eq!(store.get("future"), Some(LoroValue::from(42)));
+    }
+
+    #[test]
+    fn ephemeral_store_is_empty_vs_has_entries_tracks_tombstones_until_removed() {
+        let store = EphemeralStore::new(100);
+        assert!(store.is_empty());
+        assert!(!store.has_entries());
+
+        store.set("k", LoroValue::from(1));
+        assert!(!store.is_empty());
+        assert!(store.has_entries());
+
+        // Deleting creates a tombstone: is_empty() and get_all_states() report empty,
+        // while has_entries() stays true until timeout + remove_outdated clears it.
+        store.delete("k");
+        assert!(store.is_empty());
+        assert!(store.get_all_states().is_empty());
+        assert!(
+            store.has_entries(),
+            "deletion tombstone must keep has_entries() true until expired"
+        );
+
+        // Expire the tombstone deterministically without sleeping.
+        store.inner.states.lock().get_mut("k").unwrap().timestamp -= 1000;
+        store.remove_outdated();
+        assert!(!store.has_entries());
+        assert!(store.is_empty());
+        assert!(store.get_all_states().is_empty());
+
+        // Deleting a non-existent key also creates a tombstone that expires cleanly.
+        store.delete("never_existed");
+        assert!(store.is_empty());
+        assert!(store.has_entries());
+        store
+            .inner
+            .states
+            .lock()
+            .get_mut("never_existed")
+            .unwrap()
+            .timestamp -= 1000;
+        store.remove_outdated();
+        assert!(!store.has_entries());
+        assert!(store.is_empty());
     }
 }

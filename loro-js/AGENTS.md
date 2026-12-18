@@ -22,6 +22,13 @@ the same binary and JSON data as Rust (`loro-crdt`) and give the same results.
 - Rich text: style anchors live in the Text sequence and op positions count
   them. Read [context/loro-js-richtext-anchors.md](../context/loro-js-richtext-anchors.md)
   before changing Text positions, marks, or Text snapshot state.
+- Ephemeral & lifecycle parity (`src/runtime/ephemeral.ts`): `EphemeralStoreWasm.isEmpty()`
+  checks live entries only (excluding deletion tombstones, matching `loro-crdt`),
+  while `EphemeralStoreWasm.hasEntries()` checks all internal map entries including
+  tombstones so `EphemeralStore` keeps its periodic cleanup timer armed until
+  tombstones expire. Both `Awareness` and `EphemeralStore` share
+  `ManagedPeriodicHandle` (destroy-before-free, `try`/`finally` timer arm/stop,
+  post-destroy error, `free()`, and `[Symbol.dispose]()`).
 - Encoding formats: [context/internal-encoding.md](../context/internal-encoding.md)
   and `docs/encoding*.md`.
 

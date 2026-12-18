@@ -317,13 +317,12 @@ pub(crate) fn for_each_js_entry(
 ) -> JsResult<()> {
     let len = js_array_len(entries)?;
     for i in 0..len {
-        let entry = js_array_get(entries, i)?
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str(entry_err))?;
-        let key = js_array_get(&entry, 0)?
+        let entry_val = js_array_get(entries, i)?;
+        let entry = expect_js_array(&entry_val, entry_err)?;
+        let key = js_array_get(entry, 0)?
             .as_string()
             .ok_or_else(|| JsValue::from_str(key_err))?;
-        let val = js_array_get(&entry, 1)?;
+        let val = js_array_get(entry, 1)?;
         f(key, val)?;
     }
     Ok(())
@@ -400,6 +399,9 @@ export function singlePeerImportStatus(peer, start, end) {
     setImportRange(success, peer, start, end);
     return { success, pending: null };
 }
+export function isArrayChecked(value) { return Array.isArray(value); }
+export function isUint8ArrayChecked(value) { return value instanceof Uint8Array; }
+export function isMapChecked(value) { return value instanceof Map; }
 export function arrayLen(arr) { return arr.length >>> 0; }
 export function objectEntries(obj) { return Object.entries(obj); }
 export function mapEntries(map) { return Array.from(map.entries()); }
@@ -410,6 +412,12 @@ extern "C" {
     fn single_peer_import_status(peer: u64, start: Counter, end: Counter) -> JsValue;
     #[wasm_bindgen(js_name = setImportRange)]
     fn set_import_range(map: &Map, peer: u64, start: Counter, end: Counter);
+    #[wasm_bindgen(catch, js_name = isArrayChecked)]
+    pub(crate) fn is_array_checked(value: &JsValue) -> JsResult<bool>;
+    #[wasm_bindgen(catch, js_name = isUint8ArrayChecked)]
+    pub(crate) fn is_uint8_array_checked(value: &JsValue) -> JsResult<bool>;
+    #[wasm_bindgen(catch, js_name = isMapChecked)]
+    pub(crate) fn is_map_checked(value: &JsValue) -> JsResult<bool>;
     #[wasm_bindgen(catch, js_name = arrayLen)]
     pub(crate) fn js_array_len(arr: &Array) -> JsResult<u32>;
     #[wasm_bindgen(catch, js_name = objectEntries)]
@@ -420,8 +428,34 @@ extern "C" {
     pub(crate) fn has_own_symbols(obj: &Object) -> JsResult<bool>;
 }
 
+pub(crate) fn read_uint8_array_checked(val: &JsValue) -> JsResult<Vec<u8>> {
+    let (view, len) = crate::normalize_u8_view(val)?;
+    crate::read_u8_view(&view, len).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 pub(crate) fn js_array_get(arr: &Array, index: u32) -> JsResult<JsValue> {
     Reflect::get(arr, &JsValue::from(index))
+}
+
+pub(crate) fn expect_js_array<'a>(val: &'a JsValue, err: &str) -> JsResult<&'a Array> {
+    if !is_array_checked(val)? {
+        return Err(JsValue::from_str(err));
+    }
+    Ok(val.unchecked_ref::<Array>())
+}
+
+pub(crate) fn for_each_js_array_item(
+    val: &JsValue,
+    mut f: impl FnMut(JsValue) -> JsResult<()>,
+) -> JsResult<bool> {
+    if !is_array_checked(val)? {
+        return Ok(false);
+    }
+    let arr = val.unchecked_ref::<Array>();
+    for i in 0..js_array_len(arr)? {
+        f(js_array_get(arr, i)?)?;
+    }
+    Ok(true)
 }
 
 pub(crate) fn import_status_to_js_value(status: ImportStatus) -> JsResult<JsValue> {
@@ -486,9 +520,7 @@ fn parse_delta_array<V: DeltaValue, A: DeltaAttr>(
     mut on_retain: impl FnMut(&Object) -> JsResult<A>,
     mut on_insert: impl FnMut(&Object) -> JsResult<(V, A)>,
 ) -> JsResult<DeltaRope<V, A>> {
-    let arr = js
-        .dyn_ref::<Array>()
-        .ok_or_else(|| JsValue::from_str("Expected an array"))?;
+    let arr = expect_js_array(js, "Expected an array")?;
     let mut builder = DeltaRopeBuilder::new();
     let len = js_array_len(arr)?;
 
@@ -594,9 +626,7 @@ pub(crate) fn js_value_to_list_diff(js: &JsValue) -> Result<ListDiff, JsValue> {
             let Ok(insert) = crate::js_get_prop(obj, "insert") else {
                 return Err(JsValue::from_str("Invalid delta item"));
             };
-            let insert_arr = insert
-                .dyn_ref::<Array>()
-                .ok_or_else(|| JsValue::from_str("insert must be an array"))?;
+            let insert_arr = expect_js_array(&insert, "insert must be an array")?;
             let len = js_array_len(insert_arr)?;
             if len > 8 {
                 return Err(JsValue::from_str(
@@ -616,20 +646,29 @@ pub(crate) fn js_value_to_list_diff(js: &JsValue) -> Result<ListDiff, JsValue> {
     )
 }
 
-fn js_entries_to_loro_map(
+fn js_entries_to_loro_map<const PARSE_IDS: bool>(
     entries: Array,
     invalid_entry: &str,
     key_err: &str,
 ) -> JsResult<LoroValue> {
     let mut map = FxHashMap::default();
     for_each_js_entry(&entries, invalid_entry, key_err, &mut |key, value| {
-        map.insert(key, js_value_to_loro_value(&value)?);
+        map.insert(key, read_value::<PARSE_IDS>(&value)?);
         Ok(())
     })?;
     Ok(LoroValue::Map(LoroMapValue::from(map)))
 }
 
 pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
+    read_value::<true>(js)
+}
+
+/// Metadata is plain user data, including strings that look like container ids.
+pub(crate) fn undo_value(js: &JsValue) -> JsResult<LoroValue> {
+    read_value::<false>(js)
+}
+
+fn read_value<const PARSE_IDS: bool>(js: &JsValue) -> JsResult<LoroValue> {
     if js.is_null() || js.is_undefined() {
         return Ok(LoroValue::Null);
     } else if let Some(b) = js.as_bool() {
@@ -641,28 +680,29 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
             return Ok(LoroValue::Double(n));
         }
     } else if let Some(s) = js.as_string() {
+        if !PARSE_IDS {
+            return Ok(LoroValue::String(s.into()));
+        }
         if let Some(cid) = ContainerID::try_from_loro_value_string(&s) {
             return Ok(LoroValue::Container(cid));
         } else {
             return Ok(LoroValue::String(s.into()));
         }
-    } else if js.is_array() {
-        let arr = js.unchecked_ref::<Array>();
-        let len = js_array_len(arr)?;
-        let mut vec = Vec::with_capacity((len as usize).min(1024));
-        for i in 0..len {
-            let item = js_array_get(arr, i)?;
-            vec.push(js_value_to_loro_value(&item)?);
-        }
+    }
+    let mut vec = Vec::new();
+    if for_each_js_array_item(js, |item| {
+        vec.push(read_value::<PARSE_IDS>(&item)?);
+        Ok(())
+    })? {
         return Ok(LoroValue::List(LoroListValue::from(vec)));
     } else if js.is_object() {
-        if js.is_instance_of::<Uint8Array>() {
-            let typed_array = js.unchecked_ref::<Uint8Array>();
-            return Ok(LoroValue::Binary(typed_array.to_vec().into()));
+        if is_uint8_array_checked(js)? {
+            return Ok(LoroValue::Binary(read_uint8_array_checked(js)?.into()));
         }
 
-        if let Some(map) = js.dyn_ref::<Map>() {
-            return js_entries_to_loro_map(
+        if is_map_checked(js)? {
+            let map = js.unchecked_ref::<Map>();
+            return js_entries_to_loro_map::<PARSE_IDS>(
                 map_entries_checked(map)?,
                 "Invalid map entry",
                 "Map keys must be strings",
@@ -675,7 +715,7 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
                 "Object keys must be strings; symbol properties are not supported",
             ));
         }
-        return js_entries_to_loro_map(
+        return js_entries_to_loro_map::<PARSE_IDS>(
             object_entries_checked(&obj)?,
             "Invalid object entry",
             "Object keys must be strings",
@@ -805,11 +845,11 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                     out.extend_from_slice(s.as_bytes());
                 } else if let Some(s) = val.as_string() {
                     crate::json_write::write_json_str_vec(&mut out, &s);
-                } else if val.is_instance_of::<Uint8Array>() {
-                    let bytes = val.unchecked_ref::<Uint8Array>().to_vec();
+                } else if is_uint8_array_checked(&val)? {
+                    let bytes = read_uint8_array_checked(&val)?;
                     let encoded = encode_loro_binary_string(&bytes);
                     crate::json_write::write_json_str_vec(&mut out, &encoded);
-                } else if val.is_array() {
+                } else if is_array_checked(&val)? {
                     let arr = val.unchecked_into::<Array>();
                     let len = js_array_len(&arr)?;
                     if (len as usize) > MAX_JSON_ARRAY_LEN {
@@ -822,7 +862,8 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                         len,
                         depth: depth + 1,
                     });
-                } else if let Some(map) = val.dyn_ref::<Map>() {
+                } else if is_map_checked(&val)? {
+                    let map = val.unchecked_ref::<Map>();
                     push_json_entries(map_entries_checked(map)?, depth, &mut out, &mut stack)?;
                 } else if val.is_object() {
                     let obj = val.unchecked_ref::<Object>();
@@ -856,10 +897,11 @@ pub(crate) fn js_json_schema_to_loro_json_schema(
     } else {
         if js_value.is_object() && !js_value.is_null() {
             let changes = Reflect::get(&js_value, &JsValue::from_str("changes"))?;
-            if let Some(arr) = changes.dyn_ref::<Array>() {
+            if is_array_checked(&changes)? {
+                let arr = changes.unchecked_ref::<Array>();
                 if js_array_len(arr)? > 0 {
                     let first = js_array_get(arr, 0)?;
-                    if !first.is_object() || first.is_null() || first.is_array() {
+                    if !first.is_object() || first.is_null() || is_array_checked(&first)? {
                         return Err(JsValue::from_str("Invalid change in JsonSchema"));
                     }
                 }
@@ -1158,7 +1200,7 @@ fn js_to_range_usize(obj: &JsValue, field: &str) -> JsResult<usize> {
 }
 
 pub(crate) fn js_to_mark_range(val: JsValue) -> JsResult<MarkRange> {
-    if !val.is_object() || val.is_null() || val.is_array() {
+    if !val.is_object() || val.is_null() || is_array_checked(&val)? {
         return Err(JsValue::from_str(
             "Invalid mark range: expected { start: number, end: number }",
         ));
@@ -1172,7 +1214,7 @@ fn js_to_delta_attributes(val: &JsValue) -> JsResult<Option<FxHashMap<String, Lo
     if val.is_undefined() || val.is_null() {
         return Ok(None);
     }
-    if !val.is_object() || val.is_array() || val.is_instance_of::<Uint8Array>() {
+    if !val.is_object() || is_array_checked(val)? || is_uint8_array_checked(val)? {
         return Err(JsValue::from_str(
             "Invalid TextDelta attributes: expected an object",
         ));
@@ -1186,9 +1228,7 @@ fn js_to_delta_attributes(val: &JsValue) -> JsResult<Option<FxHashMap<String, Lo
 }
 
 pub(crate) fn js_to_text_delta(val: JsValue) -> JsResult<Vec<TextDelta>> {
-    let arr = val
-        .dyn_ref::<Array>()
-        .ok_or_else(|| JsValue::from_str("Expected an array of TextDelta"))?;
+    let arr = expect_js_array(&val, "Expected an array of TextDelta")?;
     let len = js_array_len(arr)?;
     let mut out = Vec::with_capacity((len as usize).min(1024));
     let retain_key = JsValue::from_str("retain");
@@ -1197,7 +1237,7 @@ pub(crate) fn js_to_text_delta(val: JsValue) -> JsResult<Vec<TextDelta>> {
     let attrs_key = JsValue::from_str("attributes");
     for i in 0..len {
         let item = js_array_get(arr, i)?;
-        if !item.is_object() || item.is_null() || item.is_array() {
+        if !item.is_object() || item.is_null() || is_array_checked(&item)? {
             return Err(JsValue::from_str("Expected an object in TextDelta"));
         }
         let retain = Reflect::get(&item, &retain_key)?;

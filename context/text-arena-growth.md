@@ -1,6 +1,6 @@
 # Parsed Change Blocks Keep Their Content Out Of Doc-Wide Arenas
 
-Verified against code 2026-10-16.
+Verified against code 2026-12-18.
 
 The doc-wide string arena (`arena/str_arena.rs:StrArena`, behind
 `SharedArena::alloc_str*`) only grows. Its offsets are `u32`, and
@@ -60,11 +60,16 @@ pushes grew the values arena the same way (500 pushes, about 125,000 copies).
   (`skip_applied`). A checkout that replays ops the persisted tracker already
   has used to record them again on every step, growing the tables and using up
   their `u32` index space (`persisted_walks_record_each_*_once`).
-- Local text ops (`SharedArena::convert_raw_op`) and JSON text imports normally
-  allocate in the string arena. That cost is linear in the text written or
-  imported. The [standard WASM package](wasm-low-memory.md) routes local
+- Local text ops (`SharedArena::convert_raw_op`) normally allocate in the
+  string arena. The [standard WASM package](wasm-low-memory.md) routes local
   transaction inserts through `convert_txn_op` and a separate rolling buffer.
-  The indexed arena still serves JSON imports.
+  JSON imports use one `AppendOnlyBytes` per change in `json_schema::decode_changes`.
+  Reimporting a known change can release its temporary bytes immediately.
+- When `ChangeStore::decode_snapshot_for_updates` trims a known prefix, even a
+  one-element suffix can keep the decoded block alive. `Op::detach_insert_payload`
+  copies retained text and list slices into independent storage. Replay cache
+  windows use the same helper. The regression checks backing lengths as well as
+  document values in `repeated_snapshot_suffix_does_not_pin_known_prefixes`.
 
 ## Pitfalls
 

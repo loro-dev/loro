@@ -1,6 +1,6 @@
 # Imports That Reuse Local Op Ids
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-18.
 
 An import skips the part of each change the doc already has by version vector and
 applies the rest on top of the local history. When two clients shared a peer id
@@ -75,9 +75,10 @@ entry then runs its counter/preflight checks as usual.
 
 Two writers can reuse an id on top of a dep the receiver lacks, so both updates are
 parked. When the dep arrives, one is applied and the other reaches
-`ChangeState::Applied` in `try_apply_pending` and disappears, with every import
-returning `Ok`. Both contents were received, so unlike delta sync this is comparable
-without any format change.
+`ChangeState::Applied` in `try_apply_pending` and disappears (releasing its claim via
+`on_change_applied` even when popped under a different peer's dep slot), with every
+import returning `Ok`. Both contents were received, so unlike delta sync this is
+comparable without any format change.
 
 The check runs when the second update arrives, not when the dep does:
 
@@ -95,7 +96,10 @@ id, and scanning it per import makes out-of-order delivery quadratic.
 `PendingChanges::claims` maps, per peer, disjoint counter spans to the parked change
 that first held them. Comparing with one holder is enough: everything else parked over
 those ids was compared with it on arrival. `claim` adds them when a change first parks,
-and `release_claims_below` drops what the op log now has.
+`on_change_applied` drops what the op log now has, `on_change_discarded` drops spans
+of a discarded `DependsOnTrimmedHistory` change when no other parked change covers them,
+and `finish_drain` clears `awaited` once no parked changes or claims remain and shrinks
+sparse tables.
 
 Claims cannot be rebuilt from `changes`. `JsonLossy` equality is not transitive: null
 matches NaN and infinity, which do not match each other, so a doc can park all three

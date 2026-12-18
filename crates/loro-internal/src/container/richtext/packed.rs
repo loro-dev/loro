@@ -54,6 +54,20 @@ struct Sources {
 }
 
 impl Sources {
+    const MAX_SOURCES: usize = (u16::MAX as usize) + 1;
+
+    fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    fn peer(&self, source: u16) -> PeerID {
+        self.sources[source as usize].0
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.index.capacity() * 32 + self.sources.capacity() * std::mem::size_of::<Source>()
+    }
+
     fn get(&mut self, id: IdFull) -> Option<u16> {
         let key = (id.peer, id.lamport.wrapping_sub(id.counter as u32));
         if let Some((k, i)) = self.last {
@@ -78,8 +92,7 @@ impl Sources {
     }
 
     fn can_fit(&self, ids: impl Iterator<Item = IdFull>) -> bool {
-        let cap = (u16::MAX as usize) + 1;
-        let remaining = cap - self.sources.len();
+        let remaining = Self::MAX_SOURCES - self.sources.len();
         let mut extra = FxHashSet::default();
         for id in ids {
             let key = (id.peer, id.lamport.wrapping_sub(id.counter as u32));
@@ -88,6 +101,45 @@ impl Sources {
             }
         }
         true
+    }
+
+    fn compact(&mut self, tree: &mut BTree<PageTree>) {
+        if tree.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if self.sources.len() <= 64 {
+            return;
+        }
+        let mut remap: Vec<Option<u16>> = vec![None; self.sources.len()];
+        let mut new_sources = Self::default();
+        for page in tree.iter() {
+            for run in &page.runs {
+                let old_idx = run.source as usize;
+                if remap[old_idx].is_none() {
+                    let key = self.sources[old_idx];
+                    let new_idx = new_sources.sources.len() as u16;
+                    new_sources.sources.push(key);
+                    new_sources.index.insert(key, new_idx);
+                    remap[old_idx] = Some(new_idx);
+                }
+            }
+        }
+        if new_sources.sources.len() == self.sources.len() {
+            return;
+        }
+        let mut cursor = tree.first_leaf().map(|leaf| Cursor { leaf, offset: 0 });
+        while let Some(c) = cursor {
+            let next = tree.next_elem(c);
+            if let Some(page) = tree.get_elem_mut(c.leaf) {
+                for run in &mut page.runs {
+                    run.source = remap[run.source as usize]
+                        .expect("every live run source must be present in remap");
+                }
+            }
+            cursor = next;
+        }
+        *self = new_sources;
     }
 }
 
@@ -460,16 +512,20 @@ impl PackedText {
                 },
             }
         }
-        let max_sources = (u16::MAX as usize) + 1;
-        if self.sources.sources.len().saturating_add(non_empty_text) > max_sources {
-            let ids = richtext.iter().filter_map(|item| match item {
+        let text_ids = || {
+            richtext.iter().filter_map(|item| match item {
                 loro_delta::DeltaItem::Replace {
                     value: RichtextStateChunk::Text(t),
                     ..
                 } if t.unicode_len() > 0 => Some(t.id_full()),
                 _ => None,
-            });
-            if !self.sources.can_fit(ids) {
+            })
+        };
+        if self.sources.len().saturating_add(non_empty_text) > Sources::MAX_SOURCES
+            && !self.sources.can_fit(text_ids())
+        {
+            self.compact_sources();
+            if !self.sources.can_fit(text_ids()) {
                 return false;
             }
         }
@@ -517,8 +573,15 @@ impl PackedText {
 
     pub fn insert(&mut self, mut pos: usize, mut s: &str, mut n: usize, id: IdFull) -> bool {
         assert!(pos <= self.len(PosType::Entity));
-        let Some(source) = self.sources.get(id) else {
-            return false;
+        let source = match self.sources.get(id) {
+            Some(source) => source,
+            None => {
+                self.compact_sources();
+                let Some(source) = self.sources.get(id) else {
+                    return false;
+                };
+                source
+            }
         };
         let mut counter = id.counter;
         while n > 0 {
@@ -562,6 +625,13 @@ impl PackedText {
             });
             self.cache = live.then_some((c.leaf, pos - c.offset));
         }
+        if self.tree.is_empty() {
+            self.sources = Sources::default();
+        }
+    }
+
+    pub(crate) fn compact_sources(&mut self) {
+        self.sources.compact(&mut self.tree);
     }
     /// Walk runs covering entity range `[from, to)` in page order, maintaining
     /// a running byte/utf16 offset per page so non-ASCII pages stay O(page_bytes).
@@ -641,7 +711,7 @@ impl PackedText {
         for page in self.tree.iter() {
             let mut offset = 0;
             for &r in &page.runs {
-                if self.sources.sources[r.source as usize].0 == id.peer
+                if self.sources.peer(r.source) == id.peer
                     && id.counter >= r.counter
                     && id.counter < r.counter + r.len as i32
                 {
@@ -757,9 +827,7 @@ impl PackedText {
                     + p.runs.capacity() * std::mem::size_of::<Run>()
             })
             .sum::<usize>();
-        pages
-            + self.sources.index.capacity() * 32
-            + self.sources.sources.capacity() * std::mem::size_of::<Source>()
+        pages + self.sources.estimated_bytes()
     }
 }
 
@@ -1145,17 +1213,138 @@ mod tests {
     }
 
     #[test]
-    fn source_exhaustion_does_not_drop_an_insertion_or_modify_the_tree() {
+    fn compact_sources_reclaims_dead_entries_after_real_deletes() {
         let mut tree = PackedText::default();
-        let initial = IdFull::new(7, 11, 19);
-        assert!(tree.insert(0, "x", 1, initial));
-        // Fill only the dense ID array, no need for 65535 distinct map entries.
-        tree.sources
-            .sources
-            .resize(usize::from(u16::MAX) + 1, (5, 0));
-        assert!(!tree.insert(0, "z", 1, IdFull::new(9, 1, 2)));
-        verify(&tree, &[('x', initial)]);
-        assert!(tree.insert(1, "y", 1, initial.inc(1)));
-        assert_eq!(tree.plain_string(), "xy");
+        for i in 0..80u64 {
+            assert!(tree.insert(i as usize, "a", 1, IdFull::new(i + 1, 0, 0)));
+        }
+        assert_eq!(tree.sources.len(), 80);
+
+        tree.delete(0, 78);
+        assert_eq!(tree.sources.len(), 80);
+        tree.compact_sources();
+        assert_eq!(tree.sources.len(), 2);
+        verify(
+            &tree,
+            &[('a', IdFull::new(79, 0, 0)), ('a', IdFull::new(80, 0, 0))],
+        );
+
+        tree.delete(0, 2);
+        assert_eq!(tree.sources.len(), 0);
+        let next = IdFull::new(999, 0, 0);
+        assert!(tree.insert(0, "y", 1, next));
+        verify(&tree, &[('y', next)]);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn source_exhaustion_compacts_dead_sources_and_handles_full_live_table() {
+        use append_only_bytes::BytesSlice;
+        use loro_delta::{DeltaItem, DeltaRope};
+
+        let mut tree = PackedText::default();
+        for i in 0..Sources::MAX_SOURCES as u64 {
+            assert!(tree.insert(i as usize, "a", 1, IdFull::new(i + 1, 0, 0)));
+        }
+        let len_before = tree.len(PosType::Entity);
+        assert_eq!(len_before, Sources::MAX_SOURCES);
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+
+        // When all 65,536 source slots are live, both insert and try_apply_delta fail without mutating.
+        assert!(!tree.insert(0, "z", 1, IdFull::new(u64::MAX, 0, 0)));
+        assert_eq!(tree.len(PosType::Entity), len_before);
+
+        let mut full_delta = DeltaRope::new();
+        full_delta.push(DeltaItem::Replace {
+            value: RichtextStateChunk::new_text(
+                BytesSlice::from_bytes(b"z"),
+                IdFull::new(u64::MAX, 0, 0),
+            ),
+            attr: (),
+            delete: 0,
+        });
+        assert!(!tree.try_apply_delta(&full_delta, None));
+        assert_eq!(tree.len(PosType::Entity), len_before);
+
+        // Deleting a live run frees its slot on the next overflow via `insert`.
+        tree.delete(0, 1);
+        assert!(tree.insert(0, "x", 1, IdFull::new(u64::MAX - 1, 0, 0)));
+        assert_eq!(tree.len(PosType::Entity), len_before);
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+
+        // Deleting another run lets `try_apply_delta` compact dead sources and succeed.
+        tree.delete(1, 1);
+        let mut delta = DeltaRope::new();
+        delta.push(DeltaItem::Replace {
+            value: RichtextStateChunk::new_text(
+                BytesSlice::from_bytes(b"b"),
+                IdFull::new(u64::MAX - 2, 0, 0),
+            ),
+            attr: (),
+            delete: 0,
+        });
+        assert!(tree.try_apply_delta(&delta, None));
+        assert_eq!(tree.len(PosType::Entity), len_before);
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+
+        // Clearing the tree resets `sources` completely.
+        tree.delete(0, len_before);
+        assert_eq!(tree.sources.len(), 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn source_compaction_preserves_last_source_index_across_multiple_runs() {
+        let mut tree = PackedText::default();
+        // Fill all 65,536 source slots with alternating peers so source index u16::MAX
+        // (65535) belongs to peer 2.
+        for i in 0..Sources::MAX_SOURCES {
+            let peer = if i % 2 == 0 { 1 } else { 2 };
+            let id = IdFull::new(peer, i as i32, (i as u32) * 2);
+            assert!(tree.insert(i, "a", 1, id));
+        }
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+        // Append 2048 more characters from the exact same source (index u16::MAX) so it
+        // spans multiple leaves/runs.
+        let last_idx = Sources::MAX_SOURCES - 1;
+        let last_base = IdFull::new(2, last_idx as i32, (last_idx as u32) * 2);
+        let tail = "b".repeat(2048);
+        assert!(tree.insert(
+            Sources::MAX_SOURCES,
+            &tail,
+            2048,
+            IdFull::new(2, last_base.counter + 1, last_base.lamport + 1),
+        ));
+        assert_eq!(tree.sources.len(), Sources::MAX_SOURCES);
+
+        // Trigger compaction via a brand-new 3rd peer on a full table: must fail cleanly
+        // without corrupting any run's source index (especially source 65535).
+        assert!(!tree.insert(0, "x", 1, IdFull::new(3, 0, 0)));
+
+        let verify_tail_author = |tree: &PackedText| {
+            let mut checked = 0usize;
+            for chunk in tree.chunks() {
+                if let RichtextStateChunk::Text(t) = chunk {
+                    let b_count = t.bytes().iter().filter(|&&b| b == b'b').count();
+                    if b_count > 0 {
+                        let id = t.id_full();
+                        assert_eq!(
+                            id.peer, 2,
+                            "source u16::MAX run was corrupted to peer {}",
+                            id.peer
+                        );
+                        checked += b_count;
+                    }
+                }
+            }
+            assert_eq!(checked, 2048);
+        };
+        verify_tail_author(&tree);
+
+        // Also delete an earlier source so compaction actually rewrites all runs and
+        // remaps source u16::MAX across multiple leaves.
+        tree.delete(0, 1);
+        assert!(tree.insert(0, "x", 1, IdFull::new(3, 0, 0)));
+        verify_tail_author(&tree);
     }
 }

@@ -2,8 +2,8 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 use fractional_index::FractionalIndex;
 use loro_common::{
-    ContainerID, FxHashMap, FxHashSet, IdFull, IdLp, Lamport, OrderedMap, OrderedSet, PeerID,
-    TreeID, ID,
+    ContainerID, FxHashMap, FxHashSet, HashMapEntry, IdFull, IdLp, Lamport, OrderedMap, OrderedSet,
+    PeerID, TreeID, ID,
 };
 
 use crate::{
@@ -670,6 +670,8 @@ impl TreeCacheForDiff {
     }
 }
 
+/// Maps each live/root `TreeParentId` (`Unexist` is never stored) to its
+/// non-empty set of direct children.
 #[derive(Debug, Clone, Default)]
 struct TreeParentToChildrenCache {
     cache: FxHashMap<TreeParentId, FxHashSet<TreeID>>,
@@ -680,6 +682,23 @@ impl TreeParentToChildrenCache {
         self.cache.get(&parent)
     }
 
+    fn remove_from_bucket(
+        cache: &mut FxHashMap<TreeParentId, FxHashSet<TreeID>>,
+        parent: TreeParentId,
+        target: TreeID,
+    ) -> bool {
+        let HashMapEntry::Occupied(mut entry) = cache.entry(parent) else {
+            return false;
+        };
+        if !entry.get_mut().remove(&target) {
+            return false;
+        }
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        true
+    }
+
     fn record_change(
         &mut self,
         target: TreeID,
@@ -687,20 +706,30 @@ impl TreeParentToChildrenCache {
         new_parent: TreeParentId,
     ) {
         if !old_parent.is_unexist() {
-            let removed = self
-                .cache
-                .get_mut(&old_parent)
-                .is_some_and(|children| children.remove(&target))
-                || self
-                    .cache
-                    .values_mut()
-                    .any(|children| children.remove(&target));
+            let mut removed = Self::remove_from_bucket(&mut self.cache, old_parent, target);
+            if !removed {
+                let mut empty_parent = None;
+                for (&parent, children) in self.cache.iter_mut() {
+                    if children.remove(&target) {
+                        removed = true;
+                        if children.is_empty() {
+                            empty_parent = Some(parent);
+                        }
+                        break;
+                    }
+                }
+                if let Some(parent) = empty_parent {
+                    self.cache.remove(&parent);
+                }
+            }
             assert!(
                 removed,
                 "target {target:?} should be present in TreeParentToChildrenCache before moving from {old_parent:?} to {new_parent:?}",
             );
         }
-        self.cache.entry(new_parent).or_default().insert(target);
+        if !new_parent.is_unexist() {
+            self.cache.entry(new_parent).or_default().insert(target);
+        }
     }
 }
 
@@ -897,5 +926,36 @@ mod test {
             assert!(cached_max <= bound);
             assert!(bound <= lamport_of(v));
         }
+    }
+
+    #[test]
+    fn parent_to_children_cache_omits_unexist_and_prunes_empty_buckets() {
+        let mut cache = super::TreeParentToChildrenCache::default();
+        let node = TreeID::new(1, 0);
+        let parent = TreeID::new(1, 1);
+
+        cache.record_change(node, TreeParentId::Unexist, TreeParentId::Root);
+        assert!(cache
+            .get_children(TreeParentId::Root)
+            .is_some_and(|s| s.contains(&node)));
+
+        cache.record_change(node, TreeParentId::Root, TreeParentId::Node(parent));
+        assert!(
+            cache.get_children(TreeParentId::Root).is_none(),
+            "empty parent bucket should be removed"
+        );
+
+        cache.record_change(node, TreeParentId::Node(parent), TreeParentId::Unexist);
+        assert!(
+            cache.get_children(TreeParentId::Unexist).is_none(),
+            "Unexist must never be inserted into parent_to_children cache"
+        );
+        assert!(cache.cache.is_empty());
+
+        // Re-applying from Unexist after retreat works cleanly.
+        cache.record_change(node, TreeParentId::Unexist, TreeParentId::Root);
+        assert!(cache
+            .get_children(TreeParentId::Root)
+            .is_some_and(|s| s.contains(&node)));
     }
 }

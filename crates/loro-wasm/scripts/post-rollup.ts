@@ -171,11 +171,25 @@ function simplifyBase64WasmInitialization(
 ): string {
   const startMarker =
     "// Normalize how bundlers expose the wasm module/exports.";
-  const endMarker = `\n\n/**
+  const endMarkers = [
+    "// End bundler wasm initialization.",
+    `\n\n/**
  * @deprecated Please use LoroDoc
- */`;
+ */`,
+  ];
   const start = content.indexOf(startMarker);
-  const end = start === -1 ? -1 : content.indexOf(endMarker, start);
+  let end = -1;
+  let endLength = 0;
+  if (start !== -1) {
+    for (const marker of endMarkers) {
+      const idx = content.indexOf(marker, start);
+      if (idx !== -1) {
+        end = idx;
+        endLength = marker === endMarkers[0] ? marker.length : 0;
+        break;
+      }
+    }
+  }
   if (start === -1 || end === -1) {
     throw new Error(
       `Could not locate wasm initialization block while patching ${filePath}`,
@@ -200,7 +214,7 @@ if (typeof wasmExports.__wbindgen_start === "function") {
   wasmExports.__wbindgen_start();
 }`;
 
-  return content.slice(0, start) + replacement + content.slice(end);
+  return content.slice(0, start) + replacement + content.slice(end + endLength);
 }
 
 function patchBase64NodeRequires(content: string, filePath: string): string {

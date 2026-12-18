@@ -1,29 +1,87 @@
-use crate::FxHashSet;
+use crate::{shrink_map_if_sparse, FxHashMap, HashMapEntry};
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
-use std::slice;
 use std::sync::LazyLock;
 use std::{
     fmt::Display,
-    num::NonZeroU64,
     ops::Deref,
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
-
-const INLINE_TAG: u8 = 0b_01;
-const TAG_MASK: u64 = 0b_11;
-const LEN_OFFSET: u64 = 4;
-const LEN_MASK: u64 = 0xF0;
 
 #[derive(Clone)]
 pub struct InternalString {
     data: InternalStringData,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum InlineLen {
+    L0 = 1,
+    L1 = 2,
+    L2 = 3,
+    L3 = 4,
+    L4 = 5,
+    L5 = 6,
+    L6 = 7,
+    L7 = 8,
+}
+
+#[derive(Clone, Copy)]
+struct InlineStr {
+    // Encodes `len + 1` in `1..=8`, leaving `0` and `9..=255` as niches so both
+    // `InternalString` and `Option<InternalString>` share the same compact layout
+    // (8B on 32-bit targets, 16B on 64-bit targets).
+    len_plus_one: InlineLen,
+    buf: [u8; 7],
+}
+
+impl InlineStr {
+    const MAX_LEN: usize = 7;
+
+    const fn empty() -> Self {
+        Self {
+            len_plus_one: InlineLen::L0,
+            buf: [0; Self::MAX_LEN],
+        }
+    }
+
+    #[inline]
+    fn try_from_str(s: &str) -> Option<Self> {
+        let len_plus_one = match s.len() {
+            0 => InlineLen::L0,
+            1 => InlineLen::L1,
+            2 => InlineLen::L2,
+            3 => InlineLen::L3,
+            4 => InlineLen::L4,
+            5 => InlineLen::L5,
+            6 => InlineLen::L6,
+            7 => InlineLen::L7,
+            _ => return None,
+        };
+        let mut buf = [0u8; Self::MAX_LEN];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Some(Self { len_plus_one, buf })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        (self.len_plus_one as u8 - 1) as usize
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `InlineStr` is private to this module and is only constructed by
+        // `Self::empty()` (`len == 0`) or `Self::try_from_str(s)` (`s` is valid UTF-8
+        // of length `len <= 7` copied into `buf[..len]`). Neither field is mutated
+        // afterwards, so `self.len() <= self.buf.len()` and `&self.buf[..self.len()]`
+        // is valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len()]) }
+    }
+}
+
 #[derive(Clone)]
 enum InternalStringData {
-    Inline(NonZeroU64),
-    Dynamic(Arc<Box<str>>),
+    Inline(InlineStr),
+    Dynamic(Arc<InternedStr>),
 }
 
 impl std::fmt::Debug for InternalString {
@@ -81,10 +139,8 @@ impl<'de> Deserialize<'de> for InternalString {
 
 impl Default for InternalString {
     fn default() -> Self {
-        let v: u64 = INLINE_TAG as u64;
         Self {
-            // SAFETY: INLINE_TAG is non-zero
-            data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
+            data: InternalStringData::Inline(InlineStr::empty()),
         }
     }
 }
@@ -92,34 +148,8 @@ impl Default for InternalString {
 impl InternalString {
     pub fn as_str(&self) -> &str {
         match &self.data {
-            InternalStringData::Inline(inline) => unsafe {
-                let len = (inline.get() & LEN_MASK) >> LEN_OFFSET;
-                let src = inline_atom_slice(inline);
-                // SAFETY: the chosen range is guaranteed to be valid str
-                std::str::from_utf8_unchecked(&src[..(len as usize)])
-            },
-            InternalStringData::Dynamic(dynamic) => dynamic.deref(),
-        }
-    }
-}
-
-impl InternalStringData {
-    fn new_inline(inline: NonZeroU64) -> Self {
-        debug_assert_eq!((inline.get() & TAG_MASK) as u8, INLINE_TAG);
-        Self::Inline(inline)
-    }
-
-    fn new_dynamic(dynamic: Arc<Box<str>>) -> Self {
-        Self::Dynamic(dynamic)
-    }
-}
-
-impl Drop for InternalStringData {
-    fn drop(&mut self) {
-        if let InternalStringData::Dynamic(arc) = self {
-            if Arc::strong_count(arc) == 2 {
-                drop_cache(arc.clone());
-            }
+            InternalStringData::Inline(inline) => inline.as_str(),
+            InternalStringData::Dynamic(dynamic) => &dynamic.0,
         }
     }
 }
@@ -133,48 +163,15 @@ impl AsRef<str> for InternalString {
 impl From<&str> for InternalString {
     #[inline]
     fn from(s: &str) -> Self {
-        if s.len() <= 7 {
-            let mut v: u64 = (INLINE_TAG as u64) | ((s.len() as u64) << LEN_OFFSET);
-            let arr = inline_atom_slice_mut(&mut v);
-            arr[..s.len()].copy_from_slice(s.as_bytes());
+        if let Some(inline) = InlineStr::try_from_str(s) {
             Self {
-                // SAFETY: The tag is 1
-                data: InternalStringData::new_inline(unsafe { NonZeroU64::new_unchecked(v) }),
+                data: InternalStringData::Inline(inline),
             }
         } else {
-            let ans: Arc<Box<str>> = get_or_init_internalized_string(s);
             Self {
-                data: InternalStringData::new_dynamic(ans),
+                data: InternalStringData::Dynamic(get_or_init_internalized_string(s)),
             }
         }
-    }
-}
-
-#[inline(always)]
-fn inline_atom_slice(x: &NonZeroU64) -> &[u8] {
-    unsafe {
-        let x: *const NonZeroU64 = x;
-        let mut data = x as *const u8;
-        // All except the lowest byte, which is first in little-endian, last in big-endian.
-        if cfg!(target_endian = "little") {
-            data = data.offset(1);
-        }
-        let len = 7;
-        slice::from_raw_parts(data, len)
-    }
-}
-
-#[inline(always)]
-fn inline_atom_slice_mut(x: &mut u64) -> &mut [u8] {
-    unsafe {
-        let x: *mut u64 = x;
-        let mut data = x as *mut u8;
-        // All except the lowest byte, which is first in little-endian, last in big-endian.
-        if cfg!(target_endian = "little") {
-            data = data.offset(1);
-        }
-        let len = 7;
-        slice::from_raw_parts_mut(data, len)
     }
 }
 
@@ -205,49 +202,47 @@ impl Deref for InternalString {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct ArcWrapper(Arc<Box<str>>);
+// The key owns the immutable bytes, but only live strings own the wrapper.
+// This lets Arc serialize the final drop without a racy strong-count check.
+struct InternedStr(Arc<str>);
 
-impl Borrow<str> for ArcWrapper {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
+static STRING_SET: LazyLock<Mutex<FxHashMap<Arc<str>, Weak<InternedStr>>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
-static STRING_SET: LazyLock<Mutex<FxHashSet<ArcWrapper>>> =
-    LazyLock::new(|| Mutex::new(FxHashSet::default()));
-
-fn get_or_init_internalized_string(s: &str) -> Arc<Box<str>> {
-    static MAX_MET_CACHE_SIZE: AtomicUsize = AtomicUsize::new(1 << 16);
-
-    let mut set = STRING_SET.lock().unwrap();
-    if let Some(v) = set.get(s) {
-        v.0.clone()
-    } else {
-        let ans: Arc<Box<str>> = Arc::new(Box::from(s));
-        set.insert(ArcWrapper(ans.clone()));
-        let max = MAX_MET_CACHE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
-        if set.capacity() >= max {
-            let old = set.len();
-            set.retain(|s| Arc::strong_count(&s.0) > 1);
-            let new = set.len();
-            if old - new > new / 2 {
-                set.shrink_to_fit();
+impl Drop for InternedStr {
+    fn drop(&mut self) {
+        let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent lookup can replace our dead weak entry before we get the lock.
+        // Non-ABA invariant: while `InternedStr::drop(&mut self)` is executing, `Arc`
+        // still holds its implicit weak reference to `self`'s `ArcInner` allocation, so
+        // the allocator cannot free or reuse `self`'s address until after `drop` returns.
+        // Therefore `std::ptr::eq(entry.get().as_ptr(), self)` is true if and only if
+        // the map still points to this exact dying `InternedStr` instance.
+        if let HashMapEntry::Occupied(entry) = set.entry(self.0.clone()) {
+            if std::ptr::eq(entry.get().as_ptr(), self) {
+                entry.remove();
+                shrink_map_if_sparse(&mut set, 128);
             }
-
-            MAX_MET_CACHE_SIZE.store(max * 2, std::sync::atomic::Ordering::Relaxed);
         }
-
-        ans
     }
 }
 
-fn drop_cache(s: Arc<Box<str>>) {
-    let mut set = STRING_SET.lock().unwrap();
-    set.remove(&ArcWrapper(s));
-    if set.len() < set.capacity() / 2 && set.capacity() > 128 {
-        set.shrink_to_fit();
+fn get_or_init_internalized_string(s: &str) -> Arc<InternedStr> {
+    let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((key, entry)) = set.get_key_value(s) {
+        if let Some(live) = entry.upgrade() {
+            return live;
+        }
+        // Reuse the bytes if the previous wrapper is waiting to run its destructor.
+        let key = key.clone();
+        let value = Arc::new(InternedStr(key.clone()));
+        set.insert(key, Arc::downgrade(&value));
+        return value;
     }
+    let key: Arc<str> = Arc::from(s);
+    let value = Arc::new(InternedStr(key.clone()));
+    set.insert(key, Arc::downgrade(&value));
+    value
 }
 
 #[cfg(test)]
@@ -255,13 +250,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_string_cache() {
-        let s1 = InternalString::from("hello");
-        let s3 = InternalString::from("world");
+    fn test_inline_boundaries_and_utf8() {
+        let def = InternalString::default();
+        assert_eq!(def.as_str(), "");
+        assert_eq!(def, InternalString::from(""));
 
-        // Content should match
-        assert_eq!("hello", s1.as_str());
-        assert_eq!(s3.as_str(), "world");
+        // Cover every inline byte length 0..=7 plus the 8-byte dynamic boundary,
+        // including multi-byte UTF-8 sequences.
+        let cases = [
+            "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+            "é",     // 2 bytes
+            "中",    // 3 bytes
+            "🦀",    // 4 bytes
+            "中🦀",  // 7 bytes (inline max)
+            "中🦀!", // 8 bytes (dynamic min)
+            "αβγ",   // 6 bytes
+            "αβγ!",  // 7 bytes
+            "αβγ!!", // 8 bytes
+        ];
+        for &s in &cases {
+            let a = InternalString::from(s);
+            let b = a.clone();
+            assert_eq!(a.as_str(), s);
+            assert_eq!(&*b, s);
+            assert_eq!(a, b);
+            assert_eq!(String::from(&a), s);
+            assert_eq!(format!("{a}"), s);
+            if s.len() <= 7 {
+                assert!(matches!(a.data, InternalStringData::Inline(_)));
+            } else {
+                assert!(matches!(a.data, InternalStringData::Dynamic(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn option_internal_string_uses_niche() {
+        assert_eq!(
+            std::mem::size_of::<Option<InternalString>>(),
+            std::mem::size_of::<InternalString>()
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<InternalString>(), 8);
     }
 
     #[cfg(all(miri, target_pointer_width = "32"))]
@@ -300,16 +330,84 @@ mod tests {
 
     #[test]
     fn test_long_string_cache_drop() {
+        let target = "test_long_string_cache_drop_".repeat(3);
         {
             let set = STRING_SET.lock().unwrap();
-            assert_eq!(set.len(), 0);
+            assert!(!set.contains_key(target.as_str()));
         }
         {
-            let s1 = InternalString::from("hello".repeat(10));
-            let s2 = InternalString::from("hello".repeat(10));
+            let s1 = InternalString::from(target.as_str());
+            let s2 = InternalString::from(target.as_str());
             assert!(std::ptr::eq(s1.as_str().as_ptr(), s2.as_str().as_ptr()));
+            let set = STRING_SET.lock().unwrap();
+            assert!(set.contains_key(target.as_str()));
         }
-        let set = STRING_SET.lock().unwrap();
-        assert_eq!(set.len(), 0);
+        {
+            let set = STRING_SET.lock().unwrap();
+            assert!(!set.contains_key(target.as_str()));
+        }
+        // Re-interning the same string after full eviction works cleanly.
+        let s3 = InternalString::from(target.as_str());
+        assert_eq!(s3.as_str(), target.as_str());
+        drop(s3);
+        assert!(!STRING_SET.lock().unwrap().contains_key(target.as_str()));
+    }
+
+    #[test]
+    fn concurrent_reintern_preserves_the_live_entry() {
+        let key = "concurrent_reintern_preserves_the_live_entry";
+        let rounds = if cfg!(miri) { 16 } else { 500 };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        let first = get_or_init_internalized_string(key);
+                        let second = get_or_init_internalized_string(key);
+                        assert!(Arc::ptr_eq(&first, &second));
+                        assert_eq!(&*first.0, key);
+                    }
+                });
+            }
+        });
+        assert!(!STRING_SET.lock().unwrap().contains_key(key));
+    }
+
+    #[test]
+    fn concurrent_drop_does_not_leak_interned_strings() {
+        let prefix = "concurrent_drop_leak_check_";
+        let n = if cfg!(miri) { 32 } else { 4000usize };
+        let strings: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
+        let pair_a: Vec<InternalString> = strings
+            .iter()
+            .map(|s| InternalString::from(s.as_str()))
+            .collect();
+        let pair_b = pair_a.clone();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let b_ref = &barrier;
+            scope.spawn(move || {
+                b_ref.wait();
+                for s in pair_b {
+                    drop(s);
+                }
+            });
+            b_ref.wait();
+            for s in pair_a {
+                drop(s);
+            }
+        });
+        let leaked: Vec<&String> = {
+            let set = STRING_SET.lock().unwrap();
+            strings
+                .iter()
+                .filter(|s| set.contains_key(s.as_str()))
+                .collect()
+        };
+        assert!(
+            leaked.is_empty(),
+            "leaked {} interned strings (first: {:?})",
+            leaked.len(),
+            leaked.first()
+        );
     }
 }

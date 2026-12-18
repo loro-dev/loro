@@ -16,6 +16,7 @@ interface UndoItem {
   meta: UndoItemValue;
   timestamp: number;
   targets: Set<string>;
+  remoteConflict: boolean;
 }
 
 /** A counter range and the lamport of its last op. */
@@ -78,7 +79,6 @@ export class UndoManager {
   readonly #undo = new UndoDeque<UndoItem>();
   readonly #redo = new UndoDeque<UndoItem>();
   readonly #excludeOriginPrefixes = new Set<string>();
-  readonly #remoteTargets = new Set<string>();
   readonly #movableLists = new MovableListUndoState();
   #mergeInterval: number;
   #maxUndoSteps: number;
@@ -185,7 +185,6 @@ export class UndoManager {
   clear(): void {
     this.#undo.clear();
     this.#redo.clear();
-    this.#remoteTargets.clear();
     this.#tracked.clear();
     this.#movableLists.clear();
   }
@@ -243,12 +242,19 @@ export class UndoManager {
       if (!this.#paused) this.clear();
       return;
     }
-    const targets = new Set(event.events.map(({ target }) => target));
     const excluded =
       event.origin !== undefined &&
       [...this.#excludeOriginPrefixes].some((prefix) => event.origin!.startsWith(prefix));
     if (event.by === "import" || this.#paused || excluded) {
-      for (const target of targets) this.#remoteTargets.add(target);
+      const previous = this.#undo.peek();
+      if (previous !== undefined && !previous.remoteConflict) {
+        for (const { target } of event.events) {
+          if (previous.targets.has(target)) {
+            previous.remoteConflict = true;
+            break;
+          }
+        }
+      }
       return;
     }
     const spans = this.#doc.findIdSpansBetween(event.from, event.to).forward;
@@ -259,6 +265,8 @@ export class UndoManager {
     this.#peer = span.peer;
     const range = { start: span.counter, end: span.counter + span.length };
     this.#track(span.peer, range);
+    const targets = new Set<string>();
+    for (const { target } of event.events) targets.add(target);
     const now = Date.now();
     const item: UndoItem = {
       peer: span.peer,
@@ -267,16 +275,14 @@ export class UndoManager {
       meta: this.#onPush?.(true, { ...range }, event) ?? EMPTY_META,
       timestamp: now,
       targets,
+      remoteConflict: false,
     };
     const previous = this.#undo.peek();
-    const conflictsWithRemote =
-      previous !== undefined &&
-      [...previous.targets].some((target) => this.#remoteTargets.has(target));
     const merge =
       previous !== undefined &&
       previous.peer === item.peer &&
       previous.range.end === item.range.start &&
-      !conflictsWithRemote &&
+      !previous.remoteConflict &&
       // The first item of a group always starts a new undo item.
       !this.#groupFresh &&
       (this.#groupDepth > 0 ||
@@ -294,7 +300,6 @@ export class UndoManager {
       this.#pushUndo(item);
     }
     this.#redo.clear();
-    this.#remoteTargets.clear();
     this.#pruneTracked();
   }
 
@@ -330,6 +335,7 @@ export class UndoManager {
         meta: this.#onPush?.(!isUndo, { ...range }) ?? EMPTY_META,
         timestamp: Date.now(),
         targets: new Set(item.targets),
+        remoteConflict: false,
       };
     } finally {
       this.#applying = false;
@@ -384,6 +390,9 @@ export class UndoManager {
         ranges.splice(0, tracked.head);
         tracked.head = 0;
       }
+    }
+    if (this.#undo.length === 0 && this.#redo.length === 0) {
+      this.#movableLists.clear();
     }
   }
 

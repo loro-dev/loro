@@ -1,8 +1,9 @@
 "use strict";
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const test = require("node:test");
 const { createDocPool } = require("../experimental/node-pool/pool.cjs");
-const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
+const { FreeBlockIndex, TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
 const raw = require("loro-crdt/nodejs");
 const { createNodeDocPool } = require("loro-crdt/experimental/node-pool");
 
@@ -336,12 +337,11 @@ test("a reentrant root read prevents eviction and releases the document on throw
 });
 
 test("TemporaryStorage ignores duplicate release and pool free() is idempotent", (t) => {
-  const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
   const storage = new TemporaryStorage();
   t.after(() => storage.close());
   const r1 = storage.put(new Uint8Array([1, 2, 3, 4]));
   storage.release(r1);
-  // Duplicate release must not return the same offset twice to `_free`.
+  // Duplicate release must not return the same offset twice to the free list.
   storage.release(r1);
   assert.throws(() => storage.get(r1), /Released/);
   const r2 = storage.put(new Uint8Array([10, 20, 30, 40]));
@@ -358,4 +358,122 @@ test("TemporaryStorage ignores duplicate release and pool free() is idempotent",
   doc.free();
   assert.equal(pool.active, 0);
   assert.throws(() => doc.toJSON(), /Closed/);
+});
+
+test("TemporaryStorage truncates trailing free blocks across growing size classes", (t) => {
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const r1 = storage.put(new Uint8Array(1024));
+  const r2 = storage.put(new Uint8Array(8192));
+  const r3 = storage.put(new Uint8Array(32768));
+  assert.ok(storage.stats.fileBytes >= 32768);
+  storage.release(r2);
+  storage.release(r3);
+  // Releasing r3 coalesces with r2 at the tail and truncates back to r1's end.
+  assert.equal(storage.stats.fileBytes, r1.off + r1.block);
+  storage.release(r1);
+  assert.equal(storage.stats.fileBytes, 0);
+});
+
+test("tail trimming stops at a reused live block", (t) => {
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const records = Array.from({ length: 4096 }, () => storage.put(Uint8Array.of(1)));
+  for (let i = 0; i < records.length - 1; i += 2) storage.release(records[i]);
+  const live = storage.put(Uint8Array.of(42));
+  for (let i = 1; i < records.length; i += 2) storage.release(records[i]);
+  assert.equal(storage.stats.fileBytes, live.off + live.block);
+  assert.deepEqual(storage.get(live), Uint8Array.of(42));
+  storage.release(live);
+  assert.equal(storage.stats.fileBytes, 0);
+});
+
+test("FreeBlockIndex maintains dual indexes across alloc, swap-pop reuse, trimTail, and clear", () => {
+  const index = new FreeBlockIndex();
+  assert.equal(index.end, 0);
+
+  const b0 = index.alloc(1);
+  const b1 = index.alloc(128);
+  const b2 = index.alloc(500);
+  const b3 = index.alloc(8192);
+  assert.equal(b0.reused, false);
+  assert.equal(b0.off, 0);
+  assert.equal(b0.block, 128);
+  assert.equal(b1.off, 128);
+  assert.equal(b1.block, 128);
+  assert.equal(b2.off, 256);
+  assert.equal(b2.block, 512);
+  assert.equal(b3.off, 768);
+  assert.equal(b3.block, 8192);
+  assert.equal(index.end, 768 + 8192);
+
+  // Freeing interior blocks does not change end until tail blocks are freed and trimmed.
+  index.free(b0.off, b0.block);
+  index.free(b1.off, b1.block);
+  assert.equal(index.trimTail(), false);
+  assert.equal(index.end, 768 + 8192);
+
+  // Reallocating reuses from the matching size class.
+  const reused = index.alloc(100);
+  assert.equal(reused.reused, true);
+  assert.equal(reused.off, b1.off);
+
+  // Freeing tail blocks and calling trimTail stops at the highest live block (`reused`).
+  index.free(b2.off, b2.block);
+  index.free(b3.off, b3.block);
+  assert.equal(index.trimTail(), true);
+  assert.equal(index.end, reused.off + reused.block);
+
+  // Freeing remaining blocks trims all the way back to 0 and empties both indexes.
+  index.free(reused.off, reused.block);
+  assert.equal(index.trimTail(), true);
+  assert.equal(index.end, 0);
+  assert.equal(index._byEnd.size, 0);
+  assert.equal(index._free.size, 0);
+
+  // clear() resets end and both maps even with live/untrimmed blocks.
+  const x = index.alloc(256);
+  const y = index.alloc(256);
+  index.free(x.off, x.block);
+  assert.equal(index.end, y.off + y.block);
+  index.clear();
+  assert.equal(index.end, 0);
+  assert.equal(index._byEnd.size, 0);
+  assert.equal(index._free.size, 0);
+});
+
+test("TemporaryStorage truncates partial trailing writes on writeSync failure", (t) => {
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const r1 = storage.put(Uint8Array.from({ length: 100 }, (_, i) => i));
+  assert.equal(storage.stats.fileBytes, 100);
+  assert.equal(fs.fstatSync(storage.fd).size, 100);
+
+  const origWriteSync = fs.writeSync;
+  let calls = 0;
+  fs.writeSync = (fd, buffer, offset, length, position) => {
+    if (fd === storage.fd) {
+      calls += 1;
+      if (calls === 1) {
+        // Simulate a partial write of 100 bytes before failing on the remainder.
+        return origWriteSync(fd, buffer, offset, Math.min(length, 100), position);
+      }
+      throw new Error("simulated write failure");
+    }
+    return origWriteSync(fd, buffer, offset, length, position);
+  };
+  try {
+    assert.throws(() => storage.put(new Uint8Array(512)), /simulated write failure/);
+  } finally {
+    fs.writeSync = origWriteSync;
+  }
+
+  // Failed trailing write was rolled back and truncated to r1's block end.
+  assert.equal(storage.stats.fileBytes, r1.off + r1.block);
+  assert.equal(fs.fstatSync(storage.fd).size, r1.off + r1.block);
+
+  // Reallocating reclaims the exact offset after r1.
+  const r2 = storage.put(Uint8Array.of(9, 8, 7));
+  assert.equal(r2.off, r1.off + r1.block);
+  assert.deepEqual(storage.get(r2), Uint8Array.of(9, 8, 7));
 });

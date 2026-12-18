@@ -370,12 +370,62 @@ fn repeated_snapshot_updates_allocate_only_the_new_text_and_list_values() {
         target
             .import(&source.export(ExportMode::Snapshot).unwrap())
             .unwrap();
-        assert_eq!(
-            target.oplog().lock().arena.utf16_len(),
-            text_before + i as usize + 1
-        );
+        // Snapshot updates keep decoded text in block-owned slices without growing the
+        // permanent doc-wide string arena.
+        assert_eq!(target.oplog().lock().arena.utf16_len(), text_before);
     }
     assert_eq!(target.get_deep_value(), source.get_deep_value());
+}
+
+#[test]
+fn repeated_snapshot_suffix_does_not_pin_known_prefixes() {
+    use crate::HandlerTrait;
+    use crate::{container::list::list_op::InnerListOp, op::InnerContent};
+    // Keep each stream contiguous so trimming splits an insert, even
+    // when the new suffix contains only a single value.
+    for batch in [0, 1, 2] {
+        let source = peer(1);
+        let target = peer(2);
+        target.get_map("seed").insert("k", 1).unwrap();
+        target.commit_then_renew();
+        let text = source.get_text("t");
+        let list = source.get_list("l");
+        for i in 0..15 {
+            if batch == 0 {
+                text.insert(i, "z", PosType::Unicode).unwrap();
+            }
+            for j in 0..batch {
+                list.push((i * batch + j) as i64).unwrap();
+            }
+            source.commit_then_renew();
+            target
+                .import(&source.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+        }
+        let mut bytes = 0;
+        let mut values = 0;
+        target
+            .oplog()
+            .lock()
+            .change_store
+            .visit_all_changes(&mut |change| {
+                for op in change.ops.iter() {
+                    match &op.content {
+                        InnerContent::List(InnerListOp::InsertText { slice, .. }) => {
+                            bytes += slice.end()
+                        }
+                        InnerContent::List(InnerListOp::Insert { slice, .. }) => {
+                            values += slice.backing_len()
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        assert_eq!(bytes, if batch == 0 { 15 } else { 0 });
+        assert_eq!(values, 15 * batch);
+        assert_eq!(target.get_text("t").to_string(), text.to_string());
+        assert_eq!(target.get_list("l").get_value(), list.get_value());
+    }
 }
 
 #[test]

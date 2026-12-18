@@ -909,12 +909,13 @@ fn u8_view_to_bytes_checked(
 /// locks held) so streaming batch loaders never re-index the input array or
 /// invoke user JS getters/proxies under `txn` lock or `BatchImportGuard`.
 fn normalize_js_binary_array(data: JsBinaryArray) -> JsResult<(Vec<(Uint8Array, usize)>, usize)> {
-    let array: Array = data.dyn_into()?;
-    let len = array.length() as usize;
-    let mut views = Vec::with_capacity(len);
+    let data: JsValue = data.into();
+    let array = convert::expect_js_array(&data, "Expected an array")?;
+    let len = convert::js_array_len(array)?;
+    let mut views = Vec::with_capacity((len as usize).min(1024));
     let mut total_bytes = 0usize;
     for i in 0..len {
-        let item = Reflect::get(&array, &JsValue::from(i as u32))?;
+        let item = convert::js_array_get(array, i)?;
         let (view, byte_len) = normalize_u8_view(&item)?;
         total_bytes = total_bytes.saturating_add(byte_len);
         views.push((view, byte_len));
@@ -1630,7 +1631,9 @@ impl LoroDoc {
     #[wasm_bindgen(js_name = "configTextStyle")]
     pub fn config_text_style(&self, styles: JsTextStyles) -> JsResult<()> {
         let mut style_config = StyleConfigMap::new();
-        for key in Reflect::own_keys(&styles)?.iter() {
+        let keys = Reflect::own_keys(&styles)?;
+        for i in 0..convert::js_array_len(&keys)? {
+            let key = convert::js_array_get(&keys, i)?;
             let value = Reflect::get(&styles, &key)?;
             let key = key
                 .as_string()
@@ -2011,7 +2014,7 @@ impl LoroDoc {
         let observer = observer::Observer::new(f);
         let mut sub_state = self.root_event_sub.lock().unwrap();
         if sub_state.is_none() {
-            let root_sub_set_clone = Arc::clone(&self.root_event_sub);
+            let root_sub_set_weak = Arc::downgrade(&self.root_event_sub);
             let set = SubscriberSetWithQueue::new();
             let set_weak = set.downgrade();
             let rust_sub = self.doc.subscribe_root(Arc::new(move |e| {
@@ -2019,7 +2022,9 @@ impl LoroDoc {
                     return;
                 };
                 if set.inner().is_empty() {
-                    clear_empty_root_sub(&root_sub_set_clone);
+                    if let Some(root_sub) = root_sub_set_weak.upgrade() {
+                        clear_empty_root_sub(&root_sub);
+                    }
                     return;
                 }
                 match diff_event_to_js_value(e, false) {
@@ -2027,7 +2032,9 @@ impl LoroDoc {
                     Err(e) => console_error!("Failed to convert event: {:?}", e),
                 }
                 if set.inner().is_empty() {
-                    clear_empty_root_sub(&root_sub_set_clone);
+                    if let Some(root_sub) = root_sub_set_weak.upgrade() {
+                        clear_empty_root_sub(&root_sub);
+                    }
                 }
             }));
             *sub_state = Some(RootEventSubState {
@@ -2046,9 +2053,11 @@ impl LoroDoc {
         );
         drop(sub_state);
 
-        let root_sub_for_unsub = Arc::clone(&self.root_event_sub);
+        let root_sub_for_unsub = Arc::downgrade(&self.root_event_sub);
         subscription_to_js_function_callback_with_cleanup(sub, move || {
-            clear_empty_root_sub(&root_sub_for_unsub);
+            if let Some(root_sub) = root_sub_for_unsub.upgrade() {
+                clear_empty_root_sub(&root_sub);
+            }
         })
     }
 
@@ -2206,24 +2215,20 @@ impl LoroDoc {
             None => false,
         };
         let diff: JsValue = diff.into();
-        if !diff.is_array() {
-            return Err(JsValue::from_str("Expected an array"));
-        }
-        let arr = js_sys::Array::unchecked_from_js(diff);
-        let len = convert::js_array_len(&arr)?;
+        let arr = convert::expect_js_array(&diff, "Expected an array")?;
+        let len = convert::js_array_len(arr)?;
         let mut cid_to_events = FxHashMap::default();
         let mut order = Vec::with_capacity((len as usize).min(1024));
         for i in 0..len {
-            let entry = convert::js_array_get(&arr, i)?
-                .dyn_into::<js_sys::Array>()
-                .map_err(|_| JsValue::from_str("Expected diff tuple array"))?;
-            let cid: ContainerID = convert::js_array_get(&entry, 0)?
+            let entry_val = convert::js_array_get(arr, i)?;
+            let entry = convert::expect_js_array(&entry_val, "Expected diff tuple array")?;
+            let cid: ContainerID = convert::js_array_get(entry, 0)?
                 .as_string()
                 .ok_or("Expected string key")?
                 .as_str()
                 .try_into()
                 .map_err(|_| "Failed to convert key")?;
-            let diff = js_diff_to_inner_diff(convert::js_array_get(&entry, 1)?)?;
+            let diff = js_diff_to_inner_diff(convert::js_array_get(entry, 1)?)?;
             order.push(cid.clone());
             cid_to_events.insert(cid, diff);
         }
@@ -2301,9 +2306,12 @@ enum PendingArgs {
     Three([SafeJsValue; 3]),
 }
 
-struct PendingCall {
-    observer: observer::Observer,
-    args: PendingArgs,
+enum PendingCall {
+    Js {
+        observer: observer::Observer,
+        args: PendingArgs,
+    },
+    Rust(Box<dyn FnOnce() + Send>),
 }
 
 struct PendingEvent {
@@ -2420,6 +2428,11 @@ mod pending_store {
     }
 
     #[inline]
+    pub(super) fn abort_drain() {
+        IS_CALLING.set(false);
+    }
+
+    #[inline]
     pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
         sync_prim::with_pending(|pending| match pending.queue.pop_front() {
             Some(call) => Some(call),
@@ -2448,13 +2461,21 @@ fn schedule_pending_event_check() {
     });
 }
 
-fn enqueue_pending_call(observer: observer::Observer, args: PendingArgs) {
-    let (was_scheduled, was_active) = pending_store::push(PendingCall { observer, args });
+fn push_pending_call(call: PendingCall) {
+    let (was_scheduled, was_active) = pending_store::push(call);
     if !was_scheduled {
         schedule_pending_event_check();
     } else if !was_active {
         set_pending_flag(true);
     }
+}
+
+fn enqueue_pending_call(observer: observer::Observer, args: PendingArgs) {
+    push_pending_call(PendingCall::Js { observer, args });
+}
+
+fn enqueue_pending_rust(f: impl FnOnce() + Send + 'static) {
+    push_pending_call(PendingCall::Rust(Box::new(f)));
 }
 
 pub(crate) fn put_js_value_in_pending_queue(observer: observer::Observer, value: JsValue) {
@@ -2474,14 +2495,27 @@ pub fn callPendingEvents() {
         return;
     }
 
-    while let Some(PendingCall { observer, args }) = pending_store::pop_or_finish_drain() {
-        let result = match args {
-            PendingArgs::None => observer.call0(),
-            PendingArgs::One(arg) => observer.call1(&arg.0),
-            PendingArgs::Three([a, b, c]) => observer.call3(&a.0, &b.0, &c.0),
-        };
-        if let Err(error) = result {
-            throw_error_after_micro_task(error);
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            pending_store::abort_drain();
+        }
+    }
+    let _guard = DrainGuard;
+
+    while let Some(call) = pending_store::pop_or_finish_drain() {
+        match call {
+            PendingCall::Js { observer, args } => {
+                let result = match args {
+                    PendingArgs::None => observer.call0(),
+                    PendingArgs::One(arg) => observer.call1(&arg.0),
+                    PendingArgs::Three([a, b, c]) => observer.call3(&a.0, &b.0, &c.0),
+                };
+                if let Err(error) = result {
+                    throw_error_after_micro_task(error);
+                }
+            }
+            PendingCall::Rust(f) => f(),
         }
     }
     set_pending_flag(false);
@@ -2497,6 +2531,8 @@ impl Drop for LoroDoc {
     fn drop(&mut self) {
         self.doc.commit_then_renew();
         callPendingEvents();
+        let removed = self.root_event_sub.lock().unwrap().take();
+        drop(removed);
     }
 }
 
@@ -3770,6 +3806,23 @@ delegate_wasm!(UndoManager {
     fn isPaused(&self) -> bool => self.undo.lock().is_paused();
 });
 
+// User getters (including a proxy's length or an array index) may throw or
+// re-enter the document. Finish reading before locking or changing the stack.
+fn read_undo_meta(obj: JsValue) -> JsResult<UndoItemMeta> {
+    let mut meta = UndoItemMeta::new();
+    if !obj.is_object() {
+        return Ok(meta);
+    }
+    meta.value = convert::undo_value(&js_get_prop(&obj, "value")?)?;
+    let cursors = js_get_prop(&obj, "cursors")?;
+    convert::for_each_js_array_item(&cursors, |item| {
+        let cursor = js_to_cursor(item)?;
+        meta.add_cursor(&cursor.pos);
+        Ok(())
+    })?;
+    Ok(meta)
+}
+
 #[wasm_bindgen]
 impl UndoManager {
     /// `UndoManager` is responsible for handling undo and redo operations.
@@ -3784,15 +3837,15 @@ impl UndoManager {
             .as_f64()
             .unwrap_or(1000.0) as i64;
 
-        let exclude_origin_prefixes = crate::js_get_prop(&config, "excludeOriginPrefixes")
-            .ok()
-            .and_then(|val| val.dyn_into::<js_sys::Array>().ok())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|val| val.as_string())
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_default();
+        let mut exclude_origin_prefixes = Vec::new();
+        if let Ok(val) = crate::js_get_prop(&config, "excludeOriginPrefixes") {
+            let _ = convert::for_each_js_array_item(&val, |item| {
+                if let Some(s) = item.as_string() {
+                    exclude_origin_prefixes.push(s);
+                }
+                Ok(())
+            });
+        }
         let on_push = crate::js_get_prop(&config, "onPush").ok();
         let on_pop = crate::js_get_prop(&config, "onPop").ok();
         let max_undo_bytes = crate::js_get_prop(&config, "maxUndoBytes")
@@ -3837,83 +3890,57 @@ impl UndoManager {
         self.undo
             .lock()
             .set_on_push(Some(Box::new(move |kind, span, event| {
-                let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
-                let counter_range = js_obj!(@unwrap
-                    "start" => span.start as f64,
-                    "end" => span.end as f64,
+                let is_undo = SafeJsValue(JsValue::from_bool(matches!(kind, UndoOrRedo::Undo)));
+                let counter_range = SafeJsValue(
+                    js_obj!(@unwrap
+                        "start" => span.start as f64,
+                        "end" => span.end as f64,
+                    )
+                    .into(),
                 );
-                let js_event = event.and_then(|e| {
-                    diff_event_to_js_value(e, false)
-                        .map_err(|_e| {
-                            console_error!("Failed to convert event in undo/redo: {:?}", _e);
-                        })
-                        .ok()
-                });
+                let js_event = event
+                    .and_then(|e| {
+                        diff_event_to_js_value(e, false)
+                            .map_err(|_e| {
+                                console_error!("Failed to convert event in undo/redo: {:?}", _e);
+                            })
+                            .ok()
+                    })
+                    .map(SafeJsValue);
 
-                #[allow(clippy::type_complexity)]
-                let drop_handler: Rc<RefCell<Option<Closure<dyn FnMut()>>>> =
-                    Rc::new(RefCell::new(None));
-                let drop_handler_clone = drop_handler.clone();
                 let undo_inner = undo_inner.clone();
                 let on_push = on_push.clone();
-                let closure = Closure::wrap(Box::new(move || {
+                enqueue_pending_rust(move || {
+                    let (is_undo, counter_range, js_event) = (is_undo, counter_range, js_event);
                     let Some(manager_arc) = undo_inner.upgrade() else {
-                        drop_handler_clone.borrow_mut().take();
                         return;
                     };
-                    let r = if let Some(e) = js_event.clone() {
-                        on_push.call3(&is_undo, &counter_range, &e)
+                    let r = if let Some(e) = js_event {
+                        on_push.call3(&is_undo.0, &counter_range.0, &e.0)
                     } else {
-                        on_push.call2(&is_undo, &counter_range)
+                        on_push.call2(&is_undo.0, &counter_range.0)
                     };
 
-                    // The metadata belongs to the item this push created, which is on top
-                    // only while the top span equals the pushed span. A merged push extended
-                    // the previous item's span, and a later push put another item on top.
-                    let top_span = {
-                        let manager = manager_arc.lock();
-                        match kind {
-                            UndoOrRedo::Undo => manager.top_undo_span(),
-                            UndoOrRedo::Redo => manager.top_redo_span(),
+                    let meta = match r.and_then(read_undo_meta) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            throw_error_after_micro_task(e);
+                            return;
                         }
                     };
-                    if top_span == Some(span) {
-                        let mut undo_item_meta = UndoItemMeta::new();
-                        match r {
-                            Ok(v) => {
-                                if let Ok(obj) = v.dyn_into::<js_sys::Object>() {
-                                    if let Ok(value) = crate::js_get_prop(&obj, "value") {
-                                        undo_item_meta.value = value.into();
-                                    }
-                                    if let Ok(cursors) = crate::js_get_prop(&obj, "cursors") {
-                                        let cursors: js_sys::Array = cursors.into();
-                                        for cursor in cursors.iter() {
-                                            let cursor = js_to_cursor(cursor).unwrap_throw();
-                                            undo_item_meta.add_cursor(&cursor.pos);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => throw_error_after_micro_task(e),
-                        }
 
-                        match kind {
-                            UndoOrRedo::Undo => {
-                                manager_arc.lock().set_top_undo_meta(undo_item_meta)
-                            }
-                            UndoOrRedo::Redo => {
-                                manager_arc.lock().set_top_redo_meta(undo_item_meta)
-                            }
+                    // Another push or a merge may have changed the top span.
+                    let manager = manager_arc.lock();
+                    match kind {
+                        UndoOrRedo::Undo if manager.top_undo_span() == Some(span) => {
+                            manager.set_top_undo_meta(meta);
                         }
+                        UndoOrRedo::Redo if manager.top_redo_span() == Some(span) => {
+                            manager.set_top_redo_meta(meta);
+                        }
+                        _ => {}
                     }
-
-                    drop_handler_clone.borrow_mut().take();
-                }) as Box<dyn FnMut()>);
-                let observer = observer::Observer::new(
-                    closure.as_ref().unchecked_ref::<js_sys::Function>().clone(),
-                );
-                drop_handler.borrow_mut().replace(closure);
-                enqueue_pending_call(observer, PendingArgs::None);
+                });
 
                 UndoItemMeta::new()
             })));
@@ -4221,9 +4248,10 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
         }
         "updates-in-range" => {
             let spans = crate::js_get_prop(&js_value, "spans")?;
-            let spans: js_sys::Array = spans.dyn_into()?;
+            let spans = convert::expect_js_array(&spans, "Expected spans array")?;
             let mut rust_spans = Vec::new();
-            for span in spans.iter() {
+            for i in 0..convert::js_array_len(spans)? {
+                let span = convert::js_array_get(spans, i)?;
                 let id = crate::js_get_prop(&span, "id")?;
                 let len = crate::js_get_prop(&span, "len")?
                     .as_f64()
@@ -4288,7 +4316,7 @@ impl ChangeModifier {
 }
 
 fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
-    if !value.is_object() || value.is_null() || value.is_array() {
+    if !value.is_object() || value.is_null() || convert::is_array_checked(&value)? {
         return Err(JsValue::from_str("Version range must be an object"));
     }
     let obj = js_sys::Object::unchecked_from_js(value);
@@ -4300,9 +4328,8 @@ fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
         "Invalid version range entry",
         "Version range peer key must be a string",
         &mut |peer_str, range_val| {
-            let range_array = range_val
-                .dyn_into::<Array>()
-                .map_err(|_| JsValue::from_str("Version range must be [start, end]"))?;
+            let range_array =
+                convert::expect_js_array(&range_val, "Version range must be [start, end]")?;
             if convert::js_array_len(&range_array)? != 2 {
                 return Err(JsValue::from_str("Version range must be [start, end]"));
             }

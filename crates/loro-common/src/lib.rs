@@ -55,6 +55,14 @@ pub use std::collections::{
     hash_map::{Entry as HashMapEntry, IntoIter as HashMapIntoIter, Iter as HashMapIter},
     BTreeMap as OrderedMap, BTreeSet as OrderedSet,
 };
+
+/// Shrink `map` when its capacity exceeds `min_cap` and fewer than a quarter of slots are occupied.
+#[inline]
+pub fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, min_cap: usize) {
+    if map.capacity() > min_cap && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
 #[cfg(feature = "wasm")]
 #[doc(hidden)]
 pub use value::wasm::try_convert as try_loro_value_to_js_value;

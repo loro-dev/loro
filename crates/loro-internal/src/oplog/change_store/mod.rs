@@ -1056,15 +1056,13 @@ impl ChangeStore {
             .into_iter()
             .map(|mut change| {
                 let mut ops = RleVec::new();
-                for op in change.ops.iter() {
-                    let remote = super::local_op_to_remote(&arena, op);
-                    ops.push(oplog.arena.convert_single_op(
-                        &remote.container,
-                        change.id.peer,
-                        remote.counter,
-                        change.lamport + (remote.counter - change.id.counter) as Lamport,
-                        remote.content,
-                    ));
+                for mut op in change.ops.into_iter() {
+                    op.detach_insert_payload();
+                    let cid = arena
+                        .idx_to_id(op.container)
+                        .expect("snapshot op container must exist in temporary arena");
+                    let container = oplog.arena.register_container(&cid);
+                    ops.push(crate::op::Op { container, ..op });
                 }
                 change.ops = ops;
                 register_container_and_parent_link(&oplog.arena, &change);
