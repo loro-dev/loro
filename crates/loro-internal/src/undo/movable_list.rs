@@ -70,17 +70,28 @@ impl ElementRemap {
             + self.new_copies.capacity() * std::mem::size_of::<(ContainerID, ContainerID)>()
     }
 
-    pub(super) fn expire_through(&mut self, lamport: loro_common::Lamport) {
+    pub(super) fn expire_ids_through(&mut self, lamport: loro_common::Lamport) {
         self.ids.retain(|_, entries| {
             entries.retain(|_, copy| copy.to_id().lamport > lamport);
             entries.shrink_to_fit();
             !entries.is_empty()
         });
         self.ids.shrink_to_fit();
-        self.provenance.expire_through(lamport);
-        self.position_provenance.expire_through(lamport);
         self.journal = Vec::new();
         self.new_copies = Vec::new();
+    }
+
+    pub(super) fn needs_provenance_prune(&self) -> bool {
+        self.provenance.needs_prune() || self.position_provenance.needs_prune()
+    }
+
+    pub(super) fn prune_provenance(
+        &mut self,
+        live_spans: &[(loro_common::Counter, loro_common::Counter)],
+    ) -> bool {
+        let values = self.provenance.prune(live_spans);
+        let positions = self.position_provenance.prune(live_spans);
+        values || positions
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1793,6 +1804,7 @@ impl Plan {
                         .all(|((_, value, _, _), e)| *value == remap_value(&e.value, containers))
                 {
                     let doc = attached_doc(list)?;
+                    let list_idx = doc.arena.id_to_idx(&list.id());
                     let mut restored = Vec::new();
                     for ((new_id, _, written_val, written_pos), e) in
                         current.into_iter().zip(target)
@@ -1803,8 +1815,16 @@ impl Plan {
                             // A recreated element's value and position are this
                             // step's writes. They were written through the diff,
                             // so their ids are read back here.
-                            restored.push((written_val, Restores::value(Some(e.value_id))));
-                            restored.push((written_pos, Restores::position(Some(e.position))));
+                            restored.push((
+                                written_val,
+                                list_idx,
+                                Restores::copied_value(Some(e.value_id)),
+                            ));
+                            restored.push((
+                                written_pos,
+                                list_idx,
+                                Restores::copied_position(Some(e.position)),
+                            ));
                         }
                     }
                     doc.push_undo_restores(restored);
@@ -1864,10 +1884,7 @@ impl Plan {
                             ));
                         }
                         // The insert is the new element's value and position.
-                        let restores = Restores {
-                            value: Some(value_id),
-                            position: Some(position),
-                        };
+                        let restores = Restores::copied(value_id, position);
                         let value = remap_value(&value, containers);
                         txn.with_restores(restores, |txn| match value {
                             LoroValue::Container(cid) => {

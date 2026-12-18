@@ -1747,10 +1747,11 @@ impl Handler {
                 fn placing<R>(
                     doc: &Option<LoroDoc>,
                     node: TreeID,
+                    supersedes: bool,
                     write: impl FnOnce() -> LoroResult<R>,
                 ) -> LoroResult<R> {
                     match doc {
-                        Some(doc) => doc.with_undo_tree_restores(node, write),
+                        Some(doc) => doc.with_undo_tree_restores(node, supersedes, write),
                         None => write(),
                     }
                 }
@@ -1776,7 +1777,7 @@ impl Handler {
                             remap_tree_id(&mut target, container_remap);
                             if x.is_node_unexist(&target) {
                                 let new_target = x.__internal__next_tree_id();
-                                if placing(&undo_doc, named, || {
+                                if placing(&undo_doc, named, false, || {
                                     x.create_at_with_target_for_apply_diff(
                                         parent, position, new_target,
                                     )
@@ -1791,7 +1792,7 @@ impl Handler {
                                 // metadata and children (loro-dev/loro#1212).
                                 // A `Move` does not carry metadata, so only `Create` marks
                                 // the map as a full state (loro-dev/loro#1311).
-                                if placing(&undo_doc, named, || {
+                                if placing(&undo_doc, named, true, || {
                                     x.revive_for_apply_diff(parent, position, target)
                                 })? && is_create
                                 {
@@ -1803,7 +1804,7 @@ impl Handler {
                                 // Target is already alive (e.g., a concurrent move kept a
                                 // deleted parent's child alive): move it back instead of
                                 // creating a new node.
-                                placing(&undo_doc, named, || {
+                                placing(&undo_doc, named, true, || {
                                     x.move_at_with_target_for_apply_diff(parent, position, target)
                                 })?;
                                 // A `Create` carries full metadata; align rather than append

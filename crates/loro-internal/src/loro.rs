@@ -2433,6 +2433,7 @@ impl LoroDoc {
     pub(crate) fn with_undo_tree_restores<R>(
         &self,
         node: loro_common::TreeID,
+        supersedes: bool,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
         if !self.may_record_undo_restores() {
@@ -2442,7 +2443,7 @@ impl LoroDoc {
             .txn
             .lock()
             .as_ref()
-            .and_then(|txn| txn.tree_restores(node));
+            .and_then(|txn| txn.tree_restores(node, supersedes));
         match restores {
             Some(restores) => self.with_undo_restores(restores, write),
             None => write(),
@@ -2452,11 +2453,15 @@ impl LoroDoc {
     /// Record that ops an undo/redo step already wrote restore earlier ops.
     pub(crate) fn push_undo_restores(
         &self,
-        restored: Vec<(loro_common::IdLp, crate::txn::Restores)>,
+        restored: Vec<(
+            loro_common::IdLp,
+            Option<ContainerIdx>,
+            crate::txn::Restores,
+        )>,
     ) {
         if let Some(txn) = self.txn.lock().as_mut() {
-            for (written, restores) in restored {
-                txn.push_restore(written, restores);
+            for (written, container, restores) in restored {
+                txn.push_restore(written, container, restores);
             }
         }
     }

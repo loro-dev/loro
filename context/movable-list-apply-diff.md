@@ -179,9 +179,20 @@ oldest remaining item on **both** stacks starts at or after that counter,
 `UndoManagerInner::release_expired_remaps` can drop normal container copies
 and element copies through that point. A newer step cannot follow those hops.
 Derived container ids have no counter. Their entries remain until both
-stacks are empty. `Provenance::expire_through` preserves links to other peers
-and chains through earlier restores. A remote writer can still decide a value
-after the step that restored it has left the stack.
+stacks are empty.
+
+For value and position provenance (`Provenance`, shared by `provenance` and
+`position_provenance`), plain local restores are not stored at all (they always
+end at this peer). Each recorded restore tracks its counter span, container,
+and whether a later in-place restore on the same single-winner target
+(Map key, MovableList `Set`/`Move`, Tree node move/revive — not Text style
+ranges, recreated elements/nodes, or cross-container copies) superseded it
+(`valid_until`). `Provenance::prune` compresses restore chains in place past
+intermediate ops that no remaining undo/redo step overlaps (preserving
+`step.contains` for live steps and original remote authors) and drops
+superseded entries once no live step overlaps `[written_start, valid_until)`.
+Untouched remote-restored targets (`valid_until == None`) stay intact across
+unrelated edits until both stacks empty.
 
 The byte budget includes these tables. Emptying both stacks by eviction
 or explicit clearing releases them and the last popped selection. A step

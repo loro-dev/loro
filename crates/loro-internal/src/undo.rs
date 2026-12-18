@@ -2303,6 +2303,31 @@ impl UndoManagerInner {
             + self.element_remap.lock().estimated_bytes();
     }
 
+    fn collect_live_spans(&self) -> SmallVec<[(Counter, Counter); 16]> {
+        let mut spans: SmallVec<[(Counter, Counter); 16]> = SmallVec::new();
+        for stack in [&self.undo_stack, &self.redo_stack] {
+            for (items, _) in &stack.stack {
+                for item in items {
+                    if item.span.start < item.span.end {
+                        spans.push((item.span.start, item.span.end));
+                    }
+                }
+            }
+        }
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged: SmallVec<[(Counter, Counter); 16]> = SmallVec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+
     fn release_expired_remaps(&mut self) {
         // The popped step is still live until it has succeeded or rolled back.
         // During that interval the transaction can hold both remap locks.
@@ -2319,33 +2344,44 @@ impl UndoManagerInner {
             }
             return;
         }
-        let Some((end, lamport)) = self.remap_cutoff else {
-            return;
-        };
-        // Entries from one restore generation are swept together, only after
-        // both stacks have advanced beyond it. Each chain hop has its own
-        // age check in ContainerView::follows and ElementRemap::resolve.
-        for stack in [&self.undo_stack, &self.redo_stack] {
-            if stack
-                .stack
-                .iter()
-                .find_map(|(items, _)| items.front())
-                .is_some_and(|item| item.span.start < end)
-            {
-                return;
+        let mut changed = false;
+        if let Some((end, lamport)) = self.remap_cutoff {
+            // Entries from one restore generation are swept together, only after
+            // both stacks have advanced beyond it. Each chain hop has its own
+            // age check in ContainerView::follows and ElementRemap::resolve.
+            let stacks_past_cutoff = [&self.undo_stack, &self.redo_stack].iter().all(|stack| {
+                !stack
+                    .stack
+                    .iter()
+                    .find_map(|(items, _)| items.front())
+                    .is_some_and(|item| item.span.start < end)
+            });
+            if stacks_past_cutoff {
+                self.remap_cutoff = None;
+                {
+                    let mut remap = self.container_remap.lock();
+                    // Derived ids have no counter. Keep them until the stacks empty.
+                    remap.retain(|_, copy| {
+                        !matches!(copy, ContainerID::Normal { counter, .. } if *counter < end)
+                    });
+                    remap.shrink_to_fit();
+                }
+                self.element_remap.lock().expire_ids_through(lamport);
+                changed = true;
             }
         }
-        self.remap_cutoff = None;
-        {
-            let mut remap = self.container_remap.lock();
-            // Derived ids have no counter. Keep them until the stacks empty.
-            remap.retain(
-                |_, copy| !matches!(copy, ContainerID::Normal { counter, .. } if *counter < end),
-            );
-            remap.shrink_to_fit();
+        if self.remap_bytes != 0 {
+            let needs_prune = self.element_remap.lock().needs_provenance_prune();
+            if needs_prune {
+                let live_spans = self.collect_live_spans();
+                if self.element_remap.lock().prune_provenance(&live_spans) {
+                    changed = true;
+                }
+            }
         }
-        self.element_remap.lock().expire_through(lamport);
-        self.refresh_remap_bytes();
+        if changed {
+            self.refresh_remap_bytes();
+        }
     }
 
     pub(crate) fn used_bytes(&self) -> usize {
@@ -3202,6 +3238,7 @@ impl UndoManager {
                     false,
                     None,
                 );
+                inner.processing_undo = false;
                 inner.refresh_remap_bytes();
                 if inner.remap_bytes != 0 && inner.remap_cutoff.is_none() {
                     inner.remap_cutoff = doc
@@ -4322,5 +4359,264 @@ mod recorded_inverse_tests {
             "remote imports bypassed max_undo_bytes: used={}",
             undo.used_bytes()
         );
+    }
+
+    #[test]
+    fn collaborative_remote_provenance_stays_bounded_with_and_without_byte_budget() {
+        for budget in [None, Some(4096usize)] {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_map("m").insert("x", 0).unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            doc.import(&src.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+
+            let map = doc.get_map("m");
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            if let Some(limit) = budget {
+                undo.set_max_undo_bytes(limit);
+            }
+
+            let mut bytes_at_1 = 0;
+            let mut bytes_at_100 = 0;
+            let mut bytes_at_500 = 0;
+            let mut bytes_at_1000 = 0;
+            for i in 1..=1000 {
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap(), "undo failed at round {i}");
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
+                assert!(
+                    undo.can_redo(),
+                    "lost redo at round {i} (budget={budget:?}, used={}, prov={})",
+                    undo.used_bytes(),
+                    undo.element_remap.lock().provenance.estimated_bytes()
+                );
+                let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
+                if i == 1 {
+                    bytes_at_1 = prov_bytes;
+                } else if i == 100 {
+                    bytes_at_100 = prov_bytes;
+                } else if i == 500 {
+                    bytes_at_500 = prov_bytes;
+                } else if i == 1000 {
+                    bytes_at_1000 = prov_bytes;
+                }
+            }
+            assert!(
+                bytes_at_1000 > 0 && bytes_at_1000 <= 512,
+                "expected bounded non-zero remote provenance, got {bytes_at_1000} B"
+            );
+            assert_eq!(bytes_at_1, bytes_at_100);
+            assert_eq!(bytes_at_100, bytes_at_500);
+            assert_eq!(bytes_at_500, bytes_at_1000);
+            if let Some(limit) = budget {
+                assert!(undo.used_bytes() <= limit);
+            } else {
+                assert!(
+                    undo.used_bytes() < 4096,
+                    "unexpected undo.used_bytes(): {}",
+                    undo.used_bytes()
+                );
+            }
+
+            // Redo/undo semantics remain intact after 1000 rounds.
+            assert!(undo.redo().unwrap());
+            assert_eq!(map.get("x").unwrap(), LoroValue::I64(1000));
+            assert!(undo.undo().unwrap());
+            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
+        }
+    }
+
+    #[test]
+    fn collaborative_provenance_pruning_preserves_cross_key_remote_writer_and_live_steps() {
+        let remote = LoroDoc::new_auto_commit();
+        remote.set_peer_id(2).unwrap();
+        let remote_map = remote.get_map("m");
+        remote_map.insert("x", 0).unwrap();
+        remote_map.insert("y", 10).unwrap();
+        remote.commit_then_renew();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        doc.import(&remote.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+
+        let map = doc.get_map("m");
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(10);
+
+        // Step S_old (stays on undo_stack throughout the churn): peer 1 writes y = 11.
+        map.insert("y", 11).unwrap();
+        doc.commit_then_renew();
+
+        // Remote peer 2 overwrites y = 20 with higher lamport after syncing peer 1.
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        remote_map.insert("y", 20).unwrap();
+        remote.commit_then_renew();
+        doc.import(&remote.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
+
+        // Peer 1 writes y = 21 then undoes, leaving y = 20 written by a local restore op
+        // whose provenance must remain remote peer 2 (cross-key untouched entry).
+        map.insert("y", 21).unwrap();
+        doc.commit_then_renew();
+        assert!(undo.undo().unwrap());
+        assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
+
+        // Now churn key "x" 200 times while S_old remains on undo_stack.
+        for i in 1..=200 {
+            map.insert("x", i).unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
+            assert!(undo.can_redo());
+        }
+
+        // Even with S_old still on undo_stack, superseded hops on "x" were pruned.
+        let prov_bytes = undo.element_remap.lock().provenance.estimated_bytes();
+        assert!(
+            prov_bytes <= 1024,
+            "provenance grew despite older live step: {prov_bytes} B"
+        );
+
+        // Ping-pong redo/undo on "x" preserves live step.contains and stays bounded.
+        for _ in 0..100 {
+            assert!(undo.redo().unwrap());
+            assert_eq!(map.get("x").unwrap(), LoroValue::I64(200));
+            assert!(undo.undo().unwrap());
+            assert_eq!(map.get("x").unwrap(), LoroValue::I64(0));
+        }
+        assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 1024);
+
+        // Undoing S_old must NOT overwrite y = 20 because y's restored winner still
+        // belongs to remote peer 2.
+        let _ = undo.undo().unwrap();
+        assert_eq!(
+            map.get("y").unwrap(),
+            LoroValue::I64(20),
+            "cross-key remote provenance was lost"
+        );
+    }
+
+    #[test]
+    fn collaborative_position_provenance_stays_bounded_for_movable_list_and_tree() {
+        use crate::handler::HandlerTrait;
+        // MovableList: remote inserts [10, 20, 30]; local repeatedly moves and sets + undoes.
+        {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            let src_list = src.get_movable_list("ml");
+            src_list.insert(0, 10).unwrap();
+            src_list.insert(1, 20).unwrap();
+            src_list.insert(2, 30).unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            doc.import(&src.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+
+            let list = doc.get_movable_list("ml");
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            undo.set_max_undo_bytes(4096);
+
+            let mut pos_at_50 = 0;
+            let mut pos_at_300 = 0;
+            for i in 1..=300 {
+                list.mov(0, 2).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+                assert_eq!(
+                    list.get_value(),
+                    LoroValue::List(vec![10.into(), 20.into(), 30.into()].into())
+                );
+                assert!(undo.can_redo(), "movable list move lost redo at round {i}");
+                let pos_bytes = undo
+                    .element_remap
+                    .lock()
+                    .position_provenance
+                    .estimated_bytes();
+                if i == 50 {
+                    pos_at_50 = pos_bytes;
+                } else if i == 300 {
+                    pos_at_300 = pos_bytes;
+                }
+            }
+            assert!(pos_at_300 > 0 && pos_at_300 <= 512);
+            assert_eq!(pos_at_50, pos_at_300);
+
+            let mut val_at_50 = 0;
+            let mut val_at_300 = 0;
+            for i in 1..=300 {
+                list.set(0, i).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+                assert_eq!(list.get(0).unwrap(), LoroValue::I64(10));
+                assert!(undo.can_redo(), "movable list set lost redo at round {i}");
+                let val_bytes = undo.element_remap.lock().provenance.estimated_bytes();
+                if i == 50 {
+                    val_at_50 = val_bytes;
+                } else if i == 300 {
+                    val_at_300 = val_bytes;
+                }
+            }
+            assert!(val_at_300 > 0 && val_at_300 <= 512);
+            assert_eq!(val_at_50, val_at_300);
+        }
+
+        // Tree: remote creates nodes a and b; local repeatedly moves a under b + undoes.
+        {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            let src_tree = src.get_tree("tr");
+            let a = src_tree.create(crate::TreeParentId::Root).unwrap();
+            let b = src_tree.create(crate::TreeParentId::Root).unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            doc.import(&src.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+
+            let tree = doc.get_tree("tr");
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            undo.set_max_undo_bytes(4096);
+
+            let mut pos_at_50 = 0;
+            let mut pos_at_300 = 0;
+            for i in 1..=300 {
+                tree.mov(a, crate::TreeParentId::Node(b)).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+                assert_eq!(tree.get_node_parent(&a).unwrap(), crate::TreeParentId::Root);
+                assert!(undo.can_redo(), "tree move lost redo at round {i}");
+                let pos_bytes = undo
+                    .element_remap
+                    .lock()
+                    .position_provenance
+                    .estimated_bytes();
+                if i == 50 {
+                    pos_at_50 = pos_bytes;
+                } else if i == 300 {
+                    pos_at_300 = pos_bytes;
+                }
+            }
+            assert!(pos_at_300 > 0 && pos_at_300 <= 512);
+            assert_eq!(pos_at_50, pos_at_300);
+        }
     }
 }
