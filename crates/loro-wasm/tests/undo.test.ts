@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { Cursor, LoroDoc, LoroMap, LoroText, UndoManager } from "../bundler/index";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -921,4 +923,50 @@ describe("undo", () => {
     // Calling unsub after doc.free() must be a safe no-op.
     unsub();
   });
+});
+
+test("throwing cursor getters do not retain the undo callback or publish partial metadata", () => {
+  const result = spawnSync(process.execPath, ["--expose-gc", "-e", `
+    const assert = require("node:assert/strict");
+    const { LoroDoc, UndoManager } = require("./nodejs/index.js");
+    const errors = [];
+    process.on("unhandledRejection", error => errors.push(String(error)));
+    function exercise(mode) {
+      const doc = new LoroDoc();
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      const callback = () => {
+        let cursors = [];
+        if (mode === "index") {
+          Object.defineProperty(cursors, 0, { get() { throw Error("index"); } });
+        } else if (mode === "length") {
+          cursors = new Proxy([], { get() { throw Error("length"); } });
+        } else if (mode === "revoked") {
+          const pair = Proxy.revocable([], {});
+          pair.revoke();
+          cursors = pair.proxy;
+        }
+        return { value: 1, cursors };
+      };
+      const ref = new WeakRef(callback);
+      undo.setOnPush(callback);
+      const text = doc.getText("t");
+      text.insert(0, "a");
+      doc.commit();
+      if (mode === "normal") assert.equal(undo.topUndoValue(), 1);
+      else assert.ok(undo.topUndoValue() == null);
+      text.free();
+      undo.free();
+      doc.free();
+      return ref;
+    }
+    const refs = ["normal", "index", "length", "revoked"].map(exercise);
+    let turns = 0;
+    setImmediate(function collect() {
+      global.gc();
+      if (++turns < 15) return setImmediate(collect);
+      assert.equal(errors.length, 3);
+      for (const ref of refs) assert.equal(ref.deref(), undefined);
+    });
+  `], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
 });

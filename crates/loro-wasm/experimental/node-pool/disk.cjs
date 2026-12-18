@@ -38,6 +38,9 @@ class TemporaryStorage {
     }
     files.register(this, this.fd, this);
     this._free = new Map();
+    // End offset -> size class and slot in that class. Both reuse and
+    // tail trimming can unlink any free block in constant time.
+    this._byEnd = new Map();
     this._released = new WeakSet();
     this._end = 0;
     this.stats = {
@@ -58,7 +61,8 @@ class TemporaryStorage {
       size <= 4096
         ? 2 ** Math.ceil(Math.log2(Math.max(size, 128)))
         : Math.ceil(size / unit) * unit;
-    const reuse = this._free.get(block)?.pop();
+    const reuse = this._free.get(block)?.at(-1);
+    if (reuse !== undefined) this._takeBlock(reuse + block);
     const off = reuse ?? this._end;
     try {
       for (let i = 0; i < size; ) {
@@ -99,35 +103,32 @@ class TemporaryStorage {
     return bytes;
   }
   _returnBlock(off, block) {
+    let list = this._free.get(block);
+    if (!list) this._free.set(block, (list = []));
+    this._byEnd.set(off + block, { block, index: list.length });
+    list.push(off);
+  }
+  _takeBlock(end) {
+    const { block, index } = this._byEnd.get(end);
     const list = this._free.get(block);
-    if (list) list.push(off);
-    else this._free.set(block, [off]);
+    const last = list.pop();
+    if (index < list.length) {
+      list[index] = last;
+      this._byEnd.get(last + block).index = index;
+    }
+    if (list.length === 0) this._free.delete(block);
+    this._byEnd.delete(end);
+    return end - block;
   }
   _trimEnd() {
-    let trimmed = false;
-    while (this._end > 0) {
-      let matched = false;
-      for (const [block, list] of this._free) {
-        const targetOff = this._end - block;
-        const idx = list.indexOf(targetOff);
-        if (idx !== -1) {
-          list.splice(idx, 1);
-          if (list.length === 0) this._free.delete(block);
-          this._end = targetOff;
-          matched = true;
-          trimmed = true;
-          break;
-        }
-      }
-      if (!matched) break;
+    while (this._byEnd.has(this._end)) {
+      this._end = this._takeBlock(this._end);
     }
-    if (trimmed) {
-      try {
-        fs.ftruncateSync(this.fd, this._end);
-        this.stats.fileBytes = this._end;
-      } catch {
-        // Best-effort truncation; blocks remain tracked as free via _end.
-      }
+    try {
+      fs.ftruncateSync(this.fd, this._end);
+      this.stats.fileBytes = this._end;
+    } catch {
+      // The logical tail can still be reused if truncation fails.
     }
   }
   release(record) {
@@ -143,6 +144,7 @@ class TemporaryStorage {
     const fd = this.fd;
     this.fd = null;
     this._free.clear();
+    this._byEnd.clear();
     files.unregister(this);
     fs.closeSync(fd);
   }

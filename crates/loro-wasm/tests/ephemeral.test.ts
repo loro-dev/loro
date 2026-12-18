@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+    Awareness,
     EphemeralStore,
     EphemeralStoreWasm,
     EphemeralListener,
@@ -196,5 +197,75 @@ describe("EphemeralStore", () => {
         });
         store.destroy();
         store.destroy();
+    });
+});
+describe("destroy during notification", () => {
+    it.each(["set", "delete", "apply", "local update"])("%s may destroy the store", (op) => {
+        const store = new EphemeralStore(30000);
+        const other = new EphemeralStore(30000);
+        try {
+            if (op === "delete") store.set("key", 1);
+            let calls = 0;
+            const dispose = () => { calls++; store.destroy(); };
+            if (op === "local update") store.subscribeLocalUpdates(dispose);
+            else store.subscribe(dispose);
+            if (op === "apply") {
+                other.set("key", 1);
+                store.apply(other.encodeAll());
+            } else if (op === "delete") store.delete("key");
+            else store.set("key", 1);
+            expect(calls).toBe(1);
+        } finally {
+            store.destroy();
+            other.destroy();
+        }
+    });
+
+    it.each(["local", "apply"])("%s may destroy awareness", (op) => {
+        const a = new Awareness("1");
+        const b = new Awareness("2");
+        try {
+            let calls = 0;
+            a.addListener(() => { calls++; a.destroy(); });
+            if (op === "local") a.setLocalState(1);
+            else {
+                b.setLocalState(1);
+                a.apply(b.encodeAll());
+            }
+            expect(calls).toBe(1);
+        } finally {
+            a.destroy();
+            b.destroy();
+        }
+    });
+
+    it("can destroy either wrapper during a cleanup tick", async () => {
+        const store = new EphemeralStore(20);
+        const local = new Awareness("1", 20);
+        const remote = new Awareness("2", 20);
+        try {
+            const expired = new Set<string>();
+            store.subscribe(event => {
+                if (event.by === "timeout" && event.removed.length) {
+                    expired.add("store");
+                    store.destroy();
+                }
+            });
+            local.addListener((_, origin) => {
+                if (origin === "timeout") {
+                    expired.add("awareness");
+                    local.destroy();
+                }
+            });
+            store.set("k", 1);
+            remote.setLocalState(1);
+            local.apply(remote.encodeAll());
+            await new Promise(resolve => setTimeout(resolve, 100));
+            expect(expired).toEqual(new Set(["store", "awareness"]));
+        } finally {
+            store.destroy();
+            local.destroy();
+            remote.destroy();
+        }
     });
 });

@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-12-12.
+Verified against code 2026-12-18.
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -102,7 +102,7 @@ removed element back, with its child container and everything below it
 delete-undo of the original as "already present", anchor moves at the copy, and
 undo edits of the original's children on the copy.
 
-Nothing watches for revivals. The entries stay as they are, and each step
+A revival does not delete the entry. Each step
 decides which ones it follows (`crates/loro-internal/src/undo/remap.rs`). A step
 follows `original -> copy` only if all of these hold:
 
@@ -173,6 +173,20 @@ also cost a per-import scan and a clone of both remaps on every undo step.
 One difference to the pruned form: an entry whose original was revived and then
 deleted again *by another peer* is followed again by older steps (they reach the
 copy; the pruned entry made them no-ops).
+
+The manager records the end counter and last Lamport of a restore. Once the
+oldest remaining item on **both** stacks starts at or after that counter,
+`UndoManagerInner::release_expired_remaps` can drop normal container copies
+and element copies through that point. A newer step cannot follow those hops.
+Derived container ids have no counter. Their entries remain until both
+stacks are empty. `Provenance::expire_through` preserves links to other peers
+and chains through earlier restores. A remote writer can still decide a value
+after the step that restored it has left the stack.
+
+The byte budget includes these tables. Emptying both stacks by eviction
+or explicit clearing releases them and the last popped selection. A step
+in flight can temporarily empty the stacks, so its guard defers this cleanup
+until the opposite item is installed or rollback has restored the popped item.
 
 `EventTriggerKind::Checkout` still clears both remaps with the undo/redo stacks
 when the manager is not paused: no step is left that could name a recreated id.

@@ -400,6 +400,7 @@ export function singlePeerImportStatus(peer, start, end) {
     setImportRange(success, peer, start, end);
     return { success, pending: null };
 }
+export function isArrayChecked(value) { return Array.isArray(value); }
 export function arrayLen(arr) { return arr.length >>> 0; }
 export function objectEntries(obj) { return Object.entries(obj); }
 export function mapEntries(map) { return Array.from(map.entries()); }
@@ -410,6 +411,8 @@ extern "C" {
     fn single_peer_import_status(peer: u64, start: Counter, end: Counter) -> JsValue;
     #[wasm_bindgen(js_name = setImportRange)]
     fn set_import_range(map: &Map, peer: u64, start: Counter, end: Counter);
+    #[wasm_bindgen(catch, js_name = isArrayChecked)]
+    pub(crate) fn is_array_checked(value: &JsValue) -> JsResult<bool>;
     #[wasm_bindgen(catch, js_name = arrayLen)]
     pub(crate) fn js_array_len(arr: &Array) -> JsResult<u32>;
     #[wasm_bindgen(catch, js_name = objectEntries)]
@@ -616,20 +619,29 @@ pub(crate) fn js_value_to_list_diff(js: &JsValue) -> Result<ListDiff, JsValue> {
     )
 }
 
-fn js_entries_to_loro_map(
+fn js_entries_to_loro_map<const PARSE_IDS: bool>(
     entries: Array,
     invalid_entry: &str,
     key_err: &str,
 ) -> JsResult<LoroValue> {
     let mut map = FxHashMap::default();
     for_each_js_entry(&entries, invalid_entry, key_err, &mut |key, value| {
-        map.insert(key, js_value_to_loro_value(&value)?);
+        map.insert(key, read_value::<PARSE_IDS>(&value)?);
         Ok(())
     })?;
     Ok(LoroValue::Map(LoroMapValue::from(map)))
 }
 
 pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
+    read_value::<true>(js)
+}
+
+/// Metadata is plain user data, including strings that look like container ids.
+pub(crate) fn undo_value(js: &JsValue) -> JsResult<LoroValue> {
+    read_value::<false>(js)
+}
+
+fn read_value<const PARSE_IDS: bool>(js: &JsValue) -> JsResult<LoroValue> {
     if js.is_null() || js.is_undefined() {
         return Ok(LoroValue::Null);
     } else if let Some(b) = js.as_bool() {
@@ -641,18 +653,21 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
             return Ok(LoroValue::Double(n));
         }
     } else if let Some(s) = js.as_string() {
+        if !PARSE_IDS {
+            return Ok(LoroValue::String(s.into()));
+        }
         if let Some(cid) = ContainerID::try_from_loro_value_string(&s) {
             return Ok(LoroValue::Container(cid));
         } else {
             return Ok(LoroValue::String(s.into()));
         }
-    } else if js.is_array() {
+    } else if is_array_checked(js)? {
         let arr = js.unchecked_ref::<Array>();
         let len = js_array_len(arr)?;
         let mut vec = Vec::with_capacity((len as usize).min(1024));
         for i in 0..len {
             let item = js_array_get(arr, i)?;
-            vec.push(js_value_to_loro_value(&item)?);
+            vec.push(read_value::<PARSE_IDS>(&item)?);
         }
         return Ok(LoroValue::List(LoroListValue::from(vec)));
     } else if js.is_object() {
@@ -662,7 +677,7 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
         }
 
         if let Some(map) = js.dyn_ref::<Map>() {
-            return js_entries_to_loro_map(
+            return js_entries_to_loro_map::<PARSE_IDS>(
                 map_entries_checked(map)?,
                 "Invalid map entry",
                 "Map keys must be strings",
@@ -675,7 +690,7 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
                 "Object keys must be strings; symbol properties are not supported",
             ));
         }
-        return js_entries_to_loro_map(
+        return js_entries_to_loro_map::<PARSE_IDS>(
             object_entries_checked(&obj)?,
             "Invalid object entry",
             "Object keys must be strings",

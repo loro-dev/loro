@@ -151,10 +151,16 @@ const REGULAR_CONTAINER_VALUE_ARG_ERROR: &str =
 
 mod text_update;
 
-fn check_detached_cycle(parent_ptr: Option<usize>, child: &Handler) -> LoroResult<()> {
-    let Some(target_ptr) = parent_ptr else {
-        return Ok(());
-    };
+// Detached graphs have no document lock and may share descendants. Serialize
+// edge additions across graphs. Removal cannot make a new path to the parent.
+#[cfg(not(loom))]
+static DETACHED_EDGES: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref DETACHED_EDGES: Mutex<()> = Mutex::new(());
+}
+
+fn check_detached_cycle(target_ptr: usize, child: &Handler) -> LoroResult<()> {
     let mut visited = FxHashSet::default();
     let mut stack = vec![child.clone()];
     while let Some(h) = stack.pop() {
@@ -607,10 +613,25 @@ impl<T> MaybeDetached<T> {
         MaybeDetached::Detached(Arc::new(Mutex::new(DetachedInner::new(v))))
     }
 
-    fn detached_arc_ptr(&self) -> Option<usize> {
+    fn edit_child<H: HandlerTrait>(
+        &self,
+        child: H,
+        detached: impl FnOnce(&mut T, ValueOrHandler) -> LoroResult<Option<ValueOrHandler>>,
+        attached: impl FnOnce(&mut Transaction, H) -> LoroResult<H>,
+    ) -> LoroResult<H> {
         match self {
-            MaybeDetached::Detached(a) => Some(Arc::as_ptr(a) as usize),
-            MaybeDetached::Attached(_) => None,
+            Self::Attached(parent) => parent.with_txn(|txn| attached(txn, child)),
+            Self::Detached(parent) => {
+                let handler = child.to_handler();
+                let replaced = {
+                    let _edges = DETACHED_EDGES.lock();
+                    check_detached_cycle(Arc::as_ptr(parent) as usize, &handler)?;
+                    detached(&mut parent.lock().value, ValueOrHandler::Handler(handler))?
+                };
+                // Releasing an attached child may drop the last document handle.
+                drop(replaced);
+                Ok(child)
+            }
         }
     }
 
@@ -770,8 +791,10 @@ impl MaybeDetached<Vec<ValueOrHandler>> {
     fn list_for_each(&self, f: &mut dyn FnMut(ValueOrHandler)) {
         match self {
             MaybeDetached::Detached(l) => {
-                for v in l.lock().value.iter() {
-                    f(v.clone());
+                // Callbacks may add an edge and must not hold a node lock.
+                let values = l.lock().value.clone();
+                for v in values {
+                    f(v);
                 }
             }
             MaybeDetached::Attached(inner) => {
@@ -3015,16 +3038,14 @@ macro_rules! impl_list_handler_common {
         }
 
         pub fn insert_container<H: HandlerTrait>(&self, pos: usize, child: H) -> LoroResult<H> {
-            let child_handler = child.to_handler();
-            check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
-            self.inner.edit_with_txn_arg(
+            self.inner.edit_child(
                 child,
                 |list, child| {
                     if pos > list.len() {
                         return Err(out_of_bound(pos, list.len()));
                     }
-                    list.insert(pos, ValueOrHandler::Handler(child_handler));
-                    Ok(child)
+                    list.insert(pos, child);
+                    Ok(None)
                 },
                 |txn, child| self.insert_container_with_txn(txn, pos, child),
             )
@@ -3533,17 +3554,14 @@ impl MovableListHandler {
     }
 
     pub fn set_container<H: HandlerTrait>(&self, pos: usize, child: H) -> LoroResult<H> {
-        let child_handler = child.to_handler();
-        check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
-        self.inner.edit_with_txn_arg(
+        self.inner.edit_child(
             child,
             |list, child| {
                 let len = list.len();
                 if pos >= len {
                     return Err(out_of_bound(pos, len));
                 }
-                list[pos] = ValueOrHandler::Handler(child_handler);
-                Ok(child)
+                Ok(Some(std::mem::replace(&mut list[pos], child)))
             },
             |txn, child| self.set_container_with_txn(txn, pos, child),
         )
@@ -3815,14 +3833,9 @@ impl MapHandler {
     }
 
     pub fn insert_container<T: HandlerTrait>(&self, key: &str, handler: T) -> LoroResult<T> {
-        let child_handler = handler.to_handler();
-        check_detached_cycle(self.inner.detached_arc_ptr(), &child_handler)?;
-        self.inner.edit_with_txn_arg(
+        self.inner.edit_child(
             handler,
-            |map, handler| {
-                map.insert(key.into(), ValueOrHandler::Handler(child_handler));
-                Ok(handler)
-            },
+            |map, handler| Ok(map.insert(key.into(), handler)),
             |txn, handler| self.insert_container_with_txn(txn, key, handler),
         )
     }
@@ -3874,9 +3887,9 @@ impl MapHandler {
     {
         match &self.inner {
             MaybeDetached::Detached(m) => {
-                let m = m.lock();
-                for (k, v) in m.value.iter() {
-                    f(k, v.clone());
+                let entries = m.lock().value.clone();
+                for (k, v) in entries {
+                    f(&k, v);
                 }
             }
             MaybeDetached::Attached(inner) => {
@@ -3896,7 +3909,6 @@ impl MapHandler {
         I: FnMut(ValueOrHandler),
     {
         match &self.inner {
-            // Detached callbacks retain the public iterator's original lock behavior.
             MaybeDetached::Detached(_) => self.for_each(|_, value| f(value)),
             MaybeDetached::Attached(inner) => {
                 let temp = snapshot_attached_map(inner, |_, value| value);

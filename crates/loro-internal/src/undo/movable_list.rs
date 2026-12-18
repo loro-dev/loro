@@ -58,6 +58,31 @@ impl ElementRemap {
         self.ids.is_empty()
     }
 
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.ids.capacity()
+            * std::mem::size_of::<(ContainerID, FxHashMap<CompactIdLp, CompactIdLp>)>()
+            + self.ids.values().map(|t| t.capacity()).sum::<usize>()
+                * std::mem::size_of::<(CompactIdLp, CompactIdLp)>()
+            + self.provenance.estimated_bytes()
+            + self.position_provenance.estimated_bytes()
+            + self.journal.capacity()
+                * std::mem::size_of::<(ContainerID, CompactIdLp, Option<CompactIdLp>)>()
+            + self.new_copies.capacity() * std::mem::size_of::<(ContainerID, ContainerID)>()
+    }
+
+    pub(super) fn expire_through(&mut self, lamport: loro_common::Lamport) {
+        self.ids.retain(|_, entries| {
+            entries.retain(|_, copy| copy.to_id().lamport > lamport);
+            entries.shrink_to_fit();
+            !entries.is_empty()
+        });
+        self.ids.shrink_to_fit();
+        self.provenance.expire_through(lamport);
+        self.position_provenance.expire_through(lamport);
+        self.journal = Vec::new();
+        self.new_copies = Vec::new();
+    }
+
     pub(crate) fn clear(&mut self) {
         self.ids = FxHashMap::default();
         self.provenance = Provenance::default();

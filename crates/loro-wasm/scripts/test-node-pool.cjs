@@ -375,3 +375,19 @@ test("TemporaryStorage truncates trailing free blocks across growing size classe
   storage.release(r1);
   assert.equal(storage.stats.fileBytes, 0);
 });
+
+test("tail trimming updates swapped slots and stops at a reused live block", (t) => {
+  const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
+  const storage = new TemporaryStorage();
+  t.after(() => storage.close());
+  const records = Array.from({ length: 4096 }, () => storage.put(Uint8Array.of(1)));
+  for (let i = 0; i < records.length - 1; i += 2) storage.release(records[i]);
+  const live = storage.put(Uint8Array.of(42));
+  for (let i = 1; i < records.length; i += 2) storage.release(records[i]);
+  assert.equal(storage.stats.fileBytes, live.off + live.block);
+  assert.deepEqual(storage.get(live), Uint8Array.of(42));
+  storage.release(live);
+  assert.equal(storage.stats.fileBytes, 0);
+  assert.equal(storage._byEnd.size, 0);
+  assert.equal(storage._free.size, 0);
+});

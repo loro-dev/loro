@@ -6,11 +6,7 @@ use super::block::{
     search_change_by_counter, BlockChangeRef, BlockOwner, ChangesBlock, ParsedBytesCache,
 };
 use super::ChangeStore;
-use crate::{
-    change::Change,
-    container::list::list_op::InnerListOp,
-    op::{InnerContent, ValueSlice},
-};
+use crate::change::Change;
 
 /// Temporary decoded history shared across the active peers of a single replay.
 /// The byte budget limits the number of cached entries.
@@ -236,15 +232,7 @@ pub(super) fn extract_replay_window(
     // per window when replay visits the same encoded block repeatedly.
     for change in &mut window {
         for op in change.ops.iter_mut() {
-            match &mut op.content {
-                InnerContent::List(InnerListOp::InsertText { slice, .. }) => {
-                    *slice = append_only_bytes::BytesSlice::from_bytes(slice.as_bytes());
-                }
-                InnerContent::List(InnerListOp::Insert { slice, .. }) if slice.len() > 1 => {
-                    *slice = ValueSlice::new(slice.as_slice().to_vec());
-                }
-                _ => {}
-            }
+            op.detach_insert_payload();
         }
     }
     Ok(ReplayWindow {

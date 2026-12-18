@@ -236,7 +236,7 @@ export class Awareness<T extends Value = Value> {
 
   private startTimerIfNotEmpty() {
     startPeriodicCleanup(
-      () => this.inner.isEmpty(),
+      () => this.destroyed || this.inner.isEmpty(),
       () => this.timer,
       (id) => {
         this.timer = id;
@@ -361,7 +361,7 @@ export class EphemeralStore<
 
   private startTimerIfNotEmpty() {
     startPeriodicCleanup(
-      () => !this.inner.hasEntries(),
+      () => this.destroyed || !this.inner.hasEntries(),
       () => this.timer,
       (id) => {
         this.timer = id;

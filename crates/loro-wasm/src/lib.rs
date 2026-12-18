@@ -3774,6 +3774,25 @@ delegate_wasm!(UndoManager {
     fn isPaused(&self) -> bool => self.undo.lock().is_paused();
 });
 
+// User getters (including a proxy's length or an array index) may throw or
+// re-enter the document. Finish reading before locking or changing the stack.
+fn read_undo_meta(obj: JsValue) -> JsResult<UndoItemMeta> {
+    let mut meta = UndoItemMeta::new();
+    if !obj.is_object() {
+        return Ok(meta);
+    }
+    meta.value = convert::undo_value(&js_get_prop(&obj, "value")?)?;
+    let cursors = js_get_prop(&obj, "cursors")?;
+    if convert::is_array_checked(&cursors)? {
+        let array = cursors.unchecked_ref::<Array>();
+        for i in 0..convert::js_array_len(array)? {
+            let cursor = js_to_cursor(convert::js_array_get(array, i)?)?;
+            meta.add_cursor(&cursor.pos);
+        }
+    }
+    Ok(meta)
+}
+
 #[wasm_bindgen]
 impl UndoManager {
     /// `UndoManager` is responsible for handling undo and redo operations.
@@ -3876,52 +3895,24 @@ impl UndoManager {
                         on_push.call2(&is_undo, &counter_range)
                     };
 
-                    // The metadata belongs to the item this push created, which is on top
-                    // only while the top span equals the pushed span. A merged push extended
-                    // the previous item's span, and a later push put another item on top.
-                    let top_span = {
-                        let manager = manager_arc.lock();
-                        match kind {
-                            UndoOrRedo::Undo => manager.top_undo_span(),
-                            UndoOrRedo::Redo => manager.top_redo_span(),
+                    let meta = match r.and_then(read_undo_meta) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            throw_error_after_micro_task(e);
+                            return;
                         }
                     };
-                    if top_span == Some(span) {
-                        let mut undo_item_meta = UndoItemMeta::new();
-                        match r {
-                            Ok(v) => {
-                                if let Ok(obj) = v.dyn_into::<js_sys::Object>() {
-                                    if let Ok(value) = crate::js_get_prop(&obj, "value") {
-                                        undo_item_meta.value = value.into();
-                                    }
-                                    if let Ok(cursors) = crate::js_get_prop(&obj, "cursors") {
-                                        if !cursors.is_undefined() && !cursors.is_null() {
-                                            if let Ok(cursors) = cursors.dyn_into::<js_sys::Array>()
-                                            {
-                                                for cursor in cursors.iter() {
-                                                    match js_to_cursor(cursor) {
-                                                        Ok(cursor) => {
-                                                            undo_item_meta.add_cursor(&cursor.pos)
-                                                        }
-                                                        Err(e) => throw_error_after_micro_task(e),
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => throw_error_after_micro_task(e),
-                        }
 
-                        match kind {
-                            UndoOrRedo::Undo => {
-                                manager_arc.lock().set_top_undo_meta(undo_item_meta)
-                            }
-                            UndoOrRedo::Redo => {
-                                manager_arc.lock().set_top_redo_meta(undo_item_meta)
-                            }
+                    // Another push or a merge may have changed the top span.
+                    let manager = manager_arc.lock();
+                    match kind {
+                        UndoOrRedo::Undo if manager.top_undo_span() == Some(span) => {
+                            manager.set_top_undo_meta(meta);
                         }
+                        UndoOrRedo::Redo if manager.top_redo_span() == Some(span) => {
+                            manager.set_top_redo_meta(meta);
+                        }
+                        _ => {}
                     }
                 });
                 let observer = observer::Observer::new(

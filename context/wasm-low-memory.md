@@ -1,6 +1,6 @@
 # Adaptive WASM storage and reads
 
-Verified against code 2026-12-14.
+Verified against code 2026-12-18.
 
 ## Default behavior
 
@@ -436,6 +436,12 @@ retry. Reads and writes are synchronous. A workload that continually cycles
 through more active documents than fit can be substantially slower. Call
 `pool.close()` to discard the file and free the active handles. Save application
 data separately for durability.
+
+`TemporaryStorage` in `disk.cjs` indexes free blocks by size and by end offset.
+Removing a slot moves the last slot into it and updates the end index. Releasing
+the tail can then truncate across k adjacent free blocks in O(k) expected time.
+Reusing a block removes it from both indexes before writing. A failed write
+returns the block to both indexes.
 
 ## Regression checks
 

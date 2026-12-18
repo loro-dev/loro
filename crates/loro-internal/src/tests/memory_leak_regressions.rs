@@ -190,3 +190,27 @@ fn ephemeral_store_has_entries_tracks_tombstones_until_removed() {
     store.remove_outdated();
     assert!(!store.has_entries());
 }
+
+#[test]
+fn concurrent_detached_edges_cannot_close_a_cycle() {
+    for _ in 0..16 {
+        let a = MapHandler::new_detached();
+        let b = MapHandler::new_detached();
+        for i in 0..100 {
+            a.insert_container(&i.to_string(), MapHandler::new_detached())
+                .unwrap();
+            b.insert_container(&i.to_string(), MapHandler::new_detached())
+                .unwrap();
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let ab = scope.spawn(|| {
+                start.wait();
+                a.insert_container("b", b.clone()).is_ok()
+            });
+            start.wait();
+            let ba = b.insert_container("a", a.clone()).is_ok();
+            assert_ne!(ab.join().unwrap(), ba);
+        });
+    }
+}

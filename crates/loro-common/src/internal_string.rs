@@ -1,13 +1,11 @@
-use crate::FxHashSet;
+use crate::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
 use std::slice;
 use std::sync::LazyLock;
 use std::{
     fmt::Display,
     num::NonZeroU64,
     ops::Deref,
-    ptr::NonNull,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -99,7 +97,7 @@ impl InternalString {
                 // SAFETY: the chosen range is guaranteed to be valid str
                 std::str::from_utf8_unchecked(&src[..(len as usize)])
             },
-            InternalStringData::Dynamic(dynamic) => dynamic.as_str(),
+            InternalStringData::Dynamic(dynamic) => &dynamic.0,
         }
     }
 }
@@ -196,118 +194,49 @@ impl Deref for InternalString {
     }
 }
 
-struct InternedStr {
-    // Heap-allocated immutable `str` owned by this `InternedStr`.
-    // Freed in `Drop` only after its `WeakEntry` is removed from `STRING_SET`.
-    ptr: NonNull<str>,
-}
+// The key owns the immutable bytes, but only live strings own the wrapper.
+// This lets Arc serialize the final drop without a racy strong-count check.
+struct InternedStr(Arc<str>);
 
-// SAFETY: `ptr` points to an immutable heap-allocated `str` owned by `InternedStr`.
-unsafe impl Send for InternedStr {}
-unsafe impl Sync for InternedStr {}
-
-impl InternedStr {
-    #[inline]
-    fn as_str(&self) -> &str {
-        // SAFETY: `ptr` remains valid and immutable for the entire lifetime of `InternedStr`.
-        unsafe { self.ptr.as_ref() }
-    }
-}
+static STRING_SET: LazyLock<Mutex<FxHashMap<Arc<str>, Weak<InternedStr>>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 impl Drop for InternedStr {
     fn drop(&mut self) {
+        let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent lookup can replace our dead weak entry before we get the lock.
+        if set
+            .get(self.0.as_ref())
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
         {
-            let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = set.get(self.as_str()) {
-                if std::ptr::addr_eq(existing.ptr.as_ptr(), self.ptr.as_ptr()) {
-                    set.remove(self.as_str());
-                    if set.len() < set.capacity() / 2 && set.capacity() > 128 {
-                        set.shrink_to_fit();
-                    }
-                }
+            set.remove(self.0.as_ref());
+            if set.capacity() > 128 && set.len() < set.capacity() / 2 {
+                set.shrink_to_fit();
             }
         }
-        // SAFETY: `ptr` came from `Box::into_raw`, the `Arc` strong count is 0,
-        // and any matching entry in `STRING_SET` has been removed above.
-        unsafe {
-            drop(Box::from_raw(self.ptr.as_ptr()));
-        }
     }
 }
-
-struct WeakEntry {
-    ptr: NonNull<str>,
-    weak: Weak<InternedStr>,
-}
-
-// SAFETY: `WeakEntry` is only accessed while holding `STRING_SET`. Because
-// `InternedStr::drop` locks `STRING_SET` and removes its entry before freeing
-// `ptr`, every entry present in `STRING_SET` points to a valid immutable `str`.
-unsafe impl Send for WeakEntry {}
-unsafe impl Sync for WeakEntry {}
-
-impl WeakEntry {
-    #[inline]
-    fn as_str(&self) -> &str {
-        // SAFETY: see `Send`/`Sync` invariant above; callers hold `STRING_SET`.
-        unsafe { self.ptr.as_ref() }
-    }
-}
-
-impl std::hash::Hash for WeakEntry {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
-
-impl PartialEq for WeakEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for WeakEntry {}
-
-impl Borrow<str> for WeakEntry {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-static STRING_SET: LazyLock<Mutex<FxHashSet<WeakEntry>>> =
-    LazyLock::new(|| Mutex::new(FxHashSet::default()));
 
 fn get_or_init_internalized_string(s: &str) -> Arc<InternedStr> {
-    let mut set = STRING_SET.lock().unwrap();
-    if let Some(entry) = set.get(s) {
-        if let Some(arc) = entry.weak.upgrade() {
-            return arc;
-        }
-        // The last strong reference just dropped on another thread whose
-        // `InternedStr::drop` is waiting for `STRING_SET`. Replace the dead
-        // entry; the dying thread will see `existing.ptr != self.ptr` and skip
-        // removing our new entry.
-        set.remove(s);
+    let mut set = STRING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(live) = set.get(s).and_then(Weak::upgrade) {
+        return live;
     }
-
-    let boxed: Box<str> = Box::from(s);
-    // SAFETY: `Box::into_raw` is always non-null.
-    let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(boxed)) };
-    let ans = Arc::new(InternedStr { ptr });
-    let weak = Arc::downgrade(&ans);
-    set.insert(WeakEntry { ptr, weak });
-    ans
+    // Reuse the bytes if the previous wrapper is waiting to run its destructor.
+    let key = set
+        .get_key_value(s)
+        .map_or_else(|| Arc::from(s), |(key, _)| key.clone());
+    let value = Arc::new(InternedStr(key.clone()));
+    set.insert(key, Arc::downgrade(&value));
+    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn test_string_cache() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s1 = InternalString::from("hello");
         let s3 = InternalString::from("world");
 
@@ -319,7 +248,6 @@ mod tests {
     #[cfg(all(miri, target_pointer_width = "32"))]
     #[test]
     fn miri_dynamic_string_does_not_read_uninitialized_tag_bytes_on_32_bit() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s = InternalString::from("long enough to use the dynamic representation");
 
         assert_eq!(s.as_str(), "long enough to use the dynamic representation");
@@ -327,7 +255,6 @@ mod tests {
 
     #[test]
     fn test_long_string_cache() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let long_str1 = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.";
         let long_str2 = "A very long string that contains lots of repeated characters: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -354,26 +281,41 @@ mod tests {
 
     #[test]
     fn test_long_string_cache_drop() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = "test_long_string_cache_drop_".repeat(3);
         {
             let set = STRING_SET.lock().unwrap();
-            assert!(!set.contains(target.as_str()));
+            assert!(!set.contains_key(target.as_str()));
         }
         {
             let s1 = InternalString::from(target.as_str());
             let s2 = InternalString::from(target.as_str());
             assert!(std::ptr::eq(s1.as_str().as_ptr(), s2.as_str().as_ptr()));
             let set = STRING_SET.lock().unwrap();
-            assert!(set.contains(target.as_str()));
+            assert!(set.contains_key(target.as_str()));
         }
         let set = STRING_SET.lock().unwrap();
-        assert!(!set.contains(target.as_str()));
+        assert!(!set.contains_key(target.as_str()));
+    }
+
+    #[test]
+    fn concurrent_reintern_preserves_the_live_entry() {
+        let key = "concurrent_reintern_preserves_the_live_entry";
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        let first = get_or_init_internalized_string(key);
+                        let second = get_or_init_internalized_string(key);
+                        assert!(Arc::ptr_eq(&first, &second));
+                    }
+                });
+            }
+        });
+        assert!(!STRING_SET.lock().unwrap().contains_key(key));
     }
 
     #[test]
     fn concurrent_drop_does_not_leak_interned_strings() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prefix = "concurrent_drop_leak_check_";
         let n = 4000usize;
         let strings: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
@@ -400,7 +342,7 @@ mod tests {
             let set = STRING_SET.lock().unwrap();
             strings
                 .iter()
-                .filter(|s| set.contains(s.as_str()))
+                .filter(|s| set.contains_key(s.as_str()))
                 .collect()
         };
         assert!(

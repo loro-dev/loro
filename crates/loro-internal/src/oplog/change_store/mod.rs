@@ -1056,7 +1056,8 @@ impl ChangeStore {
             .into_iter()
             .map(|mut change| {
                 let mut ops = RleVec::new();
-                for op in change.ops.into_iter() {
+                for mut op in change.ops.into_iter() {
+                    op.detach_insert_payload();
                     let cid = arena
                         .idx_to_id(op.container)
                         .expect("snapshot op container must exist in temporary arena");

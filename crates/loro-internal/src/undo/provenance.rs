@@ -70,6 +70,23 @@ pub(crate) struct Provenance {
 }
 
 impl Provenance {
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.restored_from.capacity() * std::mem::size_of::<(IdLp, IdLp)>()
+    }
+
+    /// Older links to a plain local write cannot affect a remaining step:
+    /// neither op belongs to it and both end at this peer. Never sever a
+    /// chain leading to a collaborator, even through another local restore.
+    pub(super) fn expire_through(&mut self, lamport: Lamport) {
+        let old = std::mem::take(&mut self.restored_from);
+        for (&written, &source) in &old {
+            if written.lamport > lamport || written.peer != source.peer || old.contains_key(&source)
+            {
+                self.restored_from.insert(written, source);
+            }
+        }
+    }
+
     /// `written`, an op an undo/redo step just applied, restored the value
     /// `restored` had written. Only for a new op (the target's winner
     /// changed), which is what the transaction logs ([`Self::record_log`]).
@@ -138,6 +155,22 @@ impl Provenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiring_local_copies_preserves_transitive_remote_writers() {
+        let mut p = Provenance::default();
+        let remote = IdLp {
+            peer: 2,
+            lamport: 1,
+        };
+        let local = |lamport| IdLp { peer: 1, lamport };
+        p.record_restore(local(2), remote);
+        p.record_restore(local(3), local(2));
+        p.record_restore(local(5), local(4));
+        p.expire_through(5);
+        assert!(!p.is_own_effective_op(&step(1, 6, 7), local(3)));
+        assert!(!p.restored_from.contains_key(&local(5)));
+    }
 
     fn step(peer: PeerID, first: Lamport, last: Lamport) -> StepOps {
         StepOps { peer, first, last }
