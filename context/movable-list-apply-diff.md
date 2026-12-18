@@ -183,16 +183,27 @@ stacks are empty.
 
 For value and position provenance (`Provenance`, shared by `provenance` and
 `position_provenance`), plain local restores are not stored at all (they always
-end at this peer). Each recorded restore tracks its counter span, container,
-and whether a later in-place restore on the same single-winner target
-(Map key, MovableList `Set`/`Move`, Tree node move/revive — not Text style
-ranges, recreated elements/nodes, or cross-container copies) superseded it
-(`valid_until`). `Provenance::prune` compresses restore chains in place past
-intermediate ops that no remaining undo/redo step overlaps (preserving
-`step.contains` for live steps and original remote authors) and drops
-superseded entries once no live step overlaps `[written_start, valid_until)`.
-Untouched remote-restored targets (`valid_until == None`) stay intact across
-unrelated edits until both stacks empty.
+end at this peer). Each recorded restore tracks its counter span and target:
+- Single-winner in-place targets (Map key, MovableList element `Set`/`Move`,
+  Tree node move/revive — not recreated elements/nodes or cross-container
+  copies) are indexed by target key (`latest_single`). A later restore on the
+  same target (even when restoring a newer remote op or reverting to a local
+  value) or a remote Map import overwriting that key marks the prior restore op
+  superseded (`valid_until`).
+- Multi-character Text styles are indexed by `(container, style_key)`
+  (`active_text_styles`). After an undo/redo step writes style marks,
+  `Provenance::recheck_text_style_coverage` queries `RichtextState::style_op_coverage`
+  only for the touched `(container, style_key)` pairs: ops that still win on
+  any text character stay active (preserving partial-coverage remote authors),
+  while ops that now win on zero text characters are marked superseded (with
+  `require_no_older_step = expandable` when expandable anchors still exist in
+  the tree so older steps remain sound against concurrent remote inserts).
+- `Provenance::prune` compresses restore chains in place past intermediate ops
+  that no remaining undo/redo step overlaps (preserving `step.contains` for
+  live steps and original remote authors) and drops superseded entries once no
+  live step overlaps their expiry window. Untouched remote-restored targets
+  (`valid_until == None`) stay intact across unrelated edits until both stacks
+  empty.
 
 The byte budget includes these tables. Emptying both stacks by eviction
 or explicit clearing releases them and the last popped selection. A step

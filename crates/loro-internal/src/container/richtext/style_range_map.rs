@@ -1225,6 +1225,24 @@ impl StyleRangeMap {
         out
     }
 
+    /// Active entity range `[start, end + 1)` and expand flags for the style op
+    /// identified by `(key, op_id)`, if it is still active.
+    pub(super) fn active_style_span(
+        &self,
+        key: &StyleKey,
+        op_id: loro_common::IdLp,
+        tree: &impl EntityTree,
+    ) -> Option<(Range<usize>, crate::container::richtext::TextStyleInfoFlag)> {
+        let prio = StylePriority {
+            lamport: op_id.lamport,
+            peer: op_id.peer,
+        };
+        let active = self.active_by_key.get(key)?.get(&prio)?;
+        let start = self.active_start_pos(active, tree);
+        let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
+        Some((start..end, active.op.info))
+    }
+
     #[inline]
     pub(crate) fn has_style(&self) -> bool {
         self.active_count > 0

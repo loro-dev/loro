@@ -265,33 +265,88 @@ pub struct Transaction {
     restores: Option<Box<RestoreRecorder>>,
 }
 
+/// In-container target of a restoring op, paired with the op's `ContainerIdx`
+/// inside `Provenance` so later writes to the same target can supersede old
+/// restore records in O(1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreKey {
+    /// Single-winner Map key (including Tree node metadata keys).
+    MapKey(InternalString),
+    /// Single-winner MovableList element value or position (in-place).
+    MovableElem(loro_common::CompactIdLp),
+    /// Single-winner Tree node placement (in-place move or revive).
+    TreeNode(TreeID),
+    /// Multi-character Text style key.
+    TextStyle(InternalString),
+    /// Copied or recreated target (never supersedes an earlier op).
+    Copied,
+}
+
 /// One op whose value or position a restoring undo/redo op writes back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestoreTarget {
-    pub(crate) op: IdLp,
-    /// True when the emitted op writes to the same single-winner target in place
-    /// (Map key, MovableList element Set/Move, Tree node move/revive), so `op`
-    /// can never win on that target again once this op is causally present.
-    /// False for multi-target or copied targets (Text style ranges, recreated
-    /// MovableList elements, newly created Tree nodes).
-    pub(crate) supersedes: bool,
+    /// The earlier op whose value/position is restored, or `None` when the
+    /// write reverts to unset/no-style (still supersedes any prior restore on
+    /// the same target).
+    pub(crate) op: Option<IdLp>,
+    pub(crate) key: RestoreKey,
 }
 
 /// The earlier ops whose value and position the next op of an undo/redo step
 /// writes back (context/undo-log.md, "Provenance on restore"). One op can
 /// restore both: an insert into a movable list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Restores {
     pub(crate) value: Option<RestoreTarget>,
     pub(crate) position: Option<RestoreTarget>,
 }
 
 impl Restores {
-    pub(crate) fn value(op: Option<IdLp>) -> Self {
+    pub(crate) fn map_value(op: Option<IdLp>, key: InternalString) -> Self {
         Self {
-            value: op.map(|op| RestoreTarget {
+            value: Some(RestoreTarget {
                 op,
-                supersedes: true,
+                key: RestoreKey::MapKey(key),
+            }),
+            position: None,
+        }
+    }
+
+    pub(crate) fn movable_value(op: Option<IdLp>, elem: loro_common::CompactIdLp) -> Self {
+        Self {
+            value: Some(RestoreTarget {
+                op,
+                key: RestoreKey::MovableElem(elem),
+            }),
+            position: None,
+        }
+    }
+
+    pub(crate) fn movable_position(op: Option<IdLp>, elem: loro_common::CompactIdLp) -> Self {
+        Self {
+            value: None,
+            position: Some(RestoreTarget {
+                op,
+                key: RestoreKey::MovableElem(elem),
+            }),
+        }
+    }
+
+    pub(crate) fn tree_position(op: Option<IdLp>, node: TreeID) -> Self {
+        Self {
+            value: None,
+            position: Some(RestoreTarget {
+                op,
+                key: RestoreKey::TreeNode(node),
+            }),
+        }
+    }
+
+    pub(crate) fn text_style(op: Option<IdLp>, key: InternalString) -> Self {
+        Self {
+            value: Some(RestoreTarget {
+                op,
+                key: RestoreKey::TextStyle(key),
             }),
             position: None,
         }
@@ -300,20 +355,10 @@ impl Restores {
     pub(crate) fn copied_value(op: Option<IdLp>) -> Self {
         Self {
             value: op.map(|op| RestoreTarget {
-                op,
-                supersedes: false,
+                op: Some(op),
+                key: RestoreKey::Copied,
             }),
             position: None,
-        }
-    }
-
-    pub(crate) fn position(op: Option<IdLp>) -> Self {
-        Self {
-            value: None,
-            position: op.map(|op| RestoreTarget {
-                op,
-                supersedes: true,
-            }),
         }
     }
 
@@ -321,8 +366,8 @@ impl Restores {
         Self {
             value: None,
             position: op.map(|op| RestoreTarget {
-                op,
-                supersedes: false,
+                op: Some(op),
+                key: RestoreKey::Copied,
             }),
         }
     }
@@ -330,12 +375,12 @@ impl Restores {
     pub(crate) fn copied(value: IdLp, position: IdLp) -> Self {
         Self {
             value: Some(RestoreTarget {
-                op: value,
-                supersedes: false,
+                op: Some(value),
+                key: RestoreKey::Copied,
             }),
             position: Some(RestoreTarget {
-                op: position,
-                supersedes: false,
+                op: Some(position),
+                key: RestoreKey::Copied,
             }),
         }
     }
@@ -347,7 +392,7 @@ impl Restores {
 
 /// One op recorded by [`RestoreRecorder`] while an undo/redo step writes into
 /// this transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecordedRestore {
     pub(crate) written: IdLp,
     pub(crate) written_start: Counter,
@@ -898,13 +943,19 @@ impl Transaction {
     }
 
     /// What a move or creation of `node` restores in the recording step.
-    pub(crate) fn tree_restores(&self, node: TreeID, supersedes: bool) -> Option<Restores> {
-        let by = self.restores.as_ref()?.tree_placements.get(&node)?;
-        Some(if supersedes {
-            Restores::position(Some(*by))
-        } else {
-            Restores::copied_position(Some(*by))
-        })
+    /// `in_place_target` is `Some(target)` when the op moves or revives an
+    /// existing node in place, or `None` when creating a newly remapped copy.
+    pub(crate) fn tree_restores(
+        &self,
+        named: TreeID,
+        in_place_target: Option<TreeID>,
+    ) -> Option<Restores> {
+        let recorder = self.restores.as_ref()?;
+        let by = recorder.tree_placements.get(&named).copied();
+        match in_place_target {
+            Some(target) => Some(Restores::tree_position(by, target)),
+            None => by.map(|op| Restores::copied_position(Some(op))),
+        }
     }
 
     /// Announce what the next op restores, or with `None` that the write is

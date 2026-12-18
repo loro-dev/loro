@@ -1706,11 +1706,12 @@ impl Handler {
                         },
                         None => x.delete(&key),
                     };
-                    match (&doc, restored) {
-                        (Some(doc), Some(_)) => {
-                            doc.with_undo_restores(crate::txn::Restores::value(restored), write)?
-                        }
-                        _ => write()?,
+                    match &doc {
+                        Some(doc) => doc.with_undo_restores(
+                            crate::txn::Restores::map_value(restored, key.clone()),
+                            write,
+                        )?,
+                        None => write()?,
                     }
                 }
             }
@@ -1746,12 +1747,12 @@ impl Handler {
                 let undo_doc = revived_full_state.is_none().then(|| x.doc()).flatten();
                 fn placing<R>(
                     doc: &Option<LoroDoc>,
-                    node: TreeID,
-                    supersedes: bool,
+                    named: TreeID,
+                    in_place_target: Option<TreeID>,
                     write: impl FnOnce() -> LoroResult<R>,
                 ) -> LoroResult<R> {
                     match doc {
-                        Some(doc) => doc.with_undo_tree_restores(node, supersedes, write),
+                        Some(doc) => doc.with_undo_tree_restores(named, in_place_target, write),
                         None => write(),
                     }
                 }
@@ -1777,7 +1778,7 @@ impl Handler {
                             remap_tree_id(&mut target, container_remap);
                             if x.is_node_unexist(&target) {
                                 let new_target = x.__internal__next_tree_id();
-                                if placing(&undo_doc, named, false, || {
+                                if placing(&undo_doc, named, None, || {
                                     x.create_at_with_target_for_apply_diff(
                                         parent, position, new_target,
                                     )
@@ -1792,7 +1793,7 @@ impl Handler {
                                 // metadata and children (loro-dev/loro#1212).
                                 // A `Move` does not carry metadata, so only `Create` marks
                                 // the map as a full state (loro-dev/loro#1311).
-                                if placing(&undo_doc, named, true, || {
+                                if placing(&undo_doc, named, Some(target), || {
                                     x.revive_for_apply_diff(parent, position, target)
                                 })? && is_create
                                 {
@@ -1804,7 +1805,7 @@ impl Handler {
                                 // Target is already alive (e.g., a concurrent move kept a
                                 // deleted parent's child alive): move it back instead of
                                 // creating a new node.
-                                placing(&undo_doc, named, true, || {
+                                placing(&undo_doc, named, Some(target), || {
                                     x.move_at_with_target_for_apply_diff(parent, position, target)
                                 })?;
                                 // A `Create` carries full metadata; align rather than append

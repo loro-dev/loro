@@ -2135,11 +2135,17 @@ impl LoroDoc {
             }
         }
         container_remap.extend(followed);
-        crate::undo::provenance::Provenance::record_log(
+        let touched_text_styles = crate::undo::provenance::Provenance::record_log(
             &mut element_remap.provenance,
             &mut element_remap.position_provenance,
             restored,
         );
+        if !touched_text_styles.is_empty() {
+            let mut state = self.state.lock();
+            element_remap
+                .provenance
+                .recheck_text_style_coverage(&mut state, &touched_text_styles);
+        }
         if let Some(mut event_a) = last_event_a {
             // The stacks' recorded changes are rebased over the step on the
             // containers it wrote.
@@ -2432,8 +2438,8 @@ impl LoroDoc {
     /// restores (`Transaction::record_restores`).
     pub(crate) fn with_undo_tree_restores<R>(
         &self,
-        node: loro_common::TreeID,
-        supersedes: bool,
+        named: loro_common::TreeID,
+        in_place_target: Option<loro_common::TreeID>,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
         if !self.may_record_undo_restores() {
@@ -2443,7 +2449,7 @@ impl LoroDoc {
             .txn
             .lock()
             .as_ref()
-            .and_then(|txn| txn.tree_restores(node, supersedes));
+            .and_then(|txn| txn.tree_restores(named, in_place_target));
         match restores {
             Some(restores) => self.with_undo_restores(restores, write),
             None => write(),

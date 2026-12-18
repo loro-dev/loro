@@ -52,6 +52,19 @@ pub(crate) struct UndoStyleOverrides {
     pub(crate) marks: Vec<StyleMark>,
 }
 
+/// Whether a style op still wins on any text character in [`RichtextState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StyleOpCoverage {
+    /// The style op is no longer active in `StyleRangeMap` at all.
+    Absent,
+    /// The style op is still active, but currently wins on zero text characters.
+    /// `expandable` is true when its start or end anchor can absorb future
+    /// concurrent inserts.
+    Covered { expandable: bool },
+    /// The style op currently wins on at least one text character.
+    Winning,
+}
+
 /// Set `key` to `value` on `start..end` (event positions; `Null` unmarks).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StyleMark {
@@ -2554,6 +2567,49 @@ impl RichtextState {
             );
         }
         ans
+    }
+
+    /// Check whether `op_id` still wins for `key` on any text character.
+    pub(crate) fn style_op_coverage(
+        &self,
+        key: &StyleKey,
+        op_id: loro_common::IdLp,
+    ) -> StyleOpCoverage {
+        let Some(style_ranges) = self.style_ranges.as_deref() else {
+            return StyleOpCoverage::Absent;
+        };
+        let Some((span, info)) = style_ranges.active_style_span(key, op_id, &self.tree) else {
+            return StyleOpCoverage::Absent;
+        };
+        let len = self.len_entity();
+        let start = span.start.min(len);
+        let end = span.end.min(len);
+        let mut winning = false;
+        if start < end {
+            style_ranges.walk_forward_from(start, |range, styles| {
+                if range.start >= end {
+                    return false;
+                }
+                let r_start = range.start.max(start);
+                let r_end = range.end.min(end);
+                if r_start < r_end
+                    && styles.get(key).is_some_and(|v| v.winner().idlp() == op_id)
+                    && self.entity_index_to_event_index(r_start)
+                        < self.entity_index_to_event_index(r_end)
+                {
+                    winning = true;
+                    return false;
+                }
+                true
+            });
+        }
+        if winning {
+            StyleOpCoverage::Winning
+        } else {
+            StyleOpCoverage::Covered {
+                expandable: info.expand_before() || info.expand_after(),
+            }
+        }
     }
 
     #[inline]

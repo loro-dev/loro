@@ -2456,6 +2456,25 @@ impl UndoManagerInner {
         self.in_sync_with = Some(to);
     }
 
+    fn supersede_provenance_from_remote_diff(&mut self, diff: &DocDiff) {
+        if self.paused || self.remap_bytes == 0 {
+            return;
+        }
+        let mut er = self.element_remap.lock();
+        if !er.provenance.has_single_targets() {
+            return;
+        }
+        let next_counter = self.next_counter;
+        for e in diff.changes_for_undo() {
+            if let Diff::Map(map) = &e.diff {
+                for (key, value) in &map.updated {
+                    er.provenance
+                        .supersede_map_key_by_remote(e.idx, key, value.idlp, next_counter);
+                }
+            }
+        }
+    }
+
     fn compose_remote_event(
         &mut self,
         diff: &DocDiff,
@@ -2814,6 +2833,7 @@ impl UndoManager {
                         let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
 
                         inner.compose_remote_event(event.event_meta, &remap);
+                        inner.supersede_provenance_from_remote_diff(event.event_meta);
 
                         // If the import is not disjoint, we end the active group
                         // all subsequent changes will be new undo items
@@ -4617,6 +4637,281 @@ mod recorded_inverse_tests {
             }
             assert!(pos_at_300 > 0 && pos_at_300 <= 512);
             assert_eq!(pos_at_50, pos_at_300);
+        }
+    }
+
+    #[test]
+    fn collaborative_repeated_new_remote_map_updates_keep_provenance_bounded() {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+
+        // Scenario 1: new remote update on the same Map key every round.
+        for budget in [None, Some(4096usize)] {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            if let Some(limit) = budget {
+                undo.set_max_undo_bytes(limit);
+            }
+
+            let mut bytes_at_1 = 0;
+            let mut bytes_at_10 = 0;
+            let mut bytes_at_100 = 0;
+            let mut bytes_at_500 = 0;
+            for i in 1..=500i64 {
+                sync_to(&doc, &src);
+                src.get_map("m").insert("x", -i).unwrap();
+                src.commit_then_renew();
+                sync_to(&src, &doc);
+                let map = doc.get_map("m");
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap(), "undo failed at round {i}");
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(-i));
+                assert!(
+                    undo.can_redo(),
+                    "lost redo at round {i} (budget={budget:?}, used={}, prov={})",
+                    undo.used_bytes(),
+                    undo.element_remap.lock().provenance.estimated_bytes()
+                );
+                let prov = undo.element_remap.lock().provenance.estimated_bytes();
+                match i {
+                    1 => bytes_at_1 = prov,
+                    10 => bytes_at_10 = prov,
+                    100 => bytes_at_100 = prov,
+                    500 => bytes_at_500 = prov,
+                    _ => {}
+                }
+            }
+
+            assert!(
+                bytes_at_500 > 0 && bytes_at_500 <= 512,
+                "expected bounded non-zero remote provenance, got {bytes_at_500} B"
+            );
+            assert_eq!(bytes_at_1, bytes_at_10);
+            assert_eq!(bytes_at_10, bytes_at_100);
+            assert_eq!(bytes_at_100, bytes_at_500);
+            if let Some(limit) = budget {
+                assert!(undo.used_bytes() <= limit);
+            } else {
+                assert!(undo.used_bytes() < 4096);
+            }
+            assert!(undo.redo().unwrap());
+            assert_eq!(doc.get_map("m").get("x").unwrap(), LoroValue::I64(500));
+            assert!(undo.undo().unwrap());
+            assert_eq!(doc.get_map("m").get("x").unwrap(), LoroValue::I64(-500));
+        }
+
+        // Cross-key preservation: untouched remote-restored key "y" keeps its
+        // remote writer across repeated new remote updates on key "x", and
+        // remote overwrites of abandoned keys are reclaimed too.
+        {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_map("m").insert("y", 10).unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            sync_to(&src, &doc);
+
+            let map = doc.get_map("m");
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(10);
+
+            // Older local step S_old on "y".
+            map.insert("y", 11).unwrap();
+            doc.commit_then_renew();
+
+            // Remote overwrites "y" = 20; local edits "y" = 21 then undoes ->
+            // "y" = 20 is written by local restore op whose provenance must stay peer 2.
+            sync_to(&doc, &src);
+            src.get_map("m").insert("y", 20).unwrap();
+            src.commit_then_renew();
+            sync_to(&src, &doc);
+            map.insert("y", 21).unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+            assert_eq!(map.get("y").unwrap(), LoroValue::I64(20));
+
+            // Now run 100 rounds of new remote updates on "x" while S_old stays live.
+            for i in 1..=100i64 {
+                sync_to(&doc, &src);
+                src.get_map("m").insert("x", -i).unwrap();
+                src.commit_then_renew();
+                sync_to(&src, &doc);
+                map.insert("x", i).unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+                assert_eq!(map.get("x").unwrap(), LoroValue::I64(-i));
+            }
+            assert!(undo.element_remap.lock().provenance.estimated_bytes() <= 1024);
+
+            // Undoing S_old must NOT overwrite "y" = 20.
+            let _ = undo.undo().unwrap();
+            assert_eq!(
+                map.get("y").unwrap(),
+                LoroValue::I64(20),
+                "cross-key remote provenance lost after remote overwrites on another key"
+            );
+        }
+    }
+
+    #[test]
+    fn collaborative_repeated_text_style_restore_stays_bounded_and_preserves_partial_coverage() {
+        fn sync_to(a: &LoroDoc, b: &LoroDoc) {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+        }
+        fn single_bold(doc: &LoroDoc) -> Option<bool> {
+            let spans = doc.get_text("t").get_richtext_value();
+            let list = spans.as_list()?;
+            assert_eq!(list.len(), 1);
+            let attrs = list[0].as_map()?.get("attributes")?.as_map()?;
+            attrs.get("bold").and_then(|v| v.as_bool().copied())
+        }
+
+        // Scenario 2: single character repeatedly restoring collaborator's style.
+        for budget in [None, Some(4096usize)] {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_text("t").insert_unicode(0, "a").unwrap();
+            src.get_text("t")
+                .mark(0, 1, "bold", true.into(), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            sync_to(&src, &doc);
+
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(1);
+            if let Some(limit) = budget {
+                undo.set_max_undo_bytes(limit);
+            }
+
+            let mut bytes_at_1 = 0;
+            let mut bytes_at_10 = 0;
+            let mut bytes_at_100 = 0;
+            let mut bytes_at_500 = 0;
+            for i in 1..=500 {
+                doc.get_text("t")
+                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap(), "text style undo failed at round {i}");
+                assert!(
+                    undo.can_redo(),
+                    "text style lost redo at round {i} (budget={budget:?}, used={}, prov={})",
+                    undo.used_bytes(),
+                    undo.element_remap.lock().provenance.estimated_bytes()
+                );
+                let prov = undo.element_remap.lock().provenance.estimated_bytes();
+                match i {
+                    1 => bytes_at_1 = prov,
+                    10 => bytes_at_10 = prov,
+                    100 => bytes_at_100 = prov,
+                    500 => bytes_at_500 = prov,
+                    _ => {}
+                }
+            }
+
+            assert!(
+                bytes_at_500 > 0 && bytes_at_500 <= 512,
+                "expected bounded non-zero text style provenance, got {bytes_at_500} B"
+            );
+            assert_eq!(bytes_at_1, bytes_at_10);
+            assert_eq!(bytes_at_10, bytes_at_100);
+            assert_eq!(bytes_at_100, bytes_at_500);
+            if let Some(limit) = budget {
+                assert!(undo.used_bytes() <= limit);
+            } else {
+                assert!(undo.used_bytes() < 4096);
+            }
+
+            // Verify style state and redo/undo round-trip after 500 rounds.
+            assert_eq!(single_bold(&doc), Some(true));
+            assert!(undo.redo().unwrap());
+            assert_eq!(single_bold(&doc), Some(false));
+            assert!(undo.undo().unwrap());
+            assert_eq!(single_bold(&doc), Some(true));
+        }
+
+        // Partial-coverage counterexample: restoring only "a" (0..1) of a
+        // remote-restored "ab" (0..2) bold mark must NOT supersede the "ab"
+        // restore op, so "b" (1..2) keeps its remote collaborator provenance.
+        {
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(2).unwrap();
+            src.get_text("t").insert_unicode(0, "ab").unwrap();
+            src.get_text("t")
+                .mark(0, 2, "bold", true.into(), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(1).unwrap();
+            sync_to(&src, &doc);
+
+            let undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+            undo.set_max_undo_steps(10);
+
+            // Step S_old on undo_stack: local marks "ab" bold=false.
+            doc.get_text("t")
+                .mark(0, 2, "bold", false.into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+
+            // Remote overwrites "ab" bold=true (higher lamport than S_old).
+            sync_to(&doc, &src);
+            src.get_text("t")
+                .mark(0, 2, "bold", true.into(), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+            sync_to(&src, &doc);
+
+            // Local marks "ab" bold=false and undoes -> v1 restores remote bold=true on "ab".
+            doc.get_text("t")
+                .mark(0, 2, "bold", false.into(), PosType::Unicode)
+                .unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+
+            // Now partially overwrite ONLY "a" (0..1) and undo 10 times; "b" (1..2)
+            // still has v1 as its winning op.
+            for _ in 0..10 {
+                doc.get_text("t")
+                    .mark(0, 1, "bold", false.into(), PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+                assert!(undo.undo().unwrap());
+            }
+
+            // Undoing S_old must leave BOTH "a" and "b" with bold=true (peer 2's
+            // provenance on "b" was preserved despite partial coverage on "a").
+            let _ = undo.undo().unwrap();
+            let spans = doc.get_text("t").get_richtext_value();
+            let list = spans.as_list().unwrap();
+            for item in list.iter() {
+                let map = item.as_map().unwrap();
+                let attrs = map.get("attributes").unwrap().as_map().unwrap();
+                assert_eq!(
+                    attrs.get("bold"),
+                    Some(&LoroValue::Bool(true)),
+                    "partial coverage dropped remote provenance on uncovered range: {spans:?}"
+                );
+            }
         }
     }
 }

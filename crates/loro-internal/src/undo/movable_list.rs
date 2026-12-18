@@ -1907,29 +1907,50 @@ impl Plan {
                         let old_id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
                         remapped.insert(list_cid.clone(), old_id, new_id);
                     } else {
-                        let from = index(id, remapped, containers)?.ok_or_else(missing)?;
-                        txn.with_restores(Restores::position(Some(position)), |txn| {
-                            list.move_with_txn(txn, from, gap - usize::from(from < gap))
-                        })?;
+                        let resolved_id =
+                            remapped.resolve_in(&doc, &step, &list_cid, containers, id);
+                        let from = list
+                            .with_state(|s| {
+                                Ok(live_index_of_elem(
+                                    s.as_movable_list_state().unwrap(),
+                                    resolved_id,
+                                ))
+                            })?
+                            .ok_or_else(missing)?;
+                        txn.with_restores(
+                            Restores::movable_position(Some(position), resolved_id),
+                            |txn| list.move_with_txn(txn, from, gap - usize::from(from < gap)),
+                        )?;
                     }
                 }
                 Edit::Set(id, value, restored) => {
-                    let index = index(id, remapped, containers)?.ok_or_else(missing)?;
+                    let resolved_id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
+                    let index = list
+                        .with_state(|s| {
+                            Ok(live_index_of_elem(
+                                s.as_movable_list_state().unwrap(),
+                                resolved_id,
+                            ))
+                        })?
+                        .ok_or_else(missing)?;
                     let value = remap_value(&value, containers);
-                    txn.with_restores(Restores::value(Some(restored)), |txn| match value {
-                        LoroValue::Container(cid) => {
-                            if list.get(index) != Some(LoroValue::Container(cid.clone())) {
-                                let child = list.set_container_with_txn(
-                                    txn,
-                                    index,
-                                    Handler::new_unattached(cid.container_type())?,
-                                )?;
-                                containers.insert(cid, child.id());
+                    txn.with_restores(
+                        Restores::movable_value(Some(restored), resolved_id),
+                        |txn| match value {
+                            LoroValue::Container(cid) => {
+                                if list.get(index) != Some(LoroValue::Container(cid.clone())) {
+                                    let child = list.set_container_with_txn(
+                                        txn,
+                                        index,
+                                        Handler::new_unattached(cid.container_type())?,
+                                    )?;
+                                    containers.insert(cid, child.id());
+                                }
+                                Ok(())
                             }
-                            Ok(())
-                        }
-                        value => list.set_with_txn(txn, index, value),
-                    })?;
+                            value => list.set_with_txn(txn, index, value),
+                        },
+                    )?;
                 }
             }
         }
