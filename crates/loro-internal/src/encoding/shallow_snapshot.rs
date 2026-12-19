@@ -173,8 +173,17 @@ fn resolve_shallow_start(
     frontiers: &Frontiers,
     retained_to: &Frontiers,
     context: &str,
+    allow_multi_head_clamp: bool,
 ) -> Result<(Frontiers, VersionVector, VersionVector), LoroEncodeError> {
-    let start_from = calc_shallow_doc_start(oplog, frontiers, retained_to)?;
+    let start_from = calc_shallow_doc_start(oplog, frontiers, retained_to, allow_multi_head_clamp)?;
+    resolve_shallow_start_vvs(oplog, start_from, context)
+}
+
+fn resolve_shallow_start_vvs(
+    oplog: &crate::OpLog,
+    start_from: Frontiers,
+    context: &str,
+) -> Result<(Frontiers, VersionVector, VersionVector), LoroEncodeError> {
     // `root_vv` is the version of the state at the shallow root; `start_vv`
     // additionally excludes the frontier ops themselves because the retained
     // history must include them.
@@ -262,18 +271,25 @@ pub(crate) fn export_shallow_snapshot_inner(
     cached_root: CachedShallowRoot,
 ) -> Result<(Snapshot, Frontiers), LoroEncodeError> {
     let oplog = doc.oplog().lock();
+    // Only in-process `LoroDoc::fork()` (`CachedShallowRoot::Verbatim`) may
+    // retain an already-imported multi-head shallow root; all external exports
+    // must remain single-head or empty in Phase 1.
+    let allow_multi_head_clamp = cached_root == CachedShallowRoot::Verbatim;
     let (start_from, root_vv, start_vv) = resolve_shallow_start(
         &oplog,
         start_from,
         oplog.frontiers(),
         "export_shallow_snapshot",
+        allow_multi_head_clamp,
     )?;
 
     #[cfg(debug_assertions)]
     {
         use crate::dag::Dag;
-        if !start_from.is_empty() {
-            assert!(start_from.len() == 1);
+        if !allow_multi_head_clamp {
+            assert!(start_from.len() <= 1);
+        }
+        if start_from.len() == 1 {
             let id = start_from.as_single().unwrap();
             let node = oplog.dag.try_get(id)?.unwrap();
             if id.counter == node.cnt {
@@ -285,6 +301,10 @@ pub(crate) fn export_shallow_snapshot_inner(
                     .try_frontiers_to_vv(&Frontiers::from(id.inc(-1)))?
                     .unwrap();
                 assert_eq!(vv, start_vv);
+            }
+        } else if start_from.len() > 1 {
+            for id in start_from.iter() {
+                assert_eq!(start_vv.get(&id.peer).copied().unwrap_or(0), id.counter);
             }
         }
     }
@@ -714,12 +734,31 @@ pub(crate) fn export_state_only_snapshot_inner(
     doc: &LoroDoc,
     target_frontiers: &Frontiers,
 ) -> Result<(Snapshot, Frontiers), LoroEncodeError> {
+    export_state_only_snapshot_with_clamp(doc, target_frontiers, false)
+}
+
+/// Internal in-process state-only snapshot at the document's existing shallow
+/// root, used only by `LoroDoc::check_state_diff_calc_consistency_slow` (never
+/// serialized to external bytes).
+pub(crate) fn export_state_only_snapshot_at_shallow_root_for_check(
+    doc: &LoroDoc,
+    shallow_root: &Frontiers,
+) -> Result<Snapshot, LoroEncodeError> {
+    export_state_only_snapshot_with_clamp(doc, shallow_root, true).map(|(s, _)| s)
+}
+
+fn export_state_only_snapshot_with_clamp(
+    doc: &LoroDoc,
+    target_frontiers: &Frontiers,
+    allow_multi_head_clamp: bool,
+) -> Result<(Snapshot, Frontiers), LoroEncodeError> {
     let oplog = doc.oplog().lock();
     let (start_from, root_vv, start_vv) = resolve_shallow_start(
         &oplog,
         target_frontiers,
         target_frontiers,
         "export_state_only_snapshot",
+        allow_multi_head_clamp,
     )?;
 
     let to_vv = frontiers_to_vv_for_export(&oplog, target_frontiers, "export_state_only_snapshot")?;
@@ -799,9 +838,10 @@ fn calc_shallow_doc_start(
     oplog: &crate::OpLog,
     frontiers: &Frontiers,
     retained_to: &Frontiers,
+    allow_multi_head_clamp: bool,
 ) -> Result<Frontiers, LoroEncodeError> {
     if frontiers.is_empty() {
-        return clamp_to_shallow_root(oplog, Frontiers::default());
+        return clamp_to_shallow_root(oplog, Frontiers::default(), allow_multi_head_clamp);
     }
 
     // Single-head or empty: the empty version is the answer when no critical
@@ -810,6 +850,11 @@ fn calc_shallow_doc_start(
         .dag()
         .try_latest_single_head_critical_version(frontiers, retained_to)?;
 
+    let ans = advance_style_start_root(oplog, root);
+    clamp_to_shallow_root(oplog, ans, allow_multi_head_clamp)
+}
+
+fn advance_style_start_root(oplog: &crate::OpLog, root: Frontiers) -> Frontiers {
     let mut ans = Frontiers::new();
     for id in root.iter() {
         let mut processed = false;
@@ -833,27 +878,164 @@ fn calc_shallow_doc_start(
             ans.push(id);
         }
     }
-
-    clamp_to_shallow_root(oplog, ans)
+    ans
 }
 
 fn clamp_to_shallow_root(
     oplog: &crate::OpLog,
     frontiers: Frontiers,
+    allow_multi_head_clamp: bool,
 ) -> Result<Frontiers, LoroEncodeError> {
     if oplog.shallow_since_vv().is_empty() {
         return Ok(frontiers);
     }
 
-    let Some(vv) = oplog.dag().try_frontiers_to_vv(&frontiers)? else {
-        return Ok(oplog.shallow_since_frontiers().clone());
-    };
+    let shallow_root_vv = oplog
+        .dag()
+        .try_frontiers_to_vv(oplog.shallow_since_frontiers())?
+        .unwrap_or_else(|| oplog.shallow_since_vv().to_vv());
 
-    if vv.includes_vv(&oplog.shallow_since_vv().to_vv()) {
-        Ok(frontiers)
-    } else {
-        Ok(oplog.shallow_since_frontiers().clone())
+    if let Some(vv) = oplog.dag().try_frontiers_to_vv(&frontiers)? {
+        if vv.includes_vv(&shallow_root_vv) {
+            return Ok(frontiers);
+        }
     }
+
+    if oplog.shallow_since_frontiers().len() > 1 && !allow_multi_head_clamp {
+        return Err(LoroEncodeError::from(LoroError::NotImplemented(
+            "exporting shallow snapshot with multi-head root",
+        )));
+    }
+    Ok(oplog.shallow_since_frontiers().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn calc_multi_head_shallow_doc_start_for_test(
+    oplog: &crate::OpLog,
+    frontiers: &Frontiers,
+    retained_to: &Frontiers,
+) -> Result<Frontiers, LoroEncodeError> {
+    if frontiers.is_empty() {
+        return clamp_to_shallow_root(oplog, Frontiers::default(), true);
+    }
+
+    let from_vv = frontiers_to_vv_for_export(oplog, frontiers, "multi_head_shallow_test")?;
+    let to_vv = frontiers_to_vv_for_export(oplog, retained_to, "multi_head_shallow_test")?;
+    let mut merged_vv = from_vv.clone();
+    merged_vv.merge(&to_vv);
+
+    match oplog
+        .try_latest_critical_version_below_meet(&from_vv, &to_vv, &merged_vv)
+        .map_err(LoroEncodeError::from)?
+    {
+        crate::oplog::CriticalVersionSearch::Found(v) => {
+            let f = oplog
+                .dag()
+                .try_vv_to_frontiers(&v)
+                .map_err(LoroEncodeError::from)?;
+            if oplog
+                .dag()
+                .try_frontiers_to_vv(&f)
+                .map_err(LoroEncodeError::from)?
+                .as_ref()
+                == Some(&v)
+            {
+                let ans = if f.len() == 1 {
+                    advance_style_start_root(oplog, f)
+                } else {
+                    f
+                };
+                clamp_to_shallow_root(oplog, ans, true)
+            } else {
+                calc_shallow_doc_start(oplog, frontiers, retained_to, true)
+            }
+        }
+        crate::oplog::CriticalVersionSearch::NoneBelowMeet => {
+            clamp_to_shallow_root(oplog, Frontiers::default(), true)
+        }
+        crate::oplog::CriticalVersionSearch::Unknown => {
+            calc_shallow_doc_start(oplog, frontiers, retained_to, true)
+        }
+    }
+}
+
+/// Test-only helper that selects a multi-head critical version root via
+/// `OpLog::try_latest_critical_version_below_meet` and encodes a real
+/// `FastSnapshot` wire blob. Never compiled into non-test builds.
+#[cfg(test)]
+pub(crate) fn export_multi_head_shallow_snapshot_for_test(
+    doc: &LoroDoc,
+    start_from: &Frontiers,
+    force_overlay: Option<bool>,
+) -> Result<(Vec<u8>, Frontiers), LoroEncodeError> {
+    doc.with_barrier(|| {
+        super::check_target_version_reachable(doc, start_from)?;
+        let oplog = doc.oplog().lock();
+        let start_from =
+            calc_multi_head_shallow_doc_start_for_test(&oplog, start_from, oplog.frontiers())?;
+        let (start_from, root_vv, start_vv) =
+            resolve_shallow_start_vvs(&oplog, start_from, "multi_head_shallow_test")?;
+        let latest_frontiers = oplog.frontiers().clone();
+        let state_frontiers = doc.state_frontiers();
+        let is_attached = !doc.is_detached();
+        let oplog_bytes = oplog.export_change_store_from(&start_vv, &start_from);
+        let ops_num: usize = oplog.vv().sub_iter(&start_vv).map(|x| x.atom_len()).sum();
+        let include_overlay =
+            force_overlay.unwrap_or(ops_num > MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE);
+        drop(oplog);
+
+        let result = export_shallow_by_checkout(
+            doc,
+            oplog_bytes,
+            &start_from,
+            &latest_frontiers,
+            &root_vv,
+            include_overlay,
+        );
+        let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+        let snapshot = result?;
+        restore_result?;
+        let bytes = super::encode_snapshot_envelope(&snapshot)?;
+        Ok((bytes, start_from))
+    })
+}
+
+/// Test-only helper that encodes a real `FastSnapshot` state-only blob using
+/// a multi-head critical version root. Never compiled into non-test builds.
+#[cfg(test)]
+pub(crate) fn export_multi_head_state_only_snapshot_for_test(
+    doc: &LoroDoc,
+    target_frontiers: &Frontiers,
+) -> Result<(Vec<u8>, Frontiers), LoroEncodeError> {
+    doc.with_barrier(|| {
+        super::check_target_version_reachable(doc, target_frontiers)?;
+        let oplog = doc.oplog().lock();
+        let start_from =
+            calc_multi_head_shallow_doc_start_for_test(&oplog, target_frontiers, target_frontiers)?;
+        let (start_from, root_vv, start_vv) =
+            resolve_shallow_start_vvs(&oplog, start_from, "multi_head_state_only_test")?;
+        let to_vv =
+            frontiers_to_vv_for_export(&oplog, target_frontiers, "multi_head_state_only_test")?;
+        let oplog_bytes =
+            oplog.export_change_store_in_range(&start_vv, &start_from, &to_vv, target_frontiers);
+        let state_frontiers = doc.state_frontiers();
+        let is_attached = !doc.is_detached();
+        drop(oplog);
+
+        let result = export_shallow_by_checkout(
+            doc,
+            oplog_bytes,
+            &start_from,
+            target_frontiers,
+            &root_vv,
+            true,
+        );
+        let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+        let snapshot = result?;
+        restore_result?;
+        let bytes = super::encode_snapshot_envelope(&snapshot)?;
+        Ok((bytes, start_from))
+    })
 }
 
 /// Retains container state required by the exported version.

@@ -19,6 +19,11 @@ schema, and validation entry points.
   validation, top-level dispatch, and `decode_import_blob_meta`.
 - `fast_snapshot.rs`: current `FastSnapshot` and `FastUpdates` body layouts.
 - `shallow_snapshot.rs`: `ShallowSnapshot`, `StateOnly`, and `SnapshotAt`.
+  Phase 1 supports importing multi-head critical-version shallow snapshots while
+  keeping all formal exports single-head or empty (re-exporting an imported
+  multi-head shallow doc without a single-head critical root at/above it returns
+  `Err`; in-process `fork()` copies the cached root verbatim). Multi-head root
+  selection/encoding is `#[cfg(test)]`-only.
   Shallow exports null dead rich-text style values before the state KV is
   exported; read
   [../../../../context/shallow-snapshot-style-redaction.md](../../../../context/shallow-snapshot-style-redaction.md)

@@ -44,8 +44,9 @@ pub struct AppDag {
     vv: VersionVector,
     /// The earliest known frontiers
     shallow_since_frontiers: Frontiers,
-    /// The deps of the shallow frontiers
-    shallow_root_frontiers_deps: Frontiers,
+    /// The deps of the shallow frontier when it is single-head; `None` for non-shallow
+    /// or multi-head shallow roots (where each head may have distinct deps).
+    shallow_root_frontiers_deps: Option<Frontiers>,
     /// The vv of shallow_frontiers_deps
     shallow_since_vv: ImVersionVector,
     /// Ops included in the version vector but not parsed yet
@@ -76,7 +77,7 @@ pub(crate) struct AppDagRollback {
     vv: Arc<VersionVector>,
     unparsed_vv: VersionVector,
     shallow_since_frontiers: Frontiers,
-    shallow_root_frontiers_deps: Frontiers,
+    shallow_root_frontiers_deps: Option<Frontiers>,
     shallow_since_vv: ImVersionVector,
     pending_txn_node: Option<AppDagNode>,
     head_next_lamport: u64,
@@ -145,7 +146,7 @@ impl AppDag {
             unparsed_vv: Mutex::new(VersionVector::default()),
             unhandled_dep_points: Mutex::new(OrderedSet::new()),
             shallow_since_frontiers: Default::default(),
-            shallow_root_frontiers_deps: Default::default(),
+            shallow_root_frontiers_deps: None,
             shallow_since_vv: Default::default(),
             pending_txn_node: None,
             head_next_lamport: AtomicU64::new(0),
@@ -188,7 +189,11 @@ impl AppDag {
             .frontiers
             .len()
             .saturating_add(self.shallow_since_frontiers.len())
-            .saturating_add(self.shallow_root_frontiers_deps.len())
+            .saturating_add(
+                self.shallow_root_frontiers_deps
+                    .as_ref()
+                    .map_or(0, |f| f.len()),
+            )
             .saturating_mul(std::mem::size_of::<ID>());
         node_bytes
             .saturating_add(vv_bytes)
@@ -754,13 +759,55 @@ impl AppDag {
         );
         self.pre_txn_head_summary = None;
         if let Some((vv, f)) = v.start_version {
-            if !f.is_empty() {
-                assert!(f.len() == 1);
-                let id = f.as_single().unwrap();
-                let node = self.try_get(id)?.unwrap();
-                assert!(node.cnt == id.counter);
-                self.shallow_root_frontiers_deps = node.deps.clone();
+            if f.is_empty() {
+                if vv.values().any(|&c| c > 0) {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+                self.shallow_root_frontiers_deps = None;
+                self.shallow_since_frontiers = f;
+                self.shallow_since_vv = ImVersionVector::from_vv(&vv);
+                return Ok(());
             }
+
+            let is_multi_head = f.len() > 1;
+            let mut single_root_deps = None;
+            let mut any_root_has_deps = false;
+            for id in f.iter() {
+                if id.counter < 0 {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+                let start_cnt = vv.get(&id.peer).copied().unwrap_or(0);
+                if start_cnt != id.counter {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+                let Some(node) = self.try_get(id)? else {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                };
+                if node.cnt != id.counter {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+                // For a multi-head root, if a root head shares a DAG node with
+                // `id.inc(1)`, that subsequent op only depends on `id` and is
+                // concurrent with the other heads — violating criticality.
+                if is_multi_head && node.len > 1 {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+                if !node.deps.is_empty() {
+                    any_root_has_deps = true;
+                    for dep in node.deps.iter() {
+                        if dep.counter < 0 || !vv.includes_id(dep) {
+                            return Err(LoroError::DecodeDataCorruptionError);
+                        }
+                    }
+                }
+                if !is_multi_head {
+                    single_root_deps = Some(node.deps.clone());
+                }
+            }
+            if !any_root_has_deps && vv.values().any(|&c| c > 0) {
+                return Err(LoroError::DecodeDataCorruptionError);
+            }
+            self.shallow_root_frontiers_deps = single_root_deps;
             self.shallow_since_frontiers = f;
             self.shallow_since_vv = ImVersionVector::from_vv(&vv);
         }
@@ -936,10 +983,26 @@ impl AppDag {
             return Ok(true);
         }
 
-        let shallow_vv = VersionVector::from_im_vv(&self.shallow_since_vv);
+        // A non-empty strict subset of the shallow root heads cannot cover the
+        // remaining heads (and for multi-head trimmed roots its partial VV is
+        // unavailable from `try_frontiers_to_vv`). Mixed frontiers that also
+        // include a post-root op (e.g. `{R, T}` or `{A, T}`) or an unknown
+        // future dep fall through to causal coverage below.
+        if deps.len() < self.shallow_since_frontiers.len()
+            && deps
+                .iter()
+                .all(|id| self.shallow_since_frontiers.contains(&id))
+        {
+            return Ok(true);
+        }
+
+        let mut required_vv = VersionVector::from_im_vv(&self.shallow_since_vv);
+        for id in self.shallow_since_frontiers.iter() {
+            required_vv.extend_to_include_last_id(id);
+        }
         Ok(self
             .try_frontiers_to_vv(deps)?
-            .is_some_and(|vv| !vv.includes_vv(&shallow_vv)))
+            .is_some_and(|vv| !vv.includes_vv(&required_vv)))
     }
 
     pub(crate) fn deps_reach_trimmed_history(
@@ -1335,7 +1398,7 @@ impl AppDag {
             }
 
             let mut ans_vv = ImVersionVector::default();
-            if top_node.deps == self.shallow_root_frontiers_deps {
+            if self.shallow_root_frontiers_deps.as_ref() == Some(&top_node.deps) {
                 for (&p, &c) in self.shallow_since_vv.iter() {
                     ans_vv.insert(p, c);
                 }
@@ -1493,7 +1556,7 @@ impl AppDag {
         if frontiers.is_empty() {
             return Ok(Some(VersionVector::default()));
         }
-        if frontiers == &self.shallow_root_frontiers_deps {
+        if self.shallow_root_frontiers_deps.as_ref() == Some(frontiers) {
             let vv = VersionVector::from_im_vv(&self.shallow_since_vv);
             return Ok(Some(vv));
         }
@@ -1508,12 +1571,28 @@ impl AppDag {
             vv.extend_to_include_last_id(id);
         }
 
+        // For a multi-head shallow root, `compute_vv_dfs` seeds each root head's
+        // trimmed dependencies with the full `shallow_since_vv`, which is exact
+        // only once all heads of `shallow_since_frontiers` are covered. A proper
+        // subset of the root cannot reconstruct its exact causal past when
+        // history was trimmed, so report it unavailable rather than fabricating
+        // a VV.
+        if self.shallow_since_frontiers.len() > 1
+            && !self
+                .shallow_since_frontiers
+                .iter()
+                .all(|h| vv.includes_id(h))
+            && self.shallow_since_vv.iter().any(|(_, &c)| c > 0)
+        {
+            return Ok(None);
+        }
+
         Ok(Some(vv))
     }
 
     pub(crate) fn is_trimmed_and_unresolved(&self, dep: ID) -> bool {
         self.shallow_since_vv.includes_id(dep)
-            && Frontiers::from_id(dep) != self.shallow_root_frontiers_deps
+            && self.shallow_root_frontiers_deps.as_ref() != Some(&Frontiers::from_id(dep))
     }
 
     pub(crate) fn expand_cover_node(
@@ -1526,7 +1605,9 @@ impl AppDag {
             targets.cover_where(|id| vv.includes_id(id));
             return Ok(());
         }
-        if !self.shallow_since_vv.is_empty() && node.deps == self.shallow_root_frontiers_deps {
+        if !self.shallow_since_vv.is_empty()
+            && self.shallow_root_frontiers_deps.as_ref() == Some(&node.deps)
+        {
             targets.cover_where(|id| self.shallow_since_vv.includes_id(id));
             return Ok(());
         }
@@ -1559,7 +1640,7 @@ impl AppDag {
         if dep.peer == target.peer {
             return Ok(Some(dep.counter >= target.counter));
         }
-        if Frontiers::from_id(dep) == self.shallow_root_frontiers_deps {
+        if self.shallow_root_frontiers_deps.as_ref() == Some(&Frontiers::from_id(dep)) {
             return Ok(Some(self.shallow_since_vv.includes_id(target)));
         }
         let Some(dep_node) = self.try_get(dep)? else {
@@ -1604,7 +1685,7 @@ impl AppDag {
     /// caller's real read returns the error.
     #[cfg(debug_assertions)]
     pub(crate) fn debug_vv_of_frontiers(&self, frontiers: &Frontiers) -> Option<VersionVector> {
-        if frontiers == &self.shallow_root_frontiers_deps {
+        if self.shallow_root_frontiers_deps.as_ref() == Some(frontiers) {
             return Some(VersionVector::from_im_vv(&self.shallow_since_vv));
         }
         if frontiers.is_empty() {
@@ -1922,7 +2003,7 @@ mod ensure_vv_for_tests {
 
         dag.shallow_since_vv.insert(1, 2);
         dag.shallow_since_frontiers = Frontiers::from_id(ID::new(1, 2));
-        dag.shallow_root_frontiers_deps = root_deps;
+        dag.shallow_root_frontiers_deps = Some(root_deps);
         dag
     }
 

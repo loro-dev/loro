@@ -781,8 +781,15 @@ impl ChangeStore {
                 .map_err(|_| LoroError::DecodeDataCorruptionError)?
         };
 
+        if !start_frontiers.is_empty() && start_vv.is_empty() {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+        if start_frontiers.is_empty() && start_vv.values().any(|&c| c > 0) {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+
         let (next_lamport, max_timestamp) =
-            self.validate_frontiers_and_head_summary(&frontiers, &vv, &start_vv)?;
+            self.validate_frontiers_and_head_summary(&frontiers, &vv, &start_vv, &start_frontiers)?;
 
         {
             let mut inner = self.inner.lock();
@@ -815,11 +822,27 @@ impl ChangeStore {
         frontiers: &Frontiers,
         vv: &VersionVector,
         start_vv: &VersionVector,
+        start_frontiers: &Frontiers,
     ) -> Result<(Lamport, Timestamp), LoroError> {
         const CORRUPT: LoroError = LoroError::DecodeDataCorruptionError;
         for id in frontiers.iter() {
             let end = id.counter.checked_add(1).ok_or(CORRUPT)?;
             if id.counter < 0 || vv.get(&id.peer) != Some(&end) {
+                return Err(CORRUPT);
+            }
+        }
+        for (&peer, &start) in start_vv.iter() {
+            if start < 0 || vv.get(&peer).copied().unwrap_or(0) < start {
+                return Err(CORRUPT);
+            }
+        }
+        for id in start_frontiers.iter() {
+            if id.counter < 0 {
+                return Err(CORRUPT);
+            }
+            let start = start_vv.get(&id.peer).copied().unwrap_or(0);
+            let end = vv.get(&id.peer).copied().unwrap_or(0);
+            if start != id.counter || end <= id.counter {
                 return Err(CORRUPT);
             }
         }
@@ -858,6 +881,28 @@ impl ChangeStore {
                     .ok_or(CORRUPT)?;
                 next_lamport = next_lamport.max(lp.checked_add(1).ok_or(CORRUPT)?);
                 max_timestamp = max_timestamp.max(ts);
+            }
+        }
+        // Verify each shallow root head is continuously reachable in the block
+        // chain before `AppDag::set_version_by_fast_snapshot_import` lazy-loads it.
+        for id in start_frontiers.iter() {
+            let mut cur_end = vv.get(&id.peer).copied().ok_or(CORRUPT)?;
+            while cur_end > id.counter {
+                let target = ID::new(id.peer, cur_end - 1);
+                let (key, bytes) = store.get_le(&target.to_bytes()).ok_or(CORRUPT)?;
+                let block = decode_block_key(&key).ok_or(CORRUPT)?;
+                let (block_start, block_end) = Self::encoded_block_counter_range(&bytes)?;
+                if block.peer != id.peer
+                    || block_start != block.counter
+                    || block_end != cur_end
+                    || block_start >= block_end
+                {
+                    return Err(CORRUPT);
+                }
+                cur_end = block_start;
+            }
+            if cur_end != id.counter {
+                return Err(CORRUPT);
             }
         }
         Ok((next_lamport, max_timestamp))
