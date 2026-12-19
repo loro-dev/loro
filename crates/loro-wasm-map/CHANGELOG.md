@@ -1,5 +1,22 @@
 # loro-crdt-map
 
+## 1.21.2
+
+### Patch Changes
+
+- 4fbd091: Fix two concurrent text import performance issues:
+  - Cache verified cold-block headers inside a scoped `ChangeHeaderReader` during `try_latest_critical_version_below_meet`, eliminating the O(N²) cold-block re-parse/re-verify regression after `fork()` and `detach()`/`attach()` (#1437).
+  - Retain a memory-budget-tracked `ConcurrentImportCache` on `DiffCalculator` across consecutive small concurrent text imports when no critical version separates them, keeping per-import cost O(log N) instead of growing linearly with edits since the last full sync, and clearing/resetting it automatically at sync points, Stage 1/2/full memory reclamation, or import rollback (#1430).
+- da192eb: Fix `toJSON()` on individual small containers taking time proportional to the whole document once encoded state exceeds 1 MiB (#1434), and prevent read-only handler queries such as `LoroTree.getNodes()` from marking flushed containers dirty.
+- ad8a3e2: Fix an O(N) per-round DAG walk regression in `_find_meet_and_mode` during concurrent bidirectional syncs by terminating the walk as soon as either side has no remaining entries in the queue.
+- 99e7619: Support safely importing shallow snapshots rooted at a multi-head critical version (Phase 1), while keeping all formal exports (`Snapshot`, `ShallowSnapshot`, `StateOnly`) single-head or empty for backward compatibility with older clients.
+- ed1fbc0: Release unused history, snapshot buffers, undo provenance/remaps, and ephemeral state sooner. Prevent cycles when inserting detached containers, harden WASM JS/Proxy boundary reads and undo callback cleanup, and fix `PackedText` source compaction.
+
+  Notes on `EphemeralStore` and `Awareness` lifecycle:
+
+  - `EphemeralStoreWasm` now exposes `hasEntries()` (including deletion tombstones awaiting expiration), and `loro.js` aligns `isEmpty()` with `loro-crdt` to check live visible entries only.
+  - `Awareness` and `EphemeralStore` wrappers now own freeing their underlying `inner` handle and support `destroy()`, `free()`, and `[Symbol.dispose]()`; callers should dispose the wrapper rather than freeing `wrapper.inner` directly.
+
 ## 1.21.1
 
 ### Patch Changes
