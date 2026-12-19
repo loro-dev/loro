@@ -232,45 +232,60 @@ fn push_mergeable_escaped(out: &mut String, segment: &str) {
     }
 }
 
+// The scans below walk bytes rather than chars. Every byte they look for (`\`, `>`, `/`,
+// NUL and the escape letters) is ASCII, and UTF-8 never uses an ASCII byte inside a
+// multi-byte character, so they find the same positions without decoding each character.
+// An escape followed by a multi-byte character is rejected, as before.
+
+/// Decode the escapes of `s`, passing the decoded text to `on_piece` in order.
 fn scan_mergeable_escaped(
     s: &str,
     allow_slash_nul_escapes: bool,
-    mut on_char: impl FnMut(char),
+    mut on_piece: impl FnMut(&str),
 ) -> Option<()> {
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        let decoded = match ch {
-            '\\' => match chars.next()? {
-                '\\' => '\\',
-                '>' => '>',
-                's' if allow_slash_nul_escapes => '/',
-                '0' if allow_slash_nul_escapes => '\0',
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let decoded = match bytes[idx] {
+            b'\\' => match *bytes.get(idx + 1)? {
+                b'\\' => "\\",
+                b'>' => ">",
+                b's' if allow_slash_nul_escapes => "/",
+                b'0' if allow_slash_nul_escapes => "\0",
                 _ => return None,
             },
-            '/' | '\0' => return None,
-            _ => ch,
+            b'/' | b'\0' => return None,
+            _ => {
+                idx += 1;
+                continue;
+            }
         };
-        on_char(decoded);
+        on_piece(&s[run_start..idx]);
+        on_piece(decoded);
+        idx += 2;
+        run_start = idx;
     }
+    on_piece(&s[run_start..]);
     Some(())
 }
 
 fn decode_mergeable_segment(segment: &str) -> Option<String> {
     let mut out = String::with_capacity(segment.len());
-    scan_mergeable_escaped(segment, true, |ch| out.push(ch))?;
+    scan_mergeable_escaped(segment, true, |piece| out.push_str(piece))?;
     Some(out)
 }
 
 fn scan_mergeable_separators(payload: &str, mut on_sep: impl FnMut(usize) -> bool) -> bool {
     let mut escaped = false;
-    for (idx, ch) in payload.char_indices() {
+    for (idx, &byte) in payload.as_bytes().iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        match ch {
-            '\\' => escaped = true,
-            '>' if !on_sep(idx) => return true,
+        match byte {
+            b'\\' => escaped = true,
+            b'>' if !on_sep(idx) => return true,
             _ => {}
         }
     }
@@ -646,14 +661,29 @@ fn mergeable_marker_crc24(parent: &ContainerID, key: &str, kind: ContainerType) 
     ]
 }
 
+/// CRC-32 (IEEE, reflected polynomial `0xedb88320`) of every byte value, so [`crc32`]
+/// handles a byte per step instead of a bit.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     !crc
 }
@@ -1614,6 +1644,132 @@ mod test {
             panic!("expected binary mergeable marker");
         };
         bytes.to_vec()
+    }
+
+    /// Marker digests are stored in documents. These were computed by the bit-at-a-time
+    /// CRC-32 that `crc32` used before it read a table.
+    #[test]
+    fn mergeable_marker_digests_are_stable() {
+        let root = ContainerID::new_root("state", ContainerType::Map);
+        let normal = ContainerID::new_normal(ID::new(7, 42), ContainerType::Map);
+        let nested = ContainerID::new_mergeable(&root, "a>b/c\\d", ContainerType::Map);
+        let deeper = ContainerID::new_mergeable(&nested, "图层 1", ContainerType::Map);
+        for (parent, key, kind, digest) in [
+            (&root, "field", ContainerType::Map, [0xfe, 0x92, 0x92]),
+            (&root, "", ContainerType::List, [0xe6, 0x41, 0xef]),
+            (&normal, "k", ContainerType::Text, [0xf3, 0xa8, 0x72]),
+            (&nested, "x", ContainerType::MovableList, [0xf3, 0x83, 0xa7]),
+            (&deeper, "位置", ContainerType::Map, [0xae, 0xe0, 0xb2]),
+            (&deeper, "tree", ContainerType::Tree, [0x40, 0x40, 0xe2]),
+        ] {
+            let marker = marker_bytes(mergeable_marker(parent, key, kind));
+            assert_eq!(
+                marker[MERGEABLE_MARKER_MAGIC.len() + 1..],
+                digest,
+                "{parent} {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise() {
+        fn bitwise(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffff_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        assert_eq!(crate::crc32(b"123456789"), 0xcbf4_3926);
+        let mut rng = 0x1234_5678_u32;
+        let mut bytes = Vec::new();
+        for _ in 0..600 {
+            assert_eq!(crate::crc32(&bytes), bitwise(&bytes), "{bytes:?}");
+            bytes.push(xorshift(&mut rng) as u8);
+        }
+    }
+
+    fn xorshift(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    /// The mergeable name scans walk bytes; they must agree with walking chars.
+    #[test]
+    fn mergeable_byte_scans_match_char_scans() {
+        fn char_escaped(s: &str, allow_slash_nul_escapes: bool) -> Option<String> {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(ch) = chars.next() {
+                out.push(match ch {
+                    '\\' => match chars.next()? {
+                        '\\' => '\\',
+                        '>' => '>',
+                        's' if allow_slash_nul_escapes => '/',
+                        '0' if allow_slash_nul_escapes => '\0',
+                        _ => return None,
+                    },
+                    '/' | '\0' => return None,
+                    _ => ch,
+                });
+            }
+            Some(out)
+        }
+        fn char_separators(s: &str) -> (Vec<usize>, bool) {
+            let mut found = Vec::new();
+            let mut escaped = false;
+            for (idx, ch) in s.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match ch {
+                    '\\' => escaped = true,
+                    '>' => found.push(idx),
+                    _ => {}
+                }
+            }
+            (found, !escaped)
+        }
+
+        const ALPHABET: [char; 13] = [
+            '\\', '>', '/', '\0', 's', '0', 'a', '$', '@', ':', 'é', '中', '🤝',
+        ];
+        let mut rng = 0x9e37_79b9_u32;
+        for _ in 0..50_000 {
+            let len = xorshift(&mut rng) % 12;
+            let s: String = (0..len)
+                .map(|_| ALPHABET[(xorshift(&mut rng) % ALPHABET.len() as u32) as usize])
+                .collect();
+
+            assert_eq!(
+                crate::decode_mergeable_segment(&s),
+                char_escaped(&s, true),
+                "{s:?}"
+            );
+            let mut decoded = String::new();
+            let ok = crate::scan_mergeable_escaped(&s, false, |piece| decoded.push_str(piece));
+            assert_eq!(ok.map(|()| decoded), char_escaped(&s, false), "{s:?}");
+
+            let (expected, expected_ok) = char_separators(&s);
+            let mut found = Vec::new();
+            let ok = crate::scan_mergeable_separators(&s, |idx| {
+                found.push(idx);
+                true
+            });
+            assert_eq!((found, ok), (expected.clone(), expected_ok), "{s:?}");
+            assert_eq!(
+                crate::find_first_mergeable_separator(&s),
+                expected.first().copied(),
+                "{s:?}"
+            );
+        }
     }
 
     #[test]
