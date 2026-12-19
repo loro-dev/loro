@@ -62,11 +62,43 @@ struct CachedContainerCalc {
 /// Calculate the diff between two versions. given [OpLog][super::oplog::OpLog]
 /// and [AppState][super::state::AppState].
 ///
+/// Cached CRDT trackers kept across consecutive concurrent forward imports
+/// while no critical version separates them (e.g. two peers continuously
+/// interleaving edits without fully syncing). Dropped as soon as a forward
+/// import has a critical `before` version, a rollback occurs, or memory
+/// pressure reclaims diff caches.
+#[derive(Debug)]
+struct ConcurrentImportCache {
+    /// Critical replay base `V_base` from which all cached trackers were seeded.
+    /// Every op in `covered_vv \ base_vv` has been verified to be causally after `base_vv`.
+    base_vv: VersionVector,
+    /// Version vector up to which all ops of cached containers in `(base_vv, covered_vv]`
+    /// have been applied.
+    covered_vv: VersionVector,
+    trackers: FxHashMap<ContainerIdx, RichtextDiffCalculator>,
+}
+
+impl ConcurrentImportCache {
+    fn estimated_bytes(&self) -> usize {
+        let map_table_bytes = self.trackers.capacity()
+            * (std::mem::size_of::<ContainerIdx>()
+                + std::mem::size_of::<RichtextDiffCalculator>()
+                + 8);
+        let tracker_bytes: usize = self.trackers.values().map(|t| t.estimated_bytes()).sum();
+        let vv_bytes = (self.base_vv.len() + self.covered_vv.len()) * 16;
+        std::mem::size_of::<Self>()
+            .saturating_add(map_table_bytes)
+            .saturating_add(tracker_bytes)
+            .saturating_add(vv_bytes)
+    }
+}
+
 /// TODO: persist diffCalculator and skip processed version
 #[derive(Debug)]
 pub struct DiffCalculator {
     /// ContainerIdx -> cached container diff calculator with depth and LRU tick
     calculators: FxHashMap<ContainerIdx, CachedContainerCalc>,
+    concurrent_import_cache: Option<ConcurrentImportCache>,
     access_tick: u64,
     retain_mode: DiffCalculatorRetainMode,
 }
@@ -163,6 +195,7 @@ impl DiffCalculator {
     pub fn new(persist: bool) -> Self {
         Self {
             calculators: Default::default(),
+            concurrent_import_cache: None,
             access_tick: 0,
             retain_mode: if persist {
                 DiffCalculatorRetainMode::Persist
@@ -170,6 +203,10 @@ impl DiffCalculator {
                 DiffCalculatorRetainMode::Once { used: false }
             },
         }
+    }
+
+    pub(crate) fn clear_concurrent_import_cache(&mut self) {
+        self.concurrent_import_cache = None;
     }
 
     #[inline]
@@ -198,9 +235,14 @@ impl DiffCalculator {
             .values()
             .map(|entry| entry.inner.1.estimated_bytes())
             .sum();
+        let import_cache_bytes = self
+            .concurrent_import_cache
+            .as_ref()
+            .map_or(0, |c| c.estimated_bytes());
         std::mem::size_of::<Self>()
             .saturating_add(map_table_bytes)
             .saturating_add(calc_bytes)
+            .saturating_add(import_cache_bytes)
     }
 
     /// Evict cold cached per-container diff calculators down to `keep_hot` entries,
@@ -230,6 +272,9 @@ impl DiffCalculator {
         } else if self.calculators.is_empty() && self.calculators.capacity() > 0 {
             self.calculators.shrink_to_fit();
         }
+        if keep_hot == 0 {
+            self.concurrent_import_cache = None;
+        }
         before.saturating_sub(self.estimated_bytes())
     }
 
@@ -258,6 +303,180 @@ impl DiffCalculator {
         .unwrap()
     }
 
+    /// Calculate the diff for an attached forward import (`after > before`),
+    /// reusing a cached concurrent-import tracker when consecutive imports
+    /// remain in an unresolved concurrent window with no critical version
+    /// between them.
+    pub(crate) fn try_calc_import_diff(
+        &mut self,
+        oplog: &super::oplog::OpLog,
+        before: &crate::VersionVector,
+        before_frontiers: &Frontiers,
+        after: &crate::VersionVector,
+        after_frontiers: &Frontiers,
+        mut touched_out: Option<&mut Vec<ContainerIdx>>,
+    ) -> loro_common::LoroResult<(Vec<InternalContainerDiff>, DiffMode)> {
+        if before == after {
+            return Ok((Vec::new(), DiffMode::Linear));
+        }
+        if let Some(cache) = self.concurrent_import_cache.as_ref() {
+            if !oplog.shallow_since_vv().is_empty()
+                || !before.includes_vv(&cache.base_vv)
+                || !after.includes_vv(&cache.covered_vv)
+            {
+                self.concurrent_import_cache = None;
+            }
+        }
+
+        if self.concurrent_import_cache.is_some() {
+            match oplog.uncovered_entry_parents(before, before_frontiers, after)? {
+                Some(uncovered) if uncovered.is_empty() => {
+                    // `before` is critical: the concurrent episode has ended,
+                    // so drop the cached trackers and take the fast linear/IGU path.
+                    self.concurrent_import_cache = None;
+                }
+                Some(_) => {
+                    let changed = changed_containers_between(oplog, before, after)?;
+                    let all_cached = !changed.is_empty()
+                        && self.concurrent_import_cache.as_ref().is_some_and(|c| {
+                            if !changed.iter().all(|idx| c.trackers.contains_key(idx)) {
+                                return false;
+                            }
+                            // Only advance incrementally when the new delta is small relative
+                            // to a full replay. A large bulk concurrent branch (e.g. merging
+                            // thousands of offline ops at the same position) benefits from
+                            // `DagCausalIter`'s peer-ordered fresh replay to avoid O(M * N)
+                            // Fugue right-origin scans (see `tests::replay_order`).
+                            let delta_ops: i64 = c
+                                .covered_vv
+                                .diff(after)
+                                .forward
+                                .values()
+                                .map(|s| s.content_len() as i64)
+                                .sum();
+                            if delta_ops <= 256 {
+                                return true;
+                            }
+                            let total_replay_ops: i64 = c
+                                .base_vv
+                                .diff(after)
+                                .forward
+                                .values()
+                                .map(|s| s.content_len() as i64)
+                                .sum();
+                            delta_ops.saturating_mul(4) < total_replay_ops
+                        });
+                    if all_cached {
+                        let cache = self.concurrent_import_cache.as_mut().unwrap();
+                        let mut base_still_critical = true;
+                        let iter =
+                            oplog.try_iter_changes_causally_in_span(&cache.covered_vv, after)?;
+                        for item in iter {
+                            let (change, (start_counter, end_counter), vv) = item?;
+                            if !cache.base_vv.is_empty() {
+                                let change_peer = change.peer();
+                                let vv_ref = vv.borrow();
+                                let covers_base = cache.base_vv.iter().all(|(&p, &end)| {
+                                    if end <= 0 {
+                                        true
+                                    } else if p == change_peer {
+                                        start_counter >= end
+                                            || vv_ref.get(&p).copied().unwrap_or(0) >= end
+                                    } else {
+                                        vv_ref.get(&p).copied().unwrap_or(0) >= end
+                                    }
+                                });
+                                if !covers_base {
+                                    base_still_critical = false;
+                                    break;
+                                }
+                            }
+                            let mut visited = FxHashSet::default();
+                            for_each_sliced_op_in_change(
+                                &change,
+                                start_counter,
+                                end_counter,
+                                &vv,
+                                |_| true,
+                                |op_vv, op| {
+                                    if let Some(calc) = cache.trackers.get_mut(&op.container) {
+                                        let checkout_vv =
+                                            visited.insert(op.container).then_some(op_vv);
+                                        calc.apply_change(
+                                            oplog,
+                                            RichOp::new_by_change(&change, op),
+                                            checkout_vv,
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                        if base_still_critical {
+                            cache.covered_vv = after.clone();
+                            let info = DiffCalcVersionInfo {
+                                from_vv: before,
+                                to_vv: after,
+                                from_frontiers: before_frontiers,
+                                to_frontiers: after_frontiers,
+                                replay_base_vv: &cache.base_vv,
+                                replay_base_is_critical: true,
+                            };
+                            let mut ordered: Vec<_> = changed
+                                .into_iter()
+                                .map(|idx| (oplog.arena.get_depth(idx), idx))
+                                .collect();
+                            loro_common::compact_sort::sort_by_key(&mut ordered, |x| x.0);
+                            let mut diffs = Vec::with_capacity(ordered.len());
+                            for (_, idx) in ordered {
+                                if let Some(out) = touched_out.as_deref_mut() {
+                                    out.push(idx);
+                                }
+                                let calc = cache.trackers.get_mut(&idx).unwrap();
+                                let (diff, diff_mode) =
+                                    calc.calculate_diff(idx, oplog, info, &mut |_| {});
+                                calc.finish_this_round();
+                                if !diff.is_empty() {
+                                    diffs.push(InternalContainerDiff {
+                                        idx,
+                                        bring_back: false,
+                                        diff: diff.into(),
+                                        diff_mode,
+                                        kept: None,
+                                    });
+                                }
+                            }
+                            #[cfg(test)]
+                            {
+                                DIFF_CALCS.with(|n| n.set(n.get() + 1));
+                                CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.set(n.get() + 1));
+                            }
+                            return Ok((diffs, DiffMode::Import));
+                        } else {
+                            self.concurrent_import_cache = None;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        let mut once_calc = DiffCalculator::new(false);
+        let (diffs, mode, new_cache) = once_calc.try_calc_diff_internal_inner(
+            oplog,
+            before,
+            before_frontiers,
+            after,
+            after_frontiers,
+            None,
+            true,
+            touched_out,
+        )?;
+        if let Some(new_cache) = new_cache {
+            self.concurrent_import_cache = Some(new_cache);
+        }
+        Ok((diffs, mode))
+    }
+
     pub(crate) fn try_calc_diff_internal(
         &mut self,
         oplog: &super::oplog::OpLog,
@@ -267,8 +486,37 @@ impl DiffCalculator {
         after_frontiers: &Frontiers,
         container_filter: Option<&dyn Fn(ContainerIdx) -> bool>,
     ) -> loro_common::LoroResult<(Vec<InternalContainerDiff>, DiffMode)> {
+        let (diffs, mode, _) = self.try_calc_diff_internal_inner(
+            oplog,
+            before,
+            before_frontiers,
+            after,
+            after_frontiers,
+            container_filter,
+            false,
+            None,
+        )?;
+        Ok((diffs, mode))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_calc_diff_internal_inner(
+        &mut self,
+        oplog: &super::oplog::OpLog,
+        before: &crate::VersionVector,
+        before_frontiers: &Frontiers,
+        after: &crate::VersionVector,
+        after_frontiers: &Frontiers,
+        container_filter: Option<&dyn Fn(ContainerIdx) -> bool>,
+        capture_concurrent_cache: bool,
+        touched_out: Option<&mut Vec<ContainerIdx>>,
+    ) -> loro_common::LoroResult<(
+        Vec<InternalContainerDiff>,
+        DiffMode,
+        Option<ConcurrentImportCache>,
+    )> {
         if before == after {
-            return Ok((Vec::new(), DiffMode::Linear));
+            return Ok((Vec::new(), DiffMode::Linear, None));
         }
         #[cfg(test)]
         DIFF_CALCS.with(|n| n.set(n.get() + 1));
@@ -497,6 +745,12 @@ impl DiffCalculator {
             replay_base_vv: &replay_base,
             replay_base_is_critical,
         };
+        let should_capture_cache = capture_concurrent_cache
+            && is_once
+            && oplog.shallow_since_vv().is_empty()
+            && origin_diff_mode == DiffMode::Import
+            && replay_base_is_critical
+            && &replay_base != before;
         while !all.is_empty() {
             // sort by depth and lamport, ensure we iterate from top to bottom
             loro_common::compact_sort::sort_by_key(&mut all, |x| x.0);
@@ -529,7 +783,13 @@ impl DiffCalculator {
                                 oplog.arena.register_container(c);
                             });
                     entry.inner.1.finish_this_round();
-                    if is_once {
+                    let keep_for_cache = should_capture_cache
+                        && matches!(
+                            &entry.inner.1,
+                            ContainerDiffCalculator::Richtext(rt)
+                                if matches!(&*rt.mode, RichtextCalcMode::Crdt { .. })
+                        );
+                    if is_once && !keep_for_cache {
                         entry.inner.1.release_transient_memory(container_idx);
                     }
                     if !diff.is_empty() || bring_back {
@@ -576,9 +836,31 @@ impl DiffCalculator {
             }
         }
 
+        if let Some(out) = touched_out {
+            out.extend(self.calculators.keys().copied());
+        }
+        let captured_cache = if should_capture_cache {
+            let mut trackers = FxHashMap::default();
+            for (idx, entry) in self.calculators.drain() {
+                if let ContainerDiffCalculator::Richtext(rt) = entry.inner.1 {
+                    if matches!(&*rt.mode, RichtextCalcMode::Crdt { .. }) {
+                        trackers.insert(idx, rt);
+                    }
+                }
+            }
+            (!trackers.is_empty()).then(|| ConcurrentImportCache {
+                base_vv: replay_base,
+                covered_vv: after.clone(),
+                trackers,
+            })
+        } else {
+            None
+        };
+
         Ok((
             ans.into_values().map(|x| x.1).collect_vec(),
             origin_diff_mode,
+            captured_cache,
         ))
     }
 
@@ -3286,8 +3568,106 @@ fn reclaim_cold_caches_keeps_most_recently_used_large_tracker() {
     );
 }
 
+#[test]
+fn concurrent_import_cache_hits_on_interleaved_edits_and_clears_on_sync() {
+    use crate::cursor::PosType;
+    use crate::encoding::ExportMode;
+
+    let a = crate::LoroDoc::new_auto_commit();
+    let b = crate::LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    b.set_peer_id(2).unwrap();
+    a.get_text("text")
+        .insert(0, "hello world", PosType::Unicode)
+        .unwrap();
+    a.commit_then_renew();
+    let snap = a.export(ExportMode::Snapshot).unwrap();
+    b.import(&snap).unwrap();
+    let server = crate::LoroDoc::new_auto_commit();
+    server.import(&snap).unwrap();
+
+    let ta = a.get_text("text");
+    let tb = b.get_text("text");
+    let mut to_a: Option<Vec<u8>> = None;
+    let mut to_b: Option<Vec<u8>> = None;
+
+    let hits_before = CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get());
+    for k in 0..30 {
+        let va = a.oplog_vv();
+        ta.insert(1, "a", PosType::Unicode).unwrap();
+        a.commit_then_renew();
+        let ua = a.export(ExportMode::updates(&va)).unwrap();
+
+        let vb = b.oplog_vv();
+        tb.insert(tb.len_unicode() - 1, "b", PosType::Unicode)
+            .unwrap();
+        b.commit_then_renew();
+        let ub = b.export(ExportMode::updates(&vb)).unwrap();
+
+        server.import(&ua).unwrap();
+        server.import(&ub).unwrap();
+        if let Some(u) = to_a.replace(ub) {
+            a.import(&u).unwrap();
+        }
+        if let Some(u) = to_b.replace(ua) {
+            b.import(&u).unwrap();
+        }
+        if k == 15 {
+            // Reclaiming caches mid-stream must remain sound and re-populate cleanly.
+            a.free_diff_calculator();
+        }
+    }
+    let hits = CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get()) - hits_before;
+    // Every subsequent concurrent import on a, b, and server should hit the cache.
+    assert!(
+        hits >= 80,
+        "expected concurrent import cache hits across peers and server, got {hits}"
+    );
+    assert!(a.diff_calculator.lock().concurrent_import_cache.is_some());
+    assert!(b.diff_calculator.lock().concurrent_import_cache.is_some());
+    assert!(server
+        .diff_calculator
+        .lock()
+        .concurrent_import_cache
+        .is_some());
+
+    // Deliver the remaining in-flight updates so both peers reach full sync,
+    // then perform one causally-greater edit: the cache must be cleared.
+    if let Some(u) = to_a.take() {
+        a.import(&u).unwrap();
+    }
+    if let Some(u) = to_b.take() {
+        b.import(&u).unwrap();
+    }
+    assert_eq!(ta.to_string(), tb.to_string());
+    assert_eq!(ta.to_string(), server.get_text("text").to_string());
+
+    let va = a.oplog_vv();
+    ta.insert(0, "!", PosType::Unicode).unwrap();
+    a.commit_then_renew();
+    let sync_update = a.export(ExportMode::updates(&va)).unwrap();
+    b.import(&sync_update).unwrap();
+    server.import(&sync_update).unwrap();
+    assert!(
+        b.diff_calculator.lock().concurrent_import_cache.is_none(),
+        "concurrent import cache must clear once before is critical"
+    );
+    assert!(
+        server
+            .diff_calculator
+            .lock()
+            .concurrent_import_cache
+            .is_none(),
+        "server concurrent import cache must clear once before is critical"
+    );
+    assert_eq!(ta.to_string(), tb.to_string());
+    assert_eq!(ta.to_string(), server.get_text("text").to_string());
+}
+
 #[cfg(test)]
 thread_local! {
     /// Diffs computed between two different versions on this thread.
     pub(crate) static DIFF_CALCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Incremental concurrent-import cache hits on this thread.
+    pub(crate) static CONCURRENT_IMPORT_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

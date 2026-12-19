@@ -1551,7 +1551,7 @@ impl OpLog {
     /// `O(|new changes|)` instead of a lamport-pruned ancestor walk. An empty
     /// vector means the `ImportGreaterUpdates` contract holds outright;
     /// `None` means trimmed history got in the way.
-    fn uncovered_entry_parents(
+    pub(crate) fn uncovered_entry_parents(
         &self,
         from: &VersionVector,
         from_frontiers: &Frontiers,
@@ -1768,9 +1768,10 @@ impl OpLog {
             return Ok(NoneBelowMeet);
         }
 
+        let mut header_reader = self.change_store.header_reader();
         let mut pending: Vec<IdSpan> = v.diff_iter(merged).1.collect();
         while let Some(span) = pending.pop() {
-            for (change_id, change_deps) in self.change_store.try_iter_change_headers(span)? {
+            for (change_id, change_deps) in header_reader.try_iter_change_headers(span)? {
                 // The context of the change's first op above `v`, as
                 // `iter_from_replay_base_causally` computes it for the
                 // replay: the recorded deps plus the same-peer prefix.
@@ -2126,6 +2127,80 @@ impl OpLog {
                 }
             }),
         ))
+    }
+
+    /// Iterate causally over all changes in `to_vv \ from_vv` (requires `to_vv >= from_vv`),
+    /// yielding `(change, (start_counter, end_counter), vv)` where `vv` is the causal context
+    /// at the start of `change`. Used by `DiffCalculator` to advance a cached concurrent-import
+    /// tracker incrementally without re-walking history from a critical base.
+    pub(crate) fn try_iter_changes_causally_in_span(
+        &self,
+        from_vv: &VersionVector,
+        to_vv: &VersionVector,
+    ) -> Result<impl Iterator<Item = Result<ReplayChangeItem, LoroError>> + '_, LoroError> {
+        let diff = from_vv.diff(to_vv).forward;
+        let mut iter = crate::dag::DagCausalIter::try_new(&self.dag, Frontiers::default(), diff)?;
+        let mut node = iter.next();
+        let mut cur_cnt = 0;
+        let vv = Rc::new(RefCell::new(VersionVector::default()));
+        let mut last_dag_node_start: Option<ID> = None;
+        let mut cold = self.change_store.replay_reader();
+        let stream_cold = self.pack_policy.should_stream_cold();
+        let mut read_change = move |id| {
+            if stream_cold {
+                cold(id)
+            } else {
+                self.change_store.get_change(id)
+            }
+        };
+        let from_vv = from_vv.clone();
+        let to_vv = to_vv.clone();
+        Ok(std::iter::from_fn(move || {
+            let result = (|| -> Result<_, LoroError> {
+                if let Some(inner) = &node {
+                    let dag_node = inner.data.clone();
+                    let peer = inner.data.peer;
+                    let cnt = inner
+                        .data
+                        .cnt
+                        .max(cur_cnt)
+                        .max(from_vv.get(&peer).copied().unwrap_or(0));
+                    let dag_node_end = (inner.data.cnt + inner.data.len as Counter)
+                        .min(to_vv.get(&peer).copied().unwrap_or(0));
+                    let change = match read_change(ID::new(peer, cnt)) {
+                        Some(change) => change,
+                        None => {
+                            self.check_history_parsable()?;
+                            panic!("DAG node must have a change");
+                        }
+                    };
+                    if change.ctr_end() < dag_node_end {
+                        cur_cnt = change.ctr_end();
+                    } else {
+                        node = iter.next();
+                        cur_cnt = 0;
+                    }
+                    let mut inner_vv = vv.borrow_mut();
+                    let dag_start = ID::new(dag_node.peer, dag_node.cnt);
+                    if last_dag_node_start != Some(dag_start) {
+                        inner_vv.clear();
+                        self.dag.try_ensure_vv_for(&dag_node)?;
+                        inner_vv.extend_to_include_vv(dag_node.vv.get().unwrap().iter());
+                        last_dag_node_start = Some(dag_start);
+                    }
+                    inner_vv.extend_to_include_end_id(change.id);
+                    return Ok(Some((change, (cnt, dag_node_end), vv.clone())));
+                }
+                Ok(None)
+            })();
+            match result {
+                Ok(item) => item.map(Ok),
+                Err(err) => {
+                    node = None;
+                    Some(Err(err))
+                }
+            }
+        }))
     }
 
     pub fn len_changes(&self) -> usize {
