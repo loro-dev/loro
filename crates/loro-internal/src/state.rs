@@ -691,6 +691,9 @@ pub struct DocState {
     observer_activity: Option<crate::subscription::ObserverActivity>,
 
     dead_containers_cache: DeadContainersCache,
+    /// The edge to its parent of every container with a mergeable name that was asked about.
+    /// See [`mergeable::MergeableEdge`].
+    mergeable_edges: FxHashMap<ContainerIdx, mergeable::MergeableEdge>,
     alive_containers_cache: Option<AliveContainersCache>,
     /// Stack of active local rollback scopes (`budget_base_scope` and nested
     /// `apply_diff` / `revert_to` scopes). See [`Self::begin_local_rollback`].
@@ -1030,6 +1033,7 @@ impl DocState {
             event_recorder: Default::default(),
             observer_activity,
             dead_containers_cache: Default::default(),
+            mergeable_edges: Default::default(),
             alive_containers_cache: None,
             local_rollback_stack: Vec::new(),
             import_undo: None,
@@ -3258,7 +3262,7 @@ impl DocState {
         loop {
             let id = self.arena.idx_to_id(idx).unwrap();
             if let Some(parent_idx) = self.arena.get_parent(idx) {
-                let Some(prop) = self.get_logical_child_index(parent_idx, &id) else {
+                let Some(prop) = self.get_logical_child_index(parent_idx, idx, &id) else {
                     tracing::warn!("Missing in parent's children");
                     return None;
                 };
@@ -3565,6 +3569,10 @@ impl DocState {
             ));
         }
         self.dead_containers_cache.clear();
+        freed = freed.saturating_add(mergeable::MergeableEdge::estimated_bytes(
+            self.mergeable_edges.capacity(),
+        ));
+        self.mergeable_edges = Default::default();
         freed
     }
 
