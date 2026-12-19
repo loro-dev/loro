@@ -44,6 +44,14 @@ This document records the core invariants for `OpLog` (`oplog.rs`),
   pin every visited version's payload block in `mem_parsed_kv` (resident blocks
   still hit `mem_parsed_kv` directly and cold bytes come from
   `SharedBlockCache`).
+- **Scoped cold-header reader (`change_store/mod.rs`, `oplog.rs`)**:
+  `ChangeStore::header_reader()` caches at most one verified
+  `Arc<ChangesBlockHeader>` per peer (up to 64 peers, never block bytes or
+  `Vec<Change>`, never inserting into `mem_parsed_kv`) for the duration of a
+  single `OpLog::try_latest_critical_version_below_meet` walk. This avoids
+  re-decoding and re-verifying the same cold block on every newly exposed span
+  after `fork()` or snapshot load (#1437) while keeping fail-closed corrupt-body
+  verification intact.
 
 ## Body Verification, Rollback & Retirement
 

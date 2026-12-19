@@ -1127,6 +1127,7 @@ impl LoroDoc {
         track_created_journal: bool,
         panic_without_rollback: bool,
         calc: Option<DiffCalculator>,
+        touched_roots: Option<&[ContainerIdx]>,
         linear_before: u64,
     ) -> LoroResult<()> {
         if track_created_journal {
@@ -1158,13 +1159,17 @@ impl LoroDoc {
                 panic!("state apply returned Err for import without rollback guard: {e}");
             }
             oplog.rollback_owned_import(owns_rollback, state);
+            self.diff_calculator.lock().clear_concurrent_import_cache();
             return Err(e);
         }
         if let Some(calc) = calc {
             materialize_touched_roots(state, &calc, &oplog.arena);
             drop(calc);
         }
-        self.check_import_budget_and_rollback_locked(
+        if let Some(touched) = touched_roots {
+            materialize_touched_root_indices(state, touched, &oplog.arena);
+        }
+        let res = self.check_import_budget_and_rollback_locked(
             oplog,
             state,
             owns_rollback && undo.is_some(),
@@ -1172,7 +1177,11 @@ impl LoroDoc {
             owns_rollback,
             track_created_journal,
             linear_before,
-        )
+        );
+        if res.is_err() {
+            self.diff_calculator.lock().clear_concurrent_import_cache();
+        }
+        res
     }
 
     fn apply_decoded_changes_with_rollback(
@@ -1226,7 +1235,7 @@ impl LoroDoc {
             let old_frontiers = oplog.frontiers().clone();
             let result = f(&mut oplog);
             if &old_vv != oplog.vv() {
-                let computed = DiffCalculator::new(false).try_calc_diff_internal(
+                let computed = self.diff_calculator.lock().try_calc_import_diff(
                     &oplog,
                     &old_vv,
                     &old_frontiers,
@@ -1238,6 +1247,7 @@ impl LoroDoc {
                     Ok(diff) => diff,
                     Err(err) => {
                         oplog.rollback_owned_import(owns_rollback, &mut self.state.lock());
+                        self.diff_calculator.lock().clear_concurrent_import_cache();
                         return Err(err);
                     }
                 };
@@ -1252,6 +1262,7 @@ impl LoroDoc {
                     owns_rollback,
                     false,
                     false,
+                    None,
                     None,
                     linear_before,
                 )?;
@@ -1488,6 +1499,7 @@ impl LoroDoc {
                             if global_budget_flags() != 0 {
                                 let _ = self.memory_stats_locked(&oplog, &state, 0);
                             }
+                            self.diff_calculator.lock().clear_concurrent_import_cache();
                             applied_direct = true;
                         }
                         Ok(false) => {}
@@ -1499,7 +1511,8 @@ impl LoroDoc {
                 }
             }
             if !applied_direct {
-                let mut calc = DiffCalculator::new(false);
+                let mut isolated_calc = None;
+                let mut touched_roots = Vec::new();
                 // Applying may have unlocked pending changes; the isolated fast path is only valid
                 // when exactly the candidate batch was appended on top of the old version.
                 let isolated_batch = isolated_batch.filter(|(component_vv, _)| {
@@ -1516,6 +1529,7 @@ impl LoroDoc {
                     let (diff, diff_mode) = if let Some((component_vv, _)) = isolated_batch {
                         #[cfg(test)]
                         ISOLATED_FAST_PATH_HITS.with(|hits| hits.set(hits.get() + 1));
+                        let mut calc = DiffCalculator::new(false);
                         let component_frontiers = oplog.dag.try_vv_to_frontiers(&component_vv)?;
                         let (diff, _) = calc.try_calc_diff_internal(
                             &oplog,
@@ -1525,15 +1539,16 @@ impl LoroDoc {
                             &component_frontiers,
                             None,
                         )?;
+                        isolated_calc = Some(calc);
                         (diff, DiffMode::Import)
                     } else {
-                        calc.try_calc_diff_internal(
+                        self.diff_calculator.lock().try_calc_import_diff(
                             &oplog,
                             &old_vv,
                             &old_frontiers,
                             oplog.vv(),
                             oplog.dag.get_frontiers(),
-                            None,
+                            Some(&mut touched_roots),
                         )?
                     };
                     oplog.check_history_parsable()?;
@@ -1543,6 +1558,7 @@ impl LoroDoc {
                     Ok(diff) => diff,
                     Err(err) => {
                         oplog.rollback_owned_import(rollback_enabled, &mut self.state.lock());
+                        self.diff_calculator.lock().clear_concurrent_import_cache();
                         return Err(err);
                     }
                 };
@@ -1557,6 +1573,7 @@ impl LoroDoc {
                     Ok(diff) => diff,
                     Err(err) => {
                         oplog.rollback_owned_import(rollback_enabled, &mut state);
+                        self.diff_calculator.lock().clear_concurrent_import_cache();
                         return Err(err);
                     }
                 };
@@ -1570,7 +1587,8 @@ impl LoroDoc {
                     rollback_enabled,
                     rollback_enabled,
                     true,
-                    Some(calc),
+                    isolated_calc,
+                    (!touched_roots.is_empty()).then_some(touched_roots.as_slice()),
                     linear_before,
                 )?;
             }
@@ -4883,6 +4901,20 @@ impl LoroDoc {
 /// new version.
 fn materialize_touched_roots(state: &mut DocState, calc: &DiffCalculator, arena: &SharedArena) {
     for idx in calc.touched_containers() {
+        if let Some(id) = arena.idx_to_id(idx) {
+            if id.is_root() && !id.is_mergeable() && !state.store.contains_id(&id) {
+                state.ensure_container(&id);
+            }
+        }
+    }
+}
+
+fn materialize_touched_root_indices(
+    state: &mut DocState,
+    touched: &[ContainerIdx],
+    arena: &SharedArena,
+) {
+    for &idx in touched {
         if let Some(id) = arena.idx_to_id(idx) {
             if id.is_root() && !id.is_mergeable() && !state.store.contains_id(&id) {
                 state.ensure_container(&id);

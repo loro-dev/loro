@@ -1367,3 +1367,74 @@ fn test_synced_doc() -> LoroResult<()> {
     test_encode_decode(doc_a);
     Ok(())
 }
+
+/// Regression for #1437: repeated single-change header lookups on cold blocks
+/// (as performed by `try_latest_critical_version_below_meet` after `fork()`)
+/// must decode and body-verify each cold block at most once without inserting
+/// cold blocks into `mem_parsed_kv`, and still fail closed on corrupt blocks.
+#[test]
+fn header_reader_caches_cold_block_headers_and_verifies_body_once() {
+    // Build a 2-peer interleaved history so each peer has dozens of distinct
+    // non-mergeable changes packed into a small number of cold KV blocks.
+    let doc_a = peer(1);
+    let doc_b = peer(2);
+    for i in 0..60 {
+        let va = doc_a.oplog_vv();
+        doc_a
+            .get_text("t")
+            .insert(0, &format!("a{i}"), PosType::Unicode)
+            .unwrap();
+        doc_a.commit_then_renew();
+        let ua = doc_a
+            .export(crate::encoding::ExportMode::updates(&va))
+            .unwrap();
+
+        let vb = doc_b.oplog_vv();
+        doc_b
+            .get_text("t")
+            .insert(0, &format!("b{i}"), PosType::Unicode)
+            .unwrap();
+        doc_b.commit_then_renew();
+        let ub = doc_b
+            .export(crate::encoding::ExportMode::updates(&vb))
+            .unwrap();
+
+        doc_a.import(&ub).unwrap();
+        doc_b.import(&ua).unwrap();
+    }
+    let (bytes, end_a) = encode_oplog_and_end(&doc_a);
+    let store = ChangeStore::new_for_test();
+    let _ = store.import_all(bytes).unwrap();
+    assert!(store.inner.lock().mem_parsed_kv.is_empty());
+
+    let expected = store
+        .try_iter_change_headers(IdSpan::new(1, 0, end_a))
+        .unwrap();
+    assert!(expected.len() >= 40);
+
+    let before_parses = BLOCK_PARSES.with(|n| n.get());
+    let mut reader = store.header_reader();
+    for (id, deps) in expected.iter().rev() {
+        let got = reader
+            .try_iter_change_headers(IdSpan::new(id.peer, id.counter, id.counter + 1))
+            .unwrap();
+        assert_eq!(got, vec![(*id, deps.clone())]);
+    }
+    let parses = BLOCK_PARSES.with(|n| n.get()) - before_parses;
+    // 60 small changes pack into ~6 cold blocks; repeated per-change lookups
+    // must parse/verify each cold block once, not once per change (which was 60).
+    assert!(
+        parses <= expected.len() / 5,
+        "header_reader re-parsed cold blocks per change: parses={parses}, changes={}",
+        expected.len()
+    );
+    drop(reader);
+    assert!(store.inner.lock().mem_parsed_kv.is_empty());
+
+    // Corrupt cold block still fails closed through header_reader.
+    let id = ID::new(1, 0);
+    truncate_block(&store, id);
+    let mut corrupt_reader = store.header_reader();
+    assert_corrupt(corrupt_reader.try_iter_change_headers(IdSpan::new(1, 0, 1)));
+    assert_corrupt(store.corrupt_block_error());
+}

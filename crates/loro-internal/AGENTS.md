@@ -153,7 +153,15 @@ over graceful degradation.
   `src/handler/movable_list_apply_delta.rs` applies movable-list diffs for
   `apply_diff`; `src/undo/movable_list.rs` preserves undo identities/anchors:
   [../../context/movable-list-apply-diff.md](../../context/movable-list-apply-diff.md).
-- `src/diff_calc/`: diff calculation when moving between versions. The tree
+- `src/diff_calc/`: diff calculation when moving between versions. `DiffCalculator`
+  holds an optional `ConcurrentImportCache` (counted in `estimated_bytes()` and
+  cleared as a whole by any `reclaim_cold_caches` pass, `free_diff_calculator()`,
+  linear/critical imports including `direct_import::try_apply`, sync points
+  where `covered_frontiers` becomes critical for `after \ covered_vv`, and
+  import rollbacks) that advances cached `RichtextDiffCalculator`s incrementally
+  via `OpLog::try_iter_changes_causally_in_span` for small concurrent text
+  deltas (`<= 64` ops) with no intervening critical version (#1430), verifying
+  each new op still covers `base_vv` before trusting the cached base. The tree
   calculator's cache transitions:
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:
