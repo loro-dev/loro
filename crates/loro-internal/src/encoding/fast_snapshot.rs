@@ -414,6 +414,9 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
             super::counter_snapshot::decode(cache_guard.oplog, shallow_root_state_bytes)?;
         let state_frontiers;
         if shallow_root_state_bytes.is_empty() {
+            if cache_guard.oplog.is_shallow() {
+                return Err(LoroError::DecodeDataCorruptionError);
+            }
             ensure_cov::notify_cov("loro_internal::import::snapshot::normal");
             if let Some(bytes) = state_bytes {
                 state.store.decode(bytes)?;
@@ -421,11 +424,18 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
             state_frontiers = cache_guard.oplog.frontiers().clone();
         } else {
             ensure_cov::notify_cov("loro_internal::import::snapshot::gc");
+            let oplog_shallow_frontiers = cache_guard.oplog.dag().shallow_since_frontiers().clone();
             let shallow_root_state_frontiers = state.store.decode_gc(
                 shallow_root_state_bytes.clone(),
-                cache_guard.oplog.dag().shallow_since_frontiers().clone(),
+                oplog_shallow_frontiers.clone(),
                 doc.config.clone(),
             )?;
+            if shallow_root_state_frontiers
+                .as_ref()
+                .is_some_and(|f| f != &oplog_shallow_frontiers)
+            {
+                return Err(LoroError::DecodeDataCorruptionError);
+            }
             state.store.decode_state_by_two_bytes(
                 shallow_root_state_bytes,
                 state_bytes

@@ -1,6 +1,6 @@
 # Internal Encoding Context
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-19.
 
 Loro has one binary blob envelope, two current binary body formats, two
 recognized-but-unsupported legacy top-level modes, and a separate JSON updates
@@ -642,6 +642,36 @@ the requested heads is not enough: a branch merged later that
 forked below the requested version is concurrent with it. `StateOnly` retains
 history only up to its target, so it uses the target on both sides.
 `crates/loro/tests/shallow_root_critical.rs` checks the property op by op.
+Phase 1 multi-head shallow snapshot support (2026-12-19):
+- **Import**: `ChangeStore::import_all`, `AppDag::set_version_by_fast_snapshot_import`,
+  and `decode_snapshot_inner` accept valid shallow snapshots whose
+  `START_FRONTIERS_KEY` (`sf`) contains multiple concurrent op IDs (a multi-head
+  critical version), while preserving single-head, empty-root, and legacy snapshot
+  compatibility. Every root head is validated against `start_vv`, continuous block
+  reachability, `node.cnt == id.counter`, `node.len == 1` when `f.len() > 1`, and
+  all root-head deps lying strictly inside `start_vv`; mismatched root-state
+  frontiers or missing root-state bytes on a shallow oplog are rejected atomically.
+  `AppDag::shallow_root_frontiers_deps` is `Option<Frontiers>` (`Some` only for
+  single-head roots, `None` for multi-head roots), and
+  `AppDag::try_import_deps_before_shallow_root` plus pending-change replay require
+  imported deps to cover `shallow_since_vv ∪ shallow_since_frontiers` so ops
+  concurrent with any root head are rejected. `OpLog::iter_from_replay_base_causally`
+  clamps against the full shallow root VV (`try_frontiers_to_vv(shallow_since_frontiers)`),
+  covering independent counter-0 multi-head roots where `shallow_since_vv` has all
+  zero counters.
+- **Export (Phase 1 guard)**: All formal exports (`ExportMode::Snapshot`,
+  `ShallowSnapshot`, `StateOnly`, segmented WASM snapshots) remain single-head or
+  empty (`allow_multi_head_clamp = false`). Re-exporting an already-imported
+  multi-head shallow doc succeeds with a single-head root whenever a single-head
+  critical version exists at or above the multi-head root, and otherwise returns
+  `LoroEncodeError::from(LoroError::NotImplemented("exporting shallow snapshot with multi-head root"))`
+  instead of emitting a multi-head blob that older clients panic on or silently
+  losing history. In-process `LoroDoc::fork()` (`CachedShallowRoot::Verbatim`)
+  preserves an imported multi-head shallow root in memory without writing an
+  external blob. Multi-head root selection and encoding exist only in `#[cfg(test)]`
+  helpers (`shallow_snapshot.rs`) and regressions/differential fuzzing in
+  `crates/loro-internal/src/tests/multi_head_shallow_snapshot.rs`.
+
 Because the root state is materialized by a checkout, it is only as correct as
 the checkout's winner metadata (lamport/peer), not just its values: see
 "Winner metadata, not just values" in

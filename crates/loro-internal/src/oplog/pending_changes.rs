@@ -788,6 +788,10 @@ impl OpLog {
                 ChangeState::DependsOnTrimmedHistory => dropped_trimmed = true,
                 ChangeState::Applied => {}
                 ChangeState::CanApplyDirectly => {
+                    if self.change_deps_before_shallow_root(&change)? {
+                        dropped_trimmed = true;
+                        continue;
+                    }
                     newly_applied_ids.push(change.id_last());
                     self.apply_change_from_remote(change, would_affect.as_deref_mut())?;
                 }
@@ -825,6 +829,22 @@ impl OpLog {
 }
 
 impl OpLog {
+    fn change_deps_before_shallow_root(&self, change: &Change) -> loro_common::LoroResult<bool> {
+        if self.dag.shallow_since_vv().is_empty() {
+            return Ok(false);
+        }
+        let vv_latest_ctr = self.dag.vv().get(&change.id.peer).copied().unwrap_or(0);
+        let suffix_deps;
+        let deps = if vv_latest_ctr > change.id.counter {
+            suffix_deps =
+                crate::version::Frontiers::from(ID::new(change.id.peer, vv_latest_ctr - 1));
+            &suffix_deps
+        } else {
+            &change.deps
+        };
+        self.dag.try_import_deps_before_shallow_root(deps)
+    }
+
     /// Try to apply pending changes.
     ///
     /// `new_ids` are the ID of the op that is just applied.
@@ -865,6 +885,14 @@ impl OpLog {
                         &pending_change,
                     ) {
                         ChangeState::CanApplyDirectly => {
+                            if self.change_deps_before_shallow_root(&pending_change.change)? {
+                                let rollback =
+                                    self.import_rollback.as_mut().map(|r| &mut r.pending);
+                                self.pending_changes
+                                    .on_change_discarded(&pending_change.change, rollback);
+                                dropped_trimmed = true;
+                                continue;
+                            }
                             new_ids.push(pending_change.id_last());
                             self.apply_change_from_remote(
                                 pending_change.change,

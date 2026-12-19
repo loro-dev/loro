@@ -5,6 +5,10 @@ pub(crate) mod fast_snapshot;
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;
 mod shallow_snapshot;
+#[cfg(test)]
+pub(crate) use shallow_snapshot::{
+    export_multi_head_shallow_snapshot_for_test, export_multi_head_state_only_snapshot_for_test,
+};
 pub(crate) mod value;
 pub(crate) mod value_register;
 pub(crate) use outdated_encode_reordered::{

@@ -1663,10 +1663,14 @@ impl OpLog {
         // trimmed ops below the root. If `concurrent_old` would reach into
         // that trimmed history we cannot see which containers it touched, so
         // the decision has to stay with the DAG.
-        if !self.dag.shallow_since_vv().is_empty()
-            && !causal_past.includes_vv(&self.dag.shallow_since_vv().to_vv())
-        {
-            return Ok(None);
+        if !self.dag.shallow_since_vv().is_empty() {
+            let shallow_root_vv = self
+                .dag
+                .try_frontiers_to_vv(self.dag.shallow_since_frontiers())?
+                .unwrap_or_else(|| self.dag.shallow_since_vv().to_vv());
+            if !causal_past.includes_vv(&shallow_root_vv) {
+                return Ok(None);
+            }
         }
 
         let new_region = from.diff(to).forward;
@@ -2006,15 +2010,18 @@ impl OpLog {
                 .uncovered_entry_parents(to, to_frontiers, from)?
                 .is_some_and(|uncovered| uncovered.is_empty());
         }
-        if !replay_base_vv.includes_vv(&shallow_since_vv) {
-            // The replay base cannot point before shallow history because those
-            // ops are no longer available to the causal iterator.
-            replay_base_frontiers = self.dag.shallow_since_frontiers().clone();
-            replay_base_vv = self
+        if !self.dag.shallow_since_vv().is_empty() {
+            let shallow_root_vv = self
                 .dag
-                .try_frontiers_to_vv(&replay_base_frontiers)?
-                .unwrap_or(shallow_since_vv);
-            replay_base_is_critical = false;
+                .try_frontiers_to_vv(self.dag.shallow_since_frontiers())?
+                .unwrap_or_else(|| shallow_since_vv.clone());
+            if !replay_base_vv.includes_vv(&shallow_root_vv) {
+                // The replay base cannot point before the shallow root because
+                // earlier ops are trimmed or baked into the root state.
+                replay_base_frontiers = self.dag.shallow_since_frontiers().clone();
+                replay_base_vv = shallow_root_vv;
+                replay_base_is_critical = false;
+            }
         }
 
         // Set after the shallow adjustment above: only then does `replay_base_vv` still
