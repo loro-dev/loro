@@ -155,12 +155,13 @@ over graceful degradation.
   [../../context/movable-list-apply-diff.md](../../context/movable-list-apply-diff.md).
 - `src/diff_calc/`: diff calculation when moving between versions. `DiffCalculator`
   holds an optional `ConcurrentImportCache` (counted in `estimated_bytes()` and
-  cleared by `reclaim_cold_caches(0)`, `free_diff_calculator()`, linear/critical
-  imports including `direct_import::try_apply`, and import rollbacks) that
-  advances cached `RichtextDiffCalculator`s incrementally via
-  `OpLog::try_iter_changes_causally_in_span` across consecutive concurrent text
-  imports with no intervening critical version (#1430), verifying each new op
-  still covers `base_vv` before trusting the cached base. The tree
+  cleared as a whole by any `reclaim_cold_caches` pass, `free_diff_calculator()`,
+  linear/critical imports including `direct_import::try_apply`, sync points
+  where `covered_frontiers` becomes critical for `after \ covered_vv`, and
+  import rollbacks) that advances cached `RichtextDiffCalculator`s incrementally
+  via `OpLog::try_iter_changes_causally_in_span` for small concurrent text
+  deltas (`<= 64` ops) with no intervening critical version (#1430), verifying
+  each new op still covers `base_vv` before trusting the cached base. The tree
   calculator's cache transitions:
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:

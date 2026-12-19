@@ -72,3 +72,40 @@ fn concurrent_text_import_has_linear_scan_work() {
         check(&peers, true);
     }
 }
+
+#[test]
+fn unbalanced_three_peer_branches_stay_linear() {
+    for n in [128usize, 256, 512, 1024] {
+        let mut updates = Vec::with_capacity(3);
+        for (peer, len) in [(1u64, 2 * n), (2, 2 * n), (3, n)] {
+            let d = LoroDoc::new_auto_commit();
+            d.set_peer_id(peer).unwrap();
+            for _ in 0..len {
+                d.get_text("text")
+                    .insert_unicode(0, ["a", "b", "c"][peer as usize - 1])
+                    .unwrap();
+                d.commit_then_renew();
+            }
+            updates.push(d.export(ExportMode::all_updates()).unwrap());
+        }
+        let expected = format!(
+            "{}{}{}",
+            "a".repeat(2 * n),
+            "b".repeat(2 * n),
+            "c".repeat(n)
+        );
+        for cold in [false, true] {
+            let d = LoroDoc::new_auto_commit();
+            d.import(&updates[0]).unwrap();
+            d.import(&updates[1]).unwrap();
+            if cold {
+                d.free_diff_calculator();
+            }
+            REPLAY_SCAN_STEPS.with(|c| c.set(0));
+            d.import(&updates[2]).unwrap();
+            let scans = REPLAY_SCAN_STEPS.with(|c| c.get());
+            assert!(scans < 20 * n * 3, "n={n} cold={cold} scans={scans}");
+            assert_eq!(d.get_text("text").to_string(), expected);
+        }
+    }
+}

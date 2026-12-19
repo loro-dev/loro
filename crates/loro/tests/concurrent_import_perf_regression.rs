@@ -16,24 +16,11 @@ fn nested_text(doc: &LoroDoc) -> LoroText {
 }
 
 fn apply_text_delta(shadow: &mut String, delta: &[TextDelta]) {
-    let mut chars: Vec<char> = shadow.chars().collect();
-    let mut idx = 0usize;
-    for item in delta {
-        match item {
-            TextDelta::Retain { retain, .. } => {
-                idx += *retain;
-            }
-            TextDelta::Insert { insert, .. } => {
-                let inserted: Vec<char> = insert.chars().collect();
-                chars.splice(idx..idx, inserted.iter().copied());
-                idx += inserted.len();
-            }
-            TextDelta::Delete { delete } => {
-                chars.drain(idx..idx + *delete);
-            }
-        }
-    }
-    *shadow = chars.into_iter().collect();
+    let doc = LoroDoc::new();
+    let text = doc.get_text("shadow");
+    text.insert(0, shadow).unwrap();
+    text.apply_delta(delta).unwrap();
+    *shadow = text.to_string();
 }
 
 /// Regression test for #1437:
@@ -320,22 +307,146 @@ fn issue_1430_continuous_interleaved_text_convergence_events_history_and_edge_ca
         server.try_attach().unwrap();
         assert_eq!(server.get_text("text").to_string(), expected_str);
 
-        // Verify hard MemoryBudget import rejection rolls back cleanly and keeps doc usable.
-        let budgeted = server.fork();
-        budgeted.set_memory_budget(MemoryBudget {
+        // Verify hard MemoryBudget import rejection on a warm doc with active
+        // ConcurrentImportCache actually rejects, rolls back state/vv and clears
+        // the cache, and allows retry to succeed and converge.
+        let warm_a = LoroDoc::new();
+        let warm_b = LoroDoc::new();
+        warm_a.set_peer_id(101).unwrap();
+        warm_b.set_peer_id(102).unwrap();
+        warm_a.get_text("text").insert(0, "seed").unwrap();
+        warm_a.commit();
+        warm_b
+            .import(&warm_a.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let mut inflight_a: Option<Vec<u8>> = None;
+        let mut inflight_b: Option<Vec<u8>> = None;
+        for _ in 0..6 {
+            let va = warm_a.oplog_vv();
+            warm_a.get_text("text").insert(1, "a").unwrap();
+            warm_a.commit();
+            let ua = warm_a.export(ExportMode::updates(&va)).unwrap();
+            let vb = warm_b.oplog_vv();
+            warm_b.get_text("text").insert(1, "b").unwrap();
+            warm_b.commit();
+            let ub = warm_b.export(ExportMode::updates(&vb)).unwrap();
+            if let Some(u) = inflight_a.replace(ub) {
+                warm_a.import(&u).unwrap();
+            }
+            if let Some(u) = inflight_b.replace(ua) {
+                warm_b.import(&u).unwrap();
+            }
+        }
+        let cache_bytes_before = warm_a.memory_stats().diff_calc_bytes;
+        assert!(cache_bytes_before > 512);
+        let vv_before = warm_a.oplog_vv();
+        let delta_before = warm_a.get_text("text").to_delta();
+        let reject_update = inflight_a.take().unwrap();
+        warm_a.set_memory_budget(MemoryBudget {
             max_doc_bytes: Some(1),
             ..Default::default()
         });
-        let va = a.oplog_vv();
-        a.get_text("text").insert(0, "extra").unwrap();
-        a.commit();
-        let extra = a.export(ExportMode::updates(&va)).unwrap();
-        let _ = budgeted.import(&extra); // may reject under 1-byte hard limit
-        budgeted.set_memory_budget(MemoryBudget::default());
-        budgeted.import(&extra).unwrap();
+        assert!(warm_a.import(&reject_update).is_err());
+        assert_eq!(warm_a.oplog_vv(), vv_before);
+        assert_eq!(warm_a.get_text("text").to_delta(), delta_before);
+        assert!(
+            warm_a.memory_stats().diff_calc_bytes < cache_bytes_before,
+            "hard-budget rollback must clear concurrent_import_cache"
+        );
+        warm_a.set_memory_budget(MemoryBudget::default());
+        warm_a.import(&reject_update).unwrap();
+        let retry_oracle = LoroDoc::new();
+        retry_oracle
+            .import(&warm_a.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
         assert_eq!(
-            budgeted.get_text("text").to_string(),
-            a.get_text("text").to_string()
+            warm_a.get_text("text").to_delta(),
+            retry_oracle.get_text("text").to_delta()
         );
     }
+}
+
+/// Regression for periodic full-sync memory retention:
+/// When two peers fully sync between rounds and then each edit concurrently,
+/// `ConcurrentImportCache` must detect the sync point at `covered_vv` and reset
+/// its base instead of accumulating unbounded tracker history.
+#[test]
+fn periodic_full_sync_resets_concurrent_import_cache_memory() {
+    let a = LoroDoc::new();
+    let b = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    b.set_peer_id(2).unwrap();
+    let replace_all = |doc: &LoroDoc, k: usize| -> Vec<u8> {
+        let vv = doc.oplog_vv();
+        let t = doc.get_text("t0");
+        if t.len_unicode() > 0 {
+            t.delete(0, t.len_unicode()).unwrap();
+        }
+        t.insert(0, &format!("{:04}{k:04}", doc.peer_id()).repeat(4))
+            .unwrap();
+        doc.commit();
+        doc.export(ExportMode::updates(&vv)).unwrap()
+    };
+    let init = replace_all(&a, 0);
+    b.import(&init).unwrap();
+
+    for k in 1..=256 {
+        let ua = replace_all(&a, k);
+        let ub = replace_all(&b, k);
+        a.import(&ub).unwrap();
+        b.import(&ua).unwrap();
+        assert_eq!(a.oplog_vv(), b.oplog_vv());
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+    }
+    let cache_bytes = a.memory_stats().diff_calc_bytes;
+    assert!(
+        cache_bytes < 32_768,
+        "periodic sync must not accumulate unbounded diff_calc_bytes, got {cache_bytes}"
+    );
+}
+
+/// Regression for Stage 1 soft-watermark reclamation:
+/// `ConcurrentImportCache` must be dropped as a whole when soft-watermark
+/// reclamation runs (`keep_hot > 0`), without requiring manual `reclaim_memory()`.
+#[test]
+fn soft_watermark_reclaims_concurrent_import_cache() {
+    let a = LoroDoc::new();
+    let b = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    b.set_peer_id(2).unwrap();
+    let edit_many = |doc: &LoroDoc, n: usize, size: usize, k: usize| -> Vec<u8> {
+        let vv = doc.oplog_vv();
+        for i in 0..n {
+            let t = doc.get_text(format!("t{i}"));
+            if t.len_unicode() > 0 {
+                t.delete(0, t.len_unicode()).unwrap();
+            }
+            t.insert(0, &format!("{:04}{k:04}", doc.peer_id()).repeat(size))
+                .unwrap();
+        }
+        doc.commit();
+        doc.export(ExportMode::updates(&vv)).unwrap()
+    };
+    let init = edit_many(&a, 1, 1, 0);
+    b.import(&init).unwrap();
+    for k in 1..=4 {
+        let ua = edit_many(&a, 64, 128, k);
+        let ub = edit_many(&b, 64, 128, k);
+        a.import(&ub).unwrap();
+        b.import(&ua).unwrap();
+    }
+    let pre = a.memory_stats().diff_calc_bytes;
+    assert!(
+        pre > 64_000,
+        "expected populated concurrent cache, got {pre}"
+    );
+
+    a.set_memory_budget(MemoryBudget::default().with_watermarks(100_000, 50_000));
+    a.get_map("m").insert("a", 1).unwrap();
+    a.commit();
+    let after_soft = a.memory_stats().diff_calc_bytes;
+    assert!(
+        after_soft < 1_024,
+        "Stage 1 soft-watermark reclamation must clear concurrent_import_cache, pre={pre} after_soft={after_soft}"
+    );
 }

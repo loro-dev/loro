@@ -62,11 +62,17 @@ struct CachedContainerCalc {
 /// Calculate the diff between two versions. given [OpLog][super::oplog::OpLog]
 /// and [AppState][super::state::AppState].
 ///
+/// Maximum number of new ops (`after \ covered_vv`) allowed on the incremental
+/// `ConcurrentImportCache` fast path. Larger bulk concurrent branches fall back
+/// to a fresh `DagCausalIter` replay so its peer-ordering avoids O(M * N) Fugue
+/// right-origin scans (`tests::replay_order`).
+const MAX_INCREMENTAL_CONCURRENT_DELTA_OPS: i64 = 64;
+
 /// Cached CRDT trackers kept across consecutive concurrent forward imports
 /// while no critical version separates them (e.g. two peers continuously
-/// interleaving edits without fully syncing). Dropped as soon as a forward
-/// import has a critical `before` version, a rollback occurs, or memory
-/// pressure reclaims diff caches.
+/// interleaving edits without fully syncing). Dropped as soon as `before` or
+/// the previous `covered_vv` becomes critical (peers synced), a rollback
+/// occurs, or memory pressure reclaims diff caches.
 #[derive(Debug)]
 struct ConcurrentImportCache {
     /// Critical replay base `V_base` from which all cached trackers were seeded.
@@ -75,6 +81,9 @@ struct ConcurrentImportCache {
     /// Version vector up to which all ops of cached containers in `(base_vv, covered_vv]`
     /// have been applied.
     covered_vv: VersionVector,
+    /// Exact frontiers corresponding to `covered_vv`, used to detect sync points
+    /// occurring between two consecutive concurrent imports in O(|after \ covered_vv|).
+    covered_frontiers: Frontiers,
     trackers: FxHashMap<ContainerIdx, RichtextDiffCalculator>,
 }
 
@@ -85,7 +94,8 @@ impl ConcurrentImportCache {
                 + std::mem::size_of::<RichtextDiffCalculator>()
                 + 8);
         let tracker_bytes: usize = self.trackers.values().map(|t| t.estimated_bytes()).sum();
-        let vv_bytes = (self.base_vv.len() + self.covered_vv.len()) * 16;
+        let vv_bytes = (self.base_vv.len() + self.covered_vv.len()) * 16
+            + self.covered_frontiers.len() * std::mem::size_of::<ID>();
         std::mem::size_of::<Self>()
             .saturating_add(map_table_bytes)
             .saturating_add(tracker_bytes)
@@ -272,9 +282,9 @@ impl DiffCalculator {
         } else if self.calculators.is_empty() && self.calculators.capacity() > 0 {
             self.calculators.shrink_to_fit();
         }
-        if keep_hot == 0 {
-            self.concurrent_import_cache = None;
-        }
+        // `concurrent_import_cache` is an easily rebuilt acceleration cache;
+        // drop it as a whole on any Stage 1/2/full reclamation pass.
+        self.concurrent_import_cache = None;
         before.saturating_sub(self.estimated_bytes())
     }
 
@@ -336,17 +346,35 @@ impl DiffCalculator {
                     self.concurrent_import_cache = None;
                 }
                 Some(_) => {
-                    let changed = changed_containers_between(oplog, before, after)?;
+                    // Check whether peers reached a full sync point at `covered_vv`
+                    // between the previous import and this one: if every change in
+                    // `after \ covered_vv` covers `covered_frontiers`, then `covered_vv`
+                    // is critical and all older tracker history can be discarded cleanly
+                    // via a small fresh replay from `covered_vv`.
+                    let covered_is_critical = {
+                        let cache = self.concurrent_import_cache.as_ref().unwrap();
+                        cache.covered_vv != *after
+                            && oplog
+                                .uncovered_entry_parents(
+                                    &cache.covered_vv,
+                                    &cache.covered_frontiers,
+                                    after,
+                                )?
+                                .is_some_and(|u| u.is_empty())
+                    };
+                    if covered_is_critical {
+                        self.concurrent_import_cache = None;
+                    }
+                    let changed = if self.concurrent_import_cache.is_some() {
+                        changed_containers_between(oplog, before, after)?
+                    } else {
+                        FxHashSet::default()
+                    };
                     let all_cached = !changed.is_empty()
                         && self.concurrent_import_cache.as_ref().is_some_and(|c| {
                             if !changed.iter().all(|idx| c.trackers.contains_key(idx)) {
                                 return false;
                             }
-                            // Only advance incrementally when the new delta is small relative
-                            // to a full replay. A large bulk concurrent branch (e.g. merging
-                            // thousands of offline ops at the same position) benefits from
-                            // `DagCausalIter`'s peer-ordered fresh replay to avoid O(M * N)
-                            // Fugue right-origin scans (see `tests::replay_order`).
                             let delta_ops: i64 = c
                                 .covered_vv
                                 .diff(after)
@@ -354,17 +382,7 @@ impl DiffCalculator {
                                 .values()
                                 .map(|s| s.content_len() as i64)
                                 .sum();
-                            if delta_ops <= 256 {
-                                return true;
-                            }
-                            let total_replay_ops: i64 = c
-                                .base_vv
-                                .diff(after)
-                                .forward
-                                .values()
-                                .map(|s| s.content_len() as i64)
-                                .sum();
-                            delta_ops.saturating_mul(4) < total_replay_ops
+                            delta_ops <= MAX_INCREMENTAL_CONCURRENT_DELTA_OPS
                         });
                     if all_cached {
                         let cache = self.concurrent_import_cache.as_mut().unwrap();
@@ -413,6 +431,7 @@ impl DiffCalculator {
                         }
                         if base_still_critical {
                             cache.covered_vv = after.clone();
+                            cache.covered_frontiers = after_frontiers.clone();
                             let info = DiffCalcVersionInfo {
                                 from_vv: before,
                                 to_vv: after,
@@ -851,6 +870,7 @@ impl DiffCalculator {
             (!trackers.is_empty()).then(|| ConcurrentImportCache {
                 base_vv: replay_base,
                 covered_vv: after.clone(),
+                covered_frontiers: after_frontiers.clone(),
                 trackers,
             })
         } else {
@@ -3662,6 +3682,123 @@ fn concurrent_import_cache_hits_on_interleaved_edits_and_clears_on_sync() {
     );
     assert_eq!(ta.to_string(), tb.to_string());
     assert_eq!(ta.to_string(), server.get_text("text").to_string());
+}
+
+#[test]
+fn warm_concurrent_cache_hit_hard_rollback_and_late_branch() {
+    use crate::{cursor::PosType, encoding::ExportMode, LoroDoc, MemoryBudget};
+
+    for late in [false, true] {
+        let a = LoroDoc::new_auto_commit();
+        a.set_peer_id(1).unwrap();
+        let c = a.fork();
+        c.set_peer_id(3).unwrap();
+        c.get_text("t").insert_unicode(0, "C").unwrap();
+        c.commit_then_renew();
+
+        a.get_text("t").insert_unicode(0, "prefix").unwrap();
+        a.commit_then_renew();
+        let b = a.fork();
+        b.set_peer_id(2).unwrap();
+
+        // Keep peers in an unresolved lag=1 concurrent window above the non-empty
+        // "prefix" base so `covered_vv` is NOT critical and the next import hits the cache.
+        let mut to_a: Option<Vec<u8>> = None;
+        let mut to_b: Option<Vec<u8>> = None;
+        for _ in 0..5 {
+            let va = a.oplog_vv();
+            a.get_text("t").insert_unicode(1, "a").unwrap();
+            a.commit_then_renew();
+            let ua = a.export(ExportMode::updates(&va)).unwrap();
+
+            let vb = b.oplog_vv();
+            b.get_text("t").insert_unicode(1, "b").unwrap();
+            b.commit_then_renew();
+            let ub = b.export(ExportMode::updates(&vb)).unwrap();
+
+            if let Some(u) = to_a.replace(ub) {
+                a.import(&u).unwrap();
+            }
+            if let Some(u) = to_b.replace(ua) {
+                b.import(&u).unwrap();
+            }
+        }
+        let base = a
+            .diff_calculator
+            .lock()
+            .concurrent_import_cache
+            .as_ref()
+            .unwrap()
+            .base_vv
+            .clone();
+        assert!(!base.is_empty());
+
+        let hits = CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get());
+        if late {
+            // Peer C's op is below non-empty `base_vv`: cache must invalidate without a hit.
+            a.import(&c.export(ExportMode::all_updates()).unwrap())
+                .unwrap();
+            assert_eq!(hits, CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get()));
+            assert!(a
+                .diff_calculator
+                .lock()
+                .concurrent_import_cache
+                .as_ref()
+                .is_none_or(|cache| cache.base_vv.is_empty()));
+        } else {
+            // Next update from B hits the warm cache, then fails hard budget and rolls back,
+            // clearing the cache; retrying with a different update reusing the same op id succeeds.
+            let inflight = to_a.take().unwrap();
+            a.import(&inflight).unwrap();
+            let v = b.oplog_vv();
+            let b2 = b.fork();
+            b2.set_peer_id(2).unwrap();
+            a.get_text("t").insert_unicode(1, "local").unwrap();
+            a.commit_then_renew();
+            let mut x = 4u64;
+            let payload: String = (0..100_000)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (65 + ((x >> 32) % 26) as u8) as char
+                })
+                .collect();
+            b.get_text("t")
+                .mark(0, 1, "bold", payload.into(), PosType::Unicode)
+                .unwrap();
+            b.commit_then_renew();
+            let bad = b.export(ExportMode::updates(&v)).unwrap();
+
+            let old = a.get_text("t").get_delta();
+            let vv = a.oplog_vv();
+            let hits_before_bad = CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get());
+            a.set_memory_budget(
+                MemoryBudget::default().with_max_doc_bytes(a.memory_stats().total_bytes + 30_000),
+            );
+            assert!(a.diff_calculator.lock().concurrent_import_cache.is_some());
+            assert!(a.import(&bad).is_err());
+            assert_eq!(
+                hits_before_bad + 1,
+                CONCURRENT_IMPORT_CACHE_HITS.with(|n| n.get())
+            );
+            assert!(a.diff_calculator.lock().concurrent_import_cache.is_none());
+            assert_eq!(a.oplog_vv(), vv);
+            assert_eq!(a.get_text("t").get_delta(), old);
+
+            a.set_memory_budget(Default::default());
+            b2.get_text("t").insert_unicode(1, "different").unwrap();
+            b2.commit_then_renew();
+            a.import(&b2.export(ExportMode::updates(&v)).unwrap())
+                .unwrap();
+        }
+        let oracle = LoroDoc::new_auto_commit();
+        oracle
+            .import(&a.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        assert_eq!(
+            a.get_text("t").get_delta(),
+            oracle.get_text("t").get_delta()
+        );
+    }
 }
 
 #[cfg(test)]
