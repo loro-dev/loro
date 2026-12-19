@@ -983,6 +983,13 @@ impl AppDag {
             return Ok(true);
         }
 
+        // If every dep is already known in `self.vv`, we can definitively tell
+        // whether `deps` lies before the shallow root (e.g. a proper subset of a
+        // multi-head root whose partial VV is unavailable because history was trimmed).
+        if self.is_before_shallow_root(deps) && deps.iter().all(|id| self.vv.includes_id(id)) {
+            return Ok(true);
+        }
+
         let mut required_vv = VersionVector::from_im_vv(&self.shallow_since_vv);
         for id in self.shallow_since_frontiers.iter() {
             required_vv.extend_to_include_last_id(id);
@@ -1556,6 +1563,22 @@ impl AppDag {
             let target_vv = self.try_ensure_vv_for(&x)?;
             vv.extend_to_include_vv(target_vv.iter());
             vv.extend_to_include_last_id(id);
+        }
+
+        // For a multi-head shallow root, `compute_vv_dfs` seeds each root head's
+        // trimmed dependencies with the full `shallow_since_vv`, which is exact
+        // only once all heads of `shallow_since_frontiers` are covered. A proper
+        // subset of the root cannot reconstruct its exact causal past when
+        // history was trimmed, so report it unavailable rather than fabricating
+        // a VV.
+        if self.shallow_since_frontiers.len() > 1
+            && !self
+                .shallow_since_frontiers
+                .iter()
+                .all(|h| vv.includes_id(h))
+            && self.shallow_since_vv.iter().any(|(_, &c)| c > 0)
+        {
+            return Ok(None);
         }
 
         Ok(Some(vv))

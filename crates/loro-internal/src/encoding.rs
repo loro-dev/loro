@@ -955,6 +955,14 @@ pub(crate) fn check_target_version_reachable(
     Ok(())
 }
 
+pub(crate) fn export_state_only_snapshot_at_shallow_root_for_check(
+    doc: &LoroDoc,
+    shallow_root: &Frontiers,
+) -> Result<fast_snapshot::Snapshot, LoroEncodeError> {
+    check_target_version_reachable(doc, shallow_root)?;
+    shallow_snapshot::export_state_only_snapshot_at_shallow_root_for_check(doc, shallow_root)
+}
+
 pub(crate) fn export_state_only_snapshot(
     doc: &LoroDoc,
     f: &Frontiers,

@@ -734,13 +734,31 @@ pub(crate) fn export_state_only_snapshot_inner(
     doc: &LoroDoc,
     target_frontiers: &Frontiers,
 ) -> Result<(Snapshot, Frontiers), LoroEncodeError> {
+    export_state_only_snapshot_with_clamp(doc, target_frontiers, false)
+}
+
+/// Internal in-process state-only snapshot at the document's existing shallow
+/// root, used only by `LoroDoc::check_state_diff_calc_consistency_slow` (never
+/// serialized to external bytes).
+pub(crate) fn export_state_only_snapshot_at_shallow_root_for_check(
+    doc: &LoroDoc,
+    shallow_root: &Frontiers,
+) -> Result<Snapshot, LoroEncodeError> {
+    export_state_only_snapshot_with_clamp(doc, shallow_root, true).map(|(s, _)| s)
+}
+
+fn export_state_only_snapshot_with_clamp(
+    doc: &LoroDoc,
+    target_frontiers: &Frontiers,
+    allow_multi_head_clamp: bool,
+) -> Result<(Snapshot, Frontiers), LoroEncodeError> {
     let oplog = doc.oplog().lock();
     let (start_from, root_vv, start_vv) = resolve_shallow_start(
         &oplog,
         target_frontiers,
         target_frontiers,
         "export_state_only_snapshot",
-        false,
+        allow_multi_head_clamp,
     )?;
 
     let to_vv = frontiers_to_vv_for_export(&oplog, target_frontiers, "export_state_only_snapshot")?;

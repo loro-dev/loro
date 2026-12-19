@@ -812,7 +812,11 @@ fn apply_random_op(doc: &LoroDoc, rng: &mut Lcg, step: usize) {
         }
         _ => {
             let tree = doc.get_tree("tree");
-            let nodes: Vec<TreeID> = tree.nodes();
+            let nodes: Vec<TreeID> = tree
+                .nodes()
+                .into_iter()
+                .filter(|id| !tree.is_node_deleted(id).unwrap_or(true))
+                .collect();
             match rng.below(4) {
                 0 if !nodes.is_empty() => {
                     let target = nodes[rng.below(nodes.len())];
@@ -1089,4 +1093,213 @@ fn multi_head_shallow_differential_fuzz() {
     assert!(multi_head_independent_hits > 0);
     assert!(multi_head_checkout_checks > 0);
     assert!(multi_head_sync_rounds > 0);
+}
+
+#[test]
+fn partial_multi_head_root_frontiers_to_vv_does_not_fabricate_history() {
+    let a = peer(11);
+    let b = peer(22);
+    for d in [&a, &b] {
+        d.get_map("m").insert("a", 1).unwrap();
+        d.commit_then_renew();
+        d.get_map("m").insert("b", 2).unwrap();
+        d.commit_then_renew();
+    }
+    let a_only = a.oplog_frontiers();
+    let b_only = b.oplog_frontiers();
+    sync(&a, &b);
+    let root = a.oplog_frontiers();
+    let full_root_vv = a.oplog_vv();
+    assert_eq!(root.len(), 2);
+
+    // Add a post-root edit so we also check post-root VV resolution.
+    a.get_map("m").insert("after", 3).unwrap();
+    a.commit_then_renew();
+    let post_root_f = a.oplog_frontiers();
+    let post_root_vv = a.oplog_vv();
+
+    let (blob, actual) =
+        export_multi_head_shallow_snapshot_for_test(&a, &root, Some(true)).unwrap();
+    assert_eq!(actual, root);
+
+    let d = peer(3);
+    d.import(&blob).unwrap();
+
+    // Proper subsets of a trimmed multi-head root cannot reconstruct their exact
+    // causal past, so public VV queries must report None rather than fabricating
+    // the other peer's trimmed prefix.
+    assert_eq!(d.try_frontiers_to_vv(&a_only).unwrap(), None);
+    assert_eq!(d.frontiers_to_vv(&a_only), None);
+    assert_eq!(d.try_frontiers_to_vv(&b_only).unwrap(), None);
+    assert!(d.cmp_frontiers(&a_only, &b_only).is_err());
+
+    // The complete multi-head root and post-root versions resolve accurately.
+    assert_eq!(d.try_frontiers_to_vv(&root).unwrap(), Some(full_root_vv));
+    assert_eq!(
+        d.try_frontiers_to_vv(&post_root_f).unwrap(),
+        Some(post_root_vv)
+    );
+}
+
+#[test]
+fn multi_head_rejects_non_critical_retained_tail_single_and_two_crossing() {
+    // Case A: C depends only on A (misses B), tested with both replay-only and overlay snapshots.
+    for overlay in [false, true] {
+        let a = peer(11);
+        let b = peer(22);
+        a.get_text("t").insert(0, "a", PosType::Unicode).unwrap();
+        a.commit_then_renew();
+        b.get_text("t").insert(0, "b", PosType::Unicode).unwrap();
+        b.commit_then_renew();
+        let c = a.fork();
+        c.set_peer_id(33).unwrap();
+        c.get_text("t").delete(0, 1, PosType::Unicode).unwrap();
+        c.commit_then_renew();
+
+        sync(&a, &b);
+        let root = a.oplog_frontiers();
+        assert_eq!(root.len(), 2);
+
+        let template = a.fork();
+        template.set_peer_id(33).unwrap();
+        let pos = template.get_text("t").to_string().find('a').unwrap();
+        template
+            .get_text("t")
+            .delete(pos, 1, PosType::Unicode)
+            .unwrap();
+        template.commit_then_renew();
+        let (good, actual) =
+            export_multi_head_shallow_snapshot_for_test(&template, &root, Some(overlay)).unwrap();
+        assert_eq!(actual, root);
+
+        let mut sections = shallow_sections(&good);
+        let meta = LoroDoc::decode_import_blob_meta(&good, false).unwrap();
+        sync(&a, &c);
+        sections.oplog_bytes = a
+            .oplog()
+            .lock()
+            .export_change_store_from(&meta.partial_start_vv, &root);
+        let bad = assemble_snapshot_blob(&sections);
+
+        let target = peer(5);
+        assert!(
+            target.import(&bad).is_err(),
+            "overlay={overlay}: incomplete tail depending only on A must be rejected"
+        );
+        assert!(!target.is_shallow());
+        assert_eq!(target.oplog_vv(), VersionVector::default());
+        assert_eq!(target.shallow_since_frontiers(), Frontiers::default());
+        // Still usable after atomic rollback.
+        target.import(&good).unwrap();
+        assert_eq!(target.get_deep_value(), template.get_deep_value());
+    }
+
+    // Case B: Two crossing changes (C sees only A, D sees only B) whose combined
+    // final VV covers {A, B}, tested in both replay-only and overlay modes.
+    for overlay in [false, true] {
+        let a = peer(11);
+        let b = peer(22);
+        a.get_text("t").insert(0, "a", PosType::Unicode).unwrap();
+        a.commit_then_renew();
+        b.get_text("t").insert(0, "b", PosType::Unicode).unwrap();
+        b.commit_then_renew();
+        let c = a.fork();
+        c.set_peer_id(33).unwrap();
+        let d = b.fork();
+        d.set_peer_id(44).unwrap();
+        for x in [&c, &d] {
+            x.get_text("t").delete(0, 1, PosType::Unicode).unwrap();
+            x.commit_then_renew();
+        }
+
+        sync(&a, &b);
+        let root = a.oplog_frontiers();
+        assert_eq!(root.len(), 2);
+
+        let oa = a.fork();
+        oa.set_peer_id(33).unwrap();
+        let ob = b.fork();
+        ob.set_peer_id(44).unwrap();
+        for (x, ch) in [(&oa, 'a'), (&ob, 'b')] {
+            let pos = x.get_text("t").to_string().find(ch).unwrap();
+            x.get_text("t").delete(pos, 1, PosType::Unicode).unwrap();
+            x.commit_then_renew();
+        }
+        sync(&oa, &ob);
+        sync(&c, &d);
+
+        let (good, actual) =
+            export_multi_head_shallow_snapshot_for_test(&oa, &root, Some(overlay)).unwrap();
+        assert_eq!(actual, root);
+
+        let mut sections = shallow_sections(&good);
+        let meta = LoroDoc::decode_import_blob_meta(&good, false).unwrap();
+        sections.oplog_bytes = c
+            .oplog()
+            .lock()
+            .export_change_store_from(&meta.partial_start_vv, &root);
+        let bad = assemble_snapshot_blob(&sections);
+
+        let target = peer(5);
+        assert!(
+            target.import(&bad).is_err(),
+            "overlay={overlay}: two crossing changes must be rejected"
+        );
+        assert!(!target.is_shallow());
+        assert_eq!(target.oplog_vv(), VersionVector::default());
+        assert_eq!(target.shallow_since_frontiers(), Frontiers::default());
+        target.import(&good).unwrap();
+        assert_eq!(target.get_deep_value(), oa.get_deep_value());
+    }
+}
+
+#[test]
+fn multi_head_valid_concurrent_text_deletes_and_consistency_check() {
+    for i in 0..12 {
+        let a = peer(1);
+        let b = peer(2);
+        a.get_text("t")
+            .insert(0, "hello", PosType::Unicode)
+            .unwrap();
+        a.commit_then_renew();
+        b.get_text("t")
+            .insert(0, "world", PosType::Unicode)
+            .unwrap();
+        b.commit_then_renew();
+        sync(&a, &b);
+        let root = a.oplog_frontiers();
+        a.get_text("t").delete(i % 7, 3, PosType::Unicode).unwrap();
+        a.commit_then_renew();
+        b.get_text("t")
+            .insert((i * 3) % 11, "abc", PosType::Unicode)
+            .unwrap();
+        b.commit_then_renew();
+        sync(&a, &b);
+
+        let (blob, actual) =
+            export_multi_head_shallow_snapshot_for_test(&a, &root, Some(i % 2 == 0)).unwrap();
+        assert_eq!(actual, root);
+        let d = peer(3);
+        d.import(&blob).unwrap();
+        assert_eq!(d.get_deep_value(), a.get_deep_value());
+        d.checkout(&root).unwrap();
+        assert_eq!(
+            d.get_deep_value(),
+            a.fork_at(&root).unwrap().get_deep_value()
+        );
+        d.checkout_to_latest();
+        assert_eq!(d.get_deep_value(), a.get_deep_value());
+    }
+
+    // Public consistency check must work on an imported multi-head shallow doc
+    // without relaxing formal external export restrictions.
+    let (a, _, root, ..) = build_seed_a1_b1_a2_b2();
+    let (blob, actual) =
+        export_multi_head_shallow_snapshot_for_test(&a, &root, Some(false)).unwrap();
+    assert_eq!(actual, root);
+    let d = peer(5);
+    d.import(&blob).unwrap();
+    assert_eq!(a.get_deep_value(), d.get_deep_value());
+    d.check_state_diff_calc_consistency_slow();
+    assert!(d.export(ExportMode::Snapshot).is_err());
 }

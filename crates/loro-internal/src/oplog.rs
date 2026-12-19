@@ -1601,6 +1601,69 @@ impl OpLog {
         Ok(Some(uncovered))
     }
 
+    /// For a multi-head shallow snapshot, verify that every retained change above
+    /// the shallow root is causally after all heads of `shallow_since_frontiers`
+    /// (spec L12 entry-change check). Single-head and non-shallow snapshots skip
+    /// this scan.
+    pub(crate) fn validate_multi_head_shallow_tail(&self) -> Result<(), LoroError> {
+        let root_frontiers = self.dag.shallow_since_frontiers();
+        if root_frontiers.len() <= 1 {
+            return Ok(());
+        }
+
+        let mut root_vv = self.dag.shallow_since_vv().to_vv();
+        for id in root_frontiers.iter() {
+            root_vv.extend_to_include_last_id(id);
+        }
+
+        for (peer, span) in root_vv.diff(self.vv()).forward.iter() {
+            let id_span = IdSpan::new(*peer, span.start, span.end);
+            for (change_id, change_deps) in self.change_store.try_iter_change_headers(id_span)? {
+                // No post-root change may directly reference trimmed history or
+                // an id absent from this snapshot's version vector.
+                for dep in change_deps.iter() {
+                    if self.dag.shallow_since_vv().includes_id(dep) || !self.vv().includes_id(dep) {
+                        return Err(LoroError::DecodeDataCorruptionError);
+                    }
+                }
+
+                let start = change_id.counter.max(span.start);
+                let parents = if start > change_id.counter {
+                    // Straddling change: only has the single implicit predecessor.
+                    Frontiers::from_id(ID::new(*peer, start - 1))
+                } else {
+                    let mut parents = change_deps;
+                    if change_id.counter > 0 {
+                        let prev = ID::new(*peer, change_id.counter - 1);
+                        if !parents.contains(&prev) {
+                            parents.push(prev);
+                        }
+                    }
+                    parents
+                };
+
+                if &parents == root_frontiers {
+                    continue;
+                }
+
+                // Non-entry changes (at least one parent above `root_vv`) inherit
+                // coverage from their post-root parent(s).
+                if !parents.iter().all(|id| root_vv.includes_id(id)) {
+                    continue;
+                }
+
+                // Entry change: every parent lies inside `root_vv`. Since
+                // `root_frontiers` is the maximal antichain of `root_vv`,
+                // `Events(parents) ⊇ root_vv` iff `root_frontiers ⊆ parents`.
+                if !root_frontiers.iter().all(|h| parents.contains(&h)) {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Decide whether an import whose new region `to − from` is concurrent
     /// with part of `from` can still be replayed from `from`.
     ///

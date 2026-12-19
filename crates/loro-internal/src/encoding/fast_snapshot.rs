@@ -514,6 +514,7 @@ impl OpLog {
     ) -> LoroResult<()> {
         let v = self.change_store().import_all(bytes)?;
         self.dag.set_version_by_fast_snapshot_import(v)?;
+        self.validate_multi_head_shallow_tail()?;
         self.refresh_visible_op_count();
         Ok(())
     }

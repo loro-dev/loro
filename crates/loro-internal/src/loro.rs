@@ -4454,17 +4454,21 @@ impl LoroDoc {
                 // 4. Import these updates into the new document.
                 // 5. Compare the states of the new document and the current document.
 
-                // Step 1: Export the initial state from the GC snapshot.
+                // Step 1: Build an in-process copy at the shallow root (without
+                // invoking formal external export, which stays single-head in Phase 1).
+                let shallow_root = self.shallow_since_frontiers();
                 let initial_snapshot = self
-                    .export(ExportMode::state_only(Some(
-                        &self.shallow_since_frontiers(),
-                    )))
+                    .with_barrier(|| {
+                        crate::encoding::export_state_only_snapshot_at_shallow_root_for_check(
+                            self,
+                            &shallow_root,
+                        )
+                    })
                     .unwrap();
 
-                // Step 2: Create a new document and import the initial snapshot.
-                let doc = LoroDoc::new();
-                doc.import(&initial_snapshot).unwrap();
-                self.checkout(&self.shallow_since_frontiers()).unwrap();
+                // Step 2: Create a new document from the internal root snapshot.
+                let doc = self.fork_from_snapshot(initial_snapshot).unwrap();
+                self.checkout(&shallow_root).unwrap();
                 assert_eq!(self.get_deep_value(), doc.get_deep_value());
 
                 // Step 3: Export updates since the shallow start version vector to the current version.
