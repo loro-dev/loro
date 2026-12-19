@@ -983,10 +983,16 @@ impl AppDag {
             return Ok(true);
         }
 
-        // If every dep is already known in `self.vv`, we can definitively tell
-        // whether `deps` lies before the shallow root (e.g. a proper subset of a
-        // multi-head root whose partial VV is unavailable because history was trimmed).
-        if self.is_before_shallow_root(deps) && deps.iter().all(|id| self.vv.includes_id(id)) {
+        // A non-empty strict subset of the shallow root heads cannot cover the
+        // remaining heads (and for multi-head trimmed roots its partial VV is
+        // unavailable from `try_frontiers_to_vv`). Mixed frontiers that also
+        // include a post-root op (e.g. `{R, T}` or `{A, T}`) or an unknown
+        // future dep fall through to causal coverage below.
+        if deps.len() < self.shallow_since_frontiers.len()
+            && deps
+                .iter()
+                .all(|id| self.shallow_since_frontiers.contains(&id))
+        {
             return Ok(true);
         }
 

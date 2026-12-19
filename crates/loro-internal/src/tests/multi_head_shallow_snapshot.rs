@@ -1303,3 +1303,205 @@ fn multi_head_valid_concurrent_text_deletes_and_consistency_check() {
     d.check_state_diff_calc_consistency_slow();
     assert!(d.export(ExportMode::Snapshot).is_err());
 }
+
+#[test]
+fn non_minimal_deps_with_redundant_root_head_direct_and_pending() {
+    // Multi-head root {A1, B1} above shared seed.
+    // Peer C writes T depending on {A1, B1}.
+    // Peer A (same peer as A1) then syncs T and writes A2 whose deps are {T}
+    // (implicit self-predecessor A1 -> effective deps {A1, T} if A1 is explicit
+    // or cross-peer JSON update with explicit deps [A1, T]).
+    let a = peer(1);
+    let b = peer(2);
+    a.get_text("t").insert(0, "seed", PosType::Unicode).unwrap();
+    a.commit_then_renew();
+    let seed = a.oplog_frontiers().as_single().unwrap();
+    sync(&a, &b);
+
+    a.get_text("t").insert(4, "A", PosType::Unicode).unwrap();
+    a.commit_then_renew();
+    let a1 = a.oplog_frontiers().as_single().unwrap();
+
+    b.get_text("t").insert(4, "B", PosType::Unicode).unwrap();
+    b.commit_then_renew();
+    let b1 = b.oplog_frontiers().as_single().unwrap();
+
+    sync(&a, &b);
+    let root = a.oplog_frontiers();
+    assert_eq!(root.len(), 2);
+    assert!(root.contains(&a1));
+    assert!(root.contains(&b1));
+
+    // Export multi-head state-only snapshot at {A1, B1}.
+    let (shallow_blob, actual) = export_multi_head_state_only_snapshot_for_test(&a, &root).unwrap();
+    assert_eq!(actual, root);
+
+    // Peer 3 writes T depending on {A1, B1}.
+    let c = a.fork();
+    c.set_peer_id(3).unwrap();
+    let before_t = c.oplog_vv();
+    c.get_text("t").insert(0, "T", PosType::Unicode).unwrap();
+    c.commit_then_renew();
+    let t_id = c.oplog_frontiers().as_single().unwrap();
+    let t_update = c.export(ExportMode::updates(&before_t)).unwrap();
+
+    // Craft a JSON update for peer 4 with explicit non-minimal deps [a1, t_id]
+    // (redundant root head A1 + post-root op T covering both A1 and B1).
+    let json_non_minimal = format!(
+        r#"{{
+            "schema_version": 1,
+            "start_version": {{}},
+            "peers": ["4", "{a1_peer}", "{t_peer}"],
+            "changes": [{{
+                "id": "0@0",
+                "timestamp": 1,
+                "deps": ["{a1_cnt}@1", "{t_cnt}@2"],
+                "lamport": 100,
+                "msg": null,
+                "ops": [{{
+                    "container": "cid:root-m:Map",
+                    "content": {{"type": "insert", "key": "ok", "value": 1}},
+                    "counter": 0
+                }}]
+            }}]
+        }}"#,
+        a1_peer = a1.peer,
+        t_peer = t_id.peer,
+        a1_cnt = a1.counter,
+        t_cnt = t_id.counter,
+    );
+
+    // 1. Direct import on multi-head shallow doc: T arrives first, then {A1, T}.
+    let direct = peer(10);
+    direct.import(&shallow_blob).unwrap();
+    direct.import(&t_update).unwrap();
+    direct.import_json_updates(&json_non_minimal).unwrap();
+    assert_eq!(direct.get_map("m").get("ok").unwrap(), 1.into());
+
+    // 2. Out-of-order pending import on multi-head shallow doc: {A1, T} arrives
+    //    before T (must park, not reject), then T unlocks and applies it.
+    let pending_doc = peer(11);
+    pending_doc.import(&shallow_blob).unwrap();
+    let status = pending_doc.import_json_updates(&json_non_minimal).unwrap();
+    assert!(status.pending.is_some());
+    assert!(pending_doc.get_map("m").get("ok").is_none());
+    pending_doc.import(&t_update).unwrap();
+    assert_eq!(pending_doc.get_map("m").get("ok").unwrap(), 1.into());
+    assert_eq!(pending_doc.get_deep_value(), direct.get_deep_value());
+
+    // 3. Explicit trimmed dep {seed, T} must still be rejected.
+    let json_trimmed_mix = format!(
+        r#"{{
+            "schema_version": 1,
+            "start_version": {{}},
+            "peers": ["5", "{seed_peer}", "{t_peer}"],
+            "changes": [{{
+                "id": "0@0",
+                "timestamp": 1,
+                "deps": ["{seed_cnt}@1", "{t_cnt}@2"],
+                "lamport": 100,
+                "msg": null,
+                "ops": [{{
+                    "container": "cid:root-m:Map",
+                    "content": {{"type": "insert", "key": "bad", "value": 1}},
+                    "counter": 0
+                }}]
+            }}]
+        }}"#,
+        seed_peer = seed.peer,
+        t_peer = t_id.peer,
+        seed_cnt = seed.counter,
+        t_cnt = t_id.counter,
+    );
+    assert!(matches!(
+        direct.import_json_updates(&json_trimmed_mix),
+        Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion)
+    ));
+
+    // 4. Pure strict subset {A1} (no post-root op) must still be rejected.
+    let json_strict_subset = format!(
+        r#"{{
+            "schema_version": 1,
+            "start_version": {{}},
+            "peers": ["6", "{a1_peer}"],
+            "changes": [{{
+                "id": "0@0",
+                "timestamp": 1,
+                "deps": ["{a1_cnt}@1"],
+                "lamport": 100,
+                "msg": null,
+                "ops": [{{
+                    "container": "cid:root-m:Map",
+                    "content": {{"type": "insert", "key": "bad2", "value": 1}},
+                    "counter": 0
+                }}]
+            }}]
+        }}"#,
+        a1_peer = a1.peer,
+        a1_cnt = a1.counter,
+    );
+    assert!(matches!(
+        direct.import_json_updates(&json_strict_subset),
+        Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion)
+    ));
+
+    // 5. Single-head root {R} with non-minimal deps {R, T} (direct & pending).
+    let single_src = peer(20);
+    single_src.get_map("m").insert("init", 0).unwrap();
+    single_src.commit_then_renew();
+    single_src.get_map("m").insert("r", 1).unwrap();
+    single_src.commit_then_renew();
+    let r_id = single_src.oplog_frontiers().as_single().unwrap();
+    let single_blob = single_src
+        .export(ExportMode::state_only(Some(&Frontiers::from_id(r_id))))
+        .unwrap();
+
+    let t_peer_doc = single_src.fork();
+    t_peer_doc.set_peer_id(21).unwrap();
+    let before_st = t_peer_doc.oplog_vv();
+    t_peer_doc.get_map("m").insert("t", 2).unwrap();
+    t_peer_doc.commit_then_renew();
+    let st_id = t_peer_doc.oplog_frontiers().as_single().unwrap();
+    let st_update = t_peer_doc.export(ExportMode::updates(&before_st)).unwrap();
+
+    let json_single_non_minimal = format!(
+        r#"{{
+            "schema_version": 1,
+            "start_version": {{}},
+            "peers": ["22", "{r_peer}", "{st_peer}"],
+            "changes": [{{
+                "id": "0@0",
+                "timestamp": 1,
+                "deps": ["{r_cnt}@1", "{st_cnt}@2"],
+                "lamport": 100,
+                "msg": null,
+                "ops": [{{
+                    "container": "cid:root-m:Map",
+                    "content": {{"type": "insert", "key": "ok_single", "value": 3}},
+                    "counter": 0
+                }}]
+            }}]
+        }}"#,
+        r_peer = r_id.peer,
+        st_peer = st_id.peer,
+        r_cnt = r_id.counter,
+        st_cnt = st_id.counter,
+    );
+
+    let s_direct = peer(23);
+    s_direct.import(&single_blob).unwrap();
+    s_direct.import(&st_update).unwrap();
+    s_direct
+        .import_json_updates(&json_single_non_minimal)
+        .unwrap();
+    assert_eq!(s_direct.get_map("m").get("ok_single").unwrap(), 3.into());
+
+    let s_pending = peer(24);
+    s_pending.import(&single_blob).unwrap();
+    let status = s_pending
+        .import_json_updates(&json_single_non_minimal)
+        .unwrap();
+    assert!(status.pending.is_some());
+    s_pending.import(&st_update).unwrap();
+    assert_eq!(s_pending.get_deep_value(), s_direct.get_deep_value());
+}
