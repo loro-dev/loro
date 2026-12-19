@@ -236,7 +236,7 @@ dependencies = [
  "arbitrary",
  "enum-as-inner 0.5.1",
  "flate2",
- "loro-common 1.21.0",
+ "loro-common 1.21.2",
  "rand 0.8.5",
  "serde_json",
 ]
@@ -835,7 +835,7 @@ dependencies = [
  "dev-utils",
  "ensure-cov",
  "flate2",
- "loro 1.21.1",
+ "loro 1.21.2",
  "rand 0.8.5",
  "serde_json",
  "tabled 0.15.0",
@@ -941,7 +941,7 @@ dependencies = [
  "enum_dispatch",
  "itertools 0.12.1",
  "loro 0.16.12",
- "loro 1.21.1",
+ "loro 1.21.2",
  "loro 1.8.1",
  "num_cpus",
  "pretty_assertions",
@@ -1509,7 +1509,7 @@ dependencies = [
 name = "json-float-consumer"
 version = "1.19.0"
 dependencies = [
- "loro 1.21.1",
+ "loro 1.21.2",
  "serde_json",
 ]
 
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "loro"
-version = "1.21.1"
+version = "1.21.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -1620,10 +1620,10 @@ dependencies = [
  "enum-as-inner 0.6.1",
  "hegeltest",
  "loom",
- "loro-common 1.21.0",
+ "loro-common 1.21.2",
  "loro-delta 1.21.0",
- "loro-internal 1.21.1",
- "loro-kv-store 1.21.1",
+ "loro-internal 1.21.2",
+ "loro-kv-store 1.21.2",
  "pretty_assertions",
  "rand 0.8.5",
  "rustc-hash",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "loro-common"
-version = "1.21.0"
+version = "1.21.2"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "loro-internal"
-version = "1.21.1"
+version = "1.21.2"
 dependencies = [
  "append-only-bytes",
  "arbitrary",
@@ -1835,9 +1835,9 @@ dependencies = [
  "js-sys",
  "leb128",
  "loom",
- "loro-common 1.21.0",
+ "loro-common 1.21.2",
  "loro-delta 1.21.0",
- "loro-kv-store 1.21.1",
+ "loro-kv-store 1.21.2",
  "loro-rle 1.6.0",
  "loro_fractional_index 1.18.0",
  "md5",
@@ -1898,13 +1898,13 @@ dependencies = [
 
 [[package]]
 name = "loro-kv-store"
-version = "1.21.1"
+version = "1.21.2"
 dependencies = [
  "bytes",
  "ctor 0.2.9",
  "dev-utils",
  "ensure-cov",
- "loro-common 1.21.0",
+ "loro-common 1.21.2",
  "lz4_flex",
  "once_cell",
  "quick_cache",
@@ -1963,9 +1963,9 @@ version = "1.21.1"
 dependencies = [
  "bytes",
  "js-sys",
- "loro-common 1.21.0",
+ "loro-common 1.21.2",
  "loro-delta 1.21.0",
- "loro-internal 1.21.1",
+ "loro-internal 1.21.2",
  "loro-rle 1.6.0",
  "parking_lot",
  "ryu",
