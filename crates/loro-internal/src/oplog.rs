@@ -1008,6 +1008,8 @@ impl OpLog {
             }
         }
 
+        crate::parent::validate_parent_links_no_cycle(&self.arena, changes)?;
+
         // Any newly applied change can unlock pending changes whose ops are not
         // visible in `changes`, so include pending in the rollback decision.
         // Keep this narrow: map-only pending changes cannot return a

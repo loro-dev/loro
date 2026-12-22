@@ -1195,6 +1195,7 @@ impl ChangeStore {
         let Some(changes) = parsed else {
             return Ok(Vec::new());
         };
+        crate::parent::validate_parent_links_no_cycle(&self.arena, &changes)?;
         for change in &changes {
             register_container_and_parent_link(&self.arena, change);
         }

@@ -1625,7 +1625,15 @@ impl LoroDoc {
         self.check_import_not_nested()?;
         self.with_barrier(|| {
             let result = self.import_changes_and_apply_delta_to_state_if_needed(
-                |oplog| crate::encoding::json_schema::decode_json_changes(json, &oplog.arena),
+                |oplog| {
+                    let changes =
+                        crate::encoding::json_schema::decode_json_changes(json, &oplog.arena)?;
+                    crate::parent::validate_parent_links_no_cycle(&oplog.arena, &changes)?;
+                    for change in &changes {
+                        crate::parent::register_container_and_parent_link(&oplog.arena, change);
+                    }
+                    Ok(changes)
+                },
                 ImportedValues::JsonLossy,
                 Default::default(),
             );

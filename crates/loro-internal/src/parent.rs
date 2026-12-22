@@ -4,13 +4,14 @@
 //!
 //!
 
-use loro_common::{ContainerID, LoroValue};
+use loro_common::{ContainerID, LoroError, LoroValue};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
     arena::SharedArena,
     change::Change,
-    container::{list::list_op::ListOp, map::MapSet},
+    container::{idx::ContainerIdx, list::list_op::ListOp, map::MapSet},
     op::{ListSlice, Op, RawOp, RawOpContent},
     DocState, OpLog,
 };
@@ -33,6 +34,69 @@ pub(super) fn register_container_and_parent_link(arena: &SharedArena, change: &C
             arena.set_parent(idx, Some(op.container));
         });
     }
+}
+
+/// Validate that the parent links introduced by `changes` do not form a cycle
+/// (either within `changes` themselves or together with already-registered
+/// parent links in `arena`).
+pub(super) fn validate_parent_links_no_cycle(
+    arena: &SharedArena,
+    changes: &[Change],
+) -> Result<(), LoroError> {
+    let mut new_edges: FxHashMap<ContainerIdx, ContainerIdx> = FxHashMap::default();
+    for change in changes {
+        for op in change.ops.iter() {
+            let parent = op.container;
+            op.content.visit_created_children(&mut |c| {
+                if let Some(child) = arena.id_to_idx(c) {
+                    new_edges.insert(child, parent);
+                }
+            });
+        }
+    }
+    if new_edges.is_empty() {
+        return Ok(());
+    }
+
+    // 1 = on current path, 2 = verified acyclic.
+    let mut state: FxHashMap<ContainerIdx, u8> =
+        FxHashMap::with_capacity_and_hasher(new_edges.len(), Default::default());
+    let mut path: Vec<ContainerIdx> = Vec::new();
+    for &start in new_edges.keys() {
+        if state.get(&start) == Some(&2) {
+            continue;
+        }
+        path.clear();
+        let mut cur = start;
+        loop {
+            match state.get(&cur) {
+                Some(&2) => break,
+                Some(&1) => {
+                    let msg = match arena.idx_to_id(cur) {
+                        Some(id) => format!("container parent links of {id} form a cycle"),
+                        None => "container parent links form a cycle".to_string(),
+                    };
+                    return Err(LoroError::DecodeError(msg.into_boxed_str()));
+                }
+                _ => {
+                    state.insert(cur, 1);
+                    path.push(cur);
+                    let next = new_edges
+                        .get(&cur)
+                        .copied()
+                        .or_else(|| arena.get_registered_parent(cur).flatten());
+                    match next {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+            }
+        }
+        for node in path.drain(..) {
+            state.insert(node, 2);
+        }
+    }
+    Ok(())
 }
 
 /// A transaction registers the parent of every container its ops create when it applies them
