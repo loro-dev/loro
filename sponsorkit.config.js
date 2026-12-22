@@ -62,6 +62,8 @@ export default defineConfig({
     return [...sponsors, tanaincSponsor];
   },
   async onSponsorsReady(sponsors) {
+    // ElevenLabs is pinned in the Diamond tier below.
+    sponsors = sponsors.filter((s) => s.sponsor.login?.toLowerCase() !== "elevenlabs");
     if (sponsors.some((s) => s.sponsor.login === "gcc")) {
       return sponsors;
     }
@@ -80,7 +82,23 @@ export default defineConfig({
   },
   tiers: [
     { title: "Special", monthlyDollars: 5000, preset: specialPreset },
-    { title: "Diamond", monthlyDollars: 1000, preset: tierPresets.xl },
+    {
+      title: "Diamond",
+      monthlyDollars: 1000,
+      preset: tierPresets.xl,
+      // SponsorKit sorts by creation date before composing each tier.
+      composeBefore(_, sponsors) {
+        sponsors.unshift({
+          sponsor: {
+            type: "Organization",
+            login: "elevenlabs",
+            name: "ElevenLabs",
+            websiteUrl: "https://elevenlabs.io",
+            avatarBuffer: fs.readFileSync(new URL("./sponsorkit/elevenlabs.webp", import.meta.url)),
+          },
+        });
+      },
+    },
     { title: "Gold", monthlyDollars: 250, preset: tierPresets.xl },
     { title: "Silver", monthlyDollars: 100, preset: tierPresets.large },
     { title: "Bronze", monthlyDollars: 50, preset: tierPresets.base },
