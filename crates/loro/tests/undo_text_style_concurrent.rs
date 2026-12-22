@@ -511,3 +511,94 @@ fn undo_lets_a_concurrent_losing_style_decide() {
         json!([{ "insert": "xy", "attributes": { "color": "red" } }])
     );
 }
+
+fn pq_doc(peer_id: u64) -> LoroDoc {
+    let doc = peer(peer_id);
+    let mut styles = StyleConfigMap::new();
+    styles.insert("p".into(), StyleConfig::new().expand(ExpandType::None));
+    styles.insert("q".into(), StyleConfig::new().expand(ExpandType::None));
+    doc.config_text_style(styles);
+    doc
+}
+
+/// The style keys of the mark ops written after `before`.
+fn marked_keys(doc: &LoroDoc, before: &loro::VersionVector) -> Vec<String> {
+    let json =
+        serde_json::to_value(doc.export_json_updates(before, &doc.oplog_vv()).unwrap()).unwrap();
+    json["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|change| change["ops"].as_array().unwrap())
+        .filter_map(|op| op["content"]["style_key"].as_str().map(String::from))
+        .collect()
+}
+
+/// #1447: undoing `q` must not write `p` again where the ranges share a
+/// boundary.
+#[test]
+fn undo_of_one_style_does_not_rewrite_another() {
+    for (p, q) in [(2..3, 2..3), (2..4, 2..3), (1..3, 2..3)] {
+        let doc = pq_doc(1);
+        let text = doc.get_text("text");
+        text.insert(0, "ab\ncd").unwrap();
+        text.mark(p.clone(), "p", true).unwrap();
+        doc.commit();
+        let mut undo = undo_mgr(&doc);
+        text.mark(q.clone(), "q", true).unwrap();
+        doc.commit();
+
+        let before = doc.oplog_vv();
+        assert!(undo.undo().unwrap());
+        assert_eq!(marked_keys(&doc, &before), ["q"], "undo, p={p:?} q={q:?}");
+        let before = doc.oplog_vv();
+        assert!(undo.redo().unwrap());
+        assert_eq!(marked_keys(&doc, &before), ["q"], "redo, p={p:?} q={q:?}");
+    }
+}
+
+/// #1447: a collaborator's text restored next to `p` must not take it.
+#[test]
+fn undo_of_one_style_does_not_spread_another_to_concurrent_text() {
+    for seeded_by_a in [true, false] {
+        for (id_a, id_b) in [(1, 2), (2, 1)] {
+            let (a, b) = (pq_doc(id_a), pq_doc(id_b));
+            let seed = if seeded_by_a { &a } else { &b };
+            seed.get_text("text").insert(0, "ab\ncd").unwrap();
+            seed.get_text("text").mark(2..3, "p", true).unwrap();
+            seed.commit();
+            send(&a, &b);
+            send(&b, &a);
+            let mut undo_a = undo_mgr(&a);
+            let mut undo_b = undo_mgr(&b);
+
+            a.get_text("text").delete(3, 1).unwrap();
+            a.get_text("text").insert(3, "C").unwrap();
+            a.commit();
+            b.get_text("text").mark(2..3, "q", true).unwrap();
+            b.commit();
+            send(&a, &b);
+            send(&b, &a);
+            assert!(undo_a.undo().unwrap());
+            assert!(undo_b.undo().unwrap());
+            send(&a, &b);
+            send(&b, &a);
+
+            let expected = json!([
+                { "insert": "ab" },
+                { "insert": "\n", "attributes": { "p": true } },
+                { "insert": "cd" },
+            ]);
+            assert_eq!(
+                delta(&a),
+                expected,
+                "seeded_by_a={seeded_by_a} A={id_a} B={id_b}"
+            );
+            assert_eq!(
+                delta(&b),
+                expected,
+                "seeded_by_a={seeded_by_a} A={id_a} B={id_b}"
+            );
+        }
+    }
+}

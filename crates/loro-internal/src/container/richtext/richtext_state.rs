@@ -44,13 +44,18 @@ pub(crate) use crate::cursor::PosType;
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct UndoStyleOverrides {
     /// Sorted, disjoint event ranges, each with the style keys the step's
-    /// positional diff must not write there. Text outside them is not listed.
-    pub(crate) keep: Vec<(Range<usize>, SmallVec<[InternalString; 2]>)>,
+    /// positional diff must not write there. A key with a value is dropped only
+    /// where the diff writes that value, which is already in effect. Text
+    /// outside them is not listed.
+    pub(crate) keep: Vec<(Range<usize>, KeptKeys)>,
     /// Style writes the step makes instead, in event positions. Each comes from
     /// one restored op (or none, for no style), so each becomes its own op and
     /// keeps its own provenance.
     pub(crate) marks: Vec<StyleMark>,
 }
+
+/// Style keys of one range of [`UndoStyleOverrides::keep`].
+pub(crate) type KeptKeys = SmallVec<[(InternalString, Option<LoroValue>); 2]>;
 
 /// Whether a style op still wins on any text character in [`RichtextState`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +114,7 @@ impl<'a> Decider<'a> {
         if range.is_empty() {
             return;
         }
-        let mut keep: SmallVec<[InternalString; 2]> = SmallVec::new();
+        let mut keep = KeptKeys::new();
         // The range in event positions, computed on the first decision.
         let mut event: Option<Range<usize>> = None;
         for (style_key, value) in styles.iter() {
@@ -118,7 +123,11 @@ impl<'a> Decider<'a> {
             let writes = (self.in_step)(winner);
             // Another peer's op in effect, where the diff styles the text.
             let others = !writes && check_others && !(self.may_revert)(winner);
-            if !writes && !others {
+            // This peer's op outside the step: the diff may change the value,
+            // but writing the one in effect again would only add a new mark,
+            // possibly wider than the old one (loro-dev/loro#1447).
+            let unchanged = (!writes && !others && check_others).then(|| winner.value.clone());
+            if !writes && !others && unchanged.is_none() {
                 continue;
             }
             let ev = event
@@ -130,7 +139,7 @@ impl<'a> Decider<'a> {
             if ev.start >= ev.end {
                 return;
             }
-            keep.push(key.clone());
+            keep.push((key.clone(), unchanged));
             if writes {
                 let style_ranges = self.text.style_ranges.as_ref().unwrap();
                 let patches = style_ranges.latest_covering_without(

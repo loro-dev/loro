@@ -99,7 +99,9 @@ exist on that text. Debug builds compare the windowed answer with the full walk
 (`debug_assert_eq!`). Only style ranges with a decision are
 converted to event positions (one tree query per boundary). The caller drops
 the kept keys from the diff's retains (`without_kept_keys`, over the sparse
-ranges) and applies the marks in the step's transaction
+ranges). A key this peer wrote outside the step is dropped only where the diff
+writes the value already in effect: that would add a new mark, possibly wider
+than the old one, which concurrent text can fall into (loro-dev/loro#1447). The caller applies the marks in the step's transaction
 (`apply_marks`). A mark that writes an op makes its `StyleStart` the new
 winner on its range. That is the first op the mark emits, so it takes the
 restore the caller announced (`txn::RestoreRecorder`); a mark that writes

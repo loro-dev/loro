@@ -21,16 +21,18 @@
 use std::ops::Range;
 
 use loro_common::FxHashMap;
-use loro_common::{ContainerID, IdSpan, InternalString, LoroError, LoroResult};
+use loro_common::{ContainerID, IdSpan, LoroError, LoroResult};
 use loro_delta::DeltaItem;
-use smallvec::SmallVec;
 
 use super::{ownership::Ownership, remap::resolve as resolve_remap};
 use crate::{
     container::{
         idx::ContainerIdx,
         list::list_op::InnerListOp,
-        richtext::{richtext_state::StyleMark, StyleOp},
+        richtext::{
+            richtext_state::{KeptKeys, StyleMark},
+            StyleOp,
+        },
     },
     cursor::PosType,
     event::{Diff, TextDiff},
@@ -40,8 +42,6 @@ use crate::{
     undo::DiffBatch,
     LoroDoc,
 };
-
-type KeptKeys = SmallVec<[InternalString; 2]>;
 
 /// Ranges refer to the text before the step. Write visible marks before a
 /// native list edit can hide their text (#1394). Only marks waiting for a
@@ -112,7 +112,8 @@ impl DeferredStyles {
 /// - not [`Ownership::owns_value`]: another peer's op is in effect;
 ///   the diff's write of the key is dropped;
 /// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
-///   re-inserted, which the step's ops do not cover) the diff's write stands.
+///   re-inserted, which the step's ops do not cover) the diff's write stands,
+///   unless it repeats the value in effect.
 ///
 /// The texts the step's style ops mark matter even when `diff` has nothing
 /// there: a collaborator may have deleted everything the step marked except
@@ -261,8 +262,9 @@ fn styled_ranges(diff: &TextDiff) -> Vec<Range<usize>> {
     ans
 }
 
-/// `diff` with the keys of `keep` removed from its retains. `keep` is sorted,
-/// disjoint event ranges of the text `diff` applies to.
+/// `diff` with the keys of `keep` removed from its retains (those with a value
+/// only where the retain writes it). `keep` is sorted, disjoint event ranges of
+/// the text `diff` applies to.
 fn without_kept_keys(diff: &TextDiff, keep: &[(Range<usize>, KeptKeys)]) -> TextDiff {
     let mut ans = TextDiff::new();
     let mut ranges = keep.iter().peekable();
@@ -290,8 +292,11 @@ fn without_kept_keys(diff: &TextDiff, keep: &[(Range<usize>, KeptKeys)]) -> Text
                 Some((r, keys)) if r.start <= pos => {
                     let n = r.end.min(end) - pos;
                     let mut attr = attr.clone();
-                    attr.0
-                        .retain(|key, _| !keys.iter().any(|k| k.as_str() == key));
+                    attr.0.retain(|key, value| {
+                        !keys.iter().any(|(k, unchanged)| {
+                            k.as_str() == key && unchanged.as_ref().is_none_or(|v| v == value)
+                        })
+                    });
                     ans.push_retain(n, attr);
                     pos += n;
                 }
@@ -311,7 +316,7 @@ fn without_kept_keys(diff: &TextDiff, keep: &[(Range<usize>, KeptKeys)]) -> Text
 mod tests {
     use super::*;
     use crate::event::TextMeta;
-    use loro_common::LoroValue;
+    use loro_common::{InternalString, LoroValue};
 
     fn attrs(pairs: &[(&str, LoroValue)]) -> TextMeta {
         TextMeta(
@@ -323,7 +328,10 @@ mod tests {
     }
 
     fn keys(names: &[&str]) -> KeptKeys {
-        names.iter().map(|k| InternalString::from(*k)).collect()
+        names
+            .iter()
+            .map(|k| (InternalString::from(*k), None))
+            .collect()
     }
 
     #[test]
@@ -351,6 +359,20 @@ mod tests {
         expected.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
         expected.push_insert("xy".into(), attrs(&[("color", true.into())]));
         expected.push_delete(1);
+        assert_eq!(ans, expected);
+    }
+
+    #[test]
+    fn kept_key_with_a_value_drops_only_that_value() {
+        let mut diff = TextDiff::new();
+        diff.push_retain(1, attrs(&[("bold", true.into())]));
+        diff.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
+        let mut kept = KeptKeys::new();
+        kept.push(("bold".into(), Some(true.into())));
+        let ans = without_kept_keys(&diff, &[(0..2, kept)]);
+        let mut expected = TextDiff::new();
+        expected.push_retain(1, attrs(&[]));
+        expected.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
         assert_eq!(ans, expected);
     }
 }
