@@ -5,7 +5,7 @@ pub use loro_kv_store::compress::CompressionType;
 #[cfg(not(target_arch = "wasm32"))]
 pub use loro_kv_store::FileKvStore;
 pub use loro_kv_store::{
-    MemKvConfig, MemKvStore, ReadCursor, ReadRevision, SharedBlockCache, SnapshotSlice,
+    BoundedGet, MemKvConfig, MemKvStore, ReadCursor, ReadRevision, SharedBlockCache, SnapshotSlice,
     SnapshotSource, SnapshotWriter,
 };
 use std::ops::Bound;
@@ -40,6 +40,14 @@ impl SnapshotInput {
 
 pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &[u8]) -> Option<Bytes>;
+    #[doc(hidden)]
+    fn get_bounded(&self, key: &[u8], max_bytes: usize) -> BoundedGet {
+        match self.get(key) {
+            Some(v) if v.len() > max_bytes => BoundedGet::ExceedsLimit,
+            Some(v) => BoundedGet::Found(v),
+            None => BoundedGet::Missing,
+        }
+    }
     fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
         self.scan(Bound::Unbounded, Bound::Included(key))
             .next_back()
@@ -131,6 +139,9 @@ macro_rules! impl_kv_store_common {
         }
         fn get(&self, key: &[u8]) -> Option<Bytes> {
             impl_kv_store_common!(@target self, $mode).get(key)
+        }
+        fn get_bounded(&self, key: &[u8], max_bytes: usize) -> BoundedGet {
+            impl_kv_store_common!(@target self, $mode).get_bounded(key, max_bytes)
         }
         fn set(&mut self, key: &[u8], value: Bytes) {
             impl_kv_store_common!(@target self, $mode).set(key, value)

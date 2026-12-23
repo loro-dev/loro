@@ -1551,7 +1551,7 @@ impl OpLog {
     /// `O(|new changes|)` instead of a lamport-pruned ancestor walk. An empty
     /// vector means the `ImportGreaterUpdates` contract holds outright;
     /// `None` means trimmed history got in the way.
-    fn uncovered_entry_parents(
+    pub(crate) fn uncovered_entry_parents(
         &self,
         from: &VersionVector,
         from_frontiers: &Frontiers,
@@ -1599,6 +1599,69 @@ impl OpLog {
         }
 
         Ok(Some(uncovered))
+    }
+
+    /// For a multi-head shallow snapshot, verify that every retained change above
+    /// the shallow root is causally after all heads of `shallow_since_frontiers`
+    /// (spec L12 entry-change check). Single-head and non-shallow snapshots skip
+    /// this scan.
+    pub(crate) fn validate_multi_head_shallow_tail(&self) -> Result<(), LoroError> {
+        let root_frontiers = self.dag.shallow_since_frontiers();
+        if root_frontiers.len() <= 1 {
+            return Ok(());
+        }
+
+        let mut root_vv = self.dag.shallow_since_vv().to_vv();
+        for id in root_frontiers.iter() {
+            root_vv.extend_to_include_last_id(id);
+        }
+
+        for (peer, span) in root_vv.diff(self.vv()).forward.iter() {
+            let id_span = IdSpan::new(*peer, span.start, span.end);
+            for (change_id, change_deps) in self.change_store.try_iter_change_headers(id_span)? {
+                // No post-root change may directly reference trimmed history or
+                // an id absent from this snapshot's version vector.
+                for dep in change_deps.iter() {
+                    if self.dag.shallow_since_vv().includes_id(dep) || !self.vv().includes_id(dep) {
+                        return Err(LoroError::DecodeDataCorruptionError);
+                    }
+                }
+
+                let start = change_id.counter.max(span.start);
+                let parents = if start > change_id.counter {
+                    // Straddling change: only has the single implicit predecessor.
+                    Frontiers::from_id(ID::new(*peer, start - 1))
+                } else {
+                    let mut parents = change_deps;
+                    if change_id.counter > 0 {
+                        let prev = ID::new(*peer, change_id.counter - 1);
+                        if !parents.contains(&prev) {
+                            parents.push(prev);
+                        }
+                    }
+                    parents
+                };
+
+                if &parents == root_frontiers {
+                    continue;
+                }
+
+                // Non-entry changes (at least one parent above `root_vv`) inherit
+                // coverage from their post-root parent(s).
+                if !parents.iter().all(|id| root_vv.includes_id(id)) {
+                    continue;
+                }
+
+                // Entry change: every parent lies inside `root_vv`. Since
+                // `root_frontiers` is the maximal antichain of `root_vv`,
+                // `Events(parents) ⊇ root_vv` iff `root_frontiers ⊆ parents`.
+                if !root_frontiers.iter().all(|h| parents.contains(&h)) {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Decide whether an import whose new region `to − from` is concurrent
@@ -1663,10 +1726,14 @@ impl OpLog {
         // trimmed ops below the root. If `concurrent_old` would reach into
         // that trimmed history we cannot see which containers it touched, so
         // the decision has to stay with the DAG.
-        if !self.dag.shallow_since_vv().is_empty()
-            && !causal_past.includes_vv(&self.dag.shallow_since_vv().to_vv())
-        {
-            return Ok(None);
+        if !self.dag.shallow_since_vv().is_empty() {
+            let shallow_root_vv = self
+                .dag
+                .try_frontiers_to_vv(self.dag.shallow_since_frontiers())?
+                .unwrap_or_else(|| self.dag.shallow_since_vv().to_vv());
+            if !causal_past.includes_vv(&shallow_root_vv) {
+                return Ok(None);
+            }
         }
 
         let new_region = from.diff(to).forward;
@@ -1768,9 +1835,10 @@ impl OpLog {
             return Ok(NoneBelowMeet);
         }
 
+        let mut header_reader = self.change_store.header_reader();
         let mut pending: Vec<IdSpan> = v.diff_iter(merged).1.collect();
         while let Some(span) = pending.pop() {
-            for (change_id, change_deps) in self.change_store.try_iter_change_headers(span)? {
+            for (change_id, change_deps) in header_reader.try_iter_change_headers(span)? {
                 // The context of the change's first op above `v`, as
                 // `iter_from_replay_base_causally` computes it for the
                 // replay: the recorded deps plus the same-peer prefix.
@@ -2006,15 +2074,18 @@ impl OpLog {
                 .uncovered_entry_parents(to, to_frontiers, from)?
                 .is_some_and(|uncovered| uncovered.is_empty());
         }
-        if !replay_base_vv.includes_vv(&shallow_since_vv) {
-            // The replay base cannot point before shallow history because those
-            // ops are no longer available to the causal iterator.
-            replay_base_frontiers = self.dag.shallow_since_frontiers().clone();
-            replay_base_vv = self
+        if !self.dag.shallow_since_vv().is_empty() {
+            let shallow_root_vv = self
                 .dag
-                .try_frontiers_to_vv(&replay_base_frontiers)?
-                .unwrap_or(shallow_since_vv);
-            replay_base_is_critical = false;
+                .try_frontiers_to_vv(self.dag.shallow_since_frontiers())?
+                .unwrap_or_else(|| shallow_since_vv.clone());
+            if !replay_base_vv.includes_vv(&shallow_root_vv) {
+                // The replay base cannot point before the shallow root because
+                // earlier ops are trimmed or baked into the root state.
+                replay_base_frontiers = self.dag.shallow_since_frontiers().clone();
+                replay_base_vv = shallow_root_vv;
+                replay_base_is_critical = false;
+            }
         }
 
         // Set after the shallow adjustment above: only then does `replay_base_vv` still
@@ -2126,6 +2197,80 @@ impl OpLog {
                 }
             }),
         ))
+    }
+
+    /// Iterate causally over all changes in `to_vv \ from_vv` (requires `to_vv >= from_vv`),
+    /// yielding `(change, (start_counter, end_counter), vv)` where `vv` is the causal context
+    /// at the start of `change`. Used by `DiffCalculator` to advance a cached concurrent-import
+    /// tracker incrementally without re-walking history from a critical base.
+    pub(crate) fn try_iter_changes_causally_in_span(
+        &self,
+        from_vv: &VersionVector,
+        to_vv: &VersionVector,
+    ) -> Result<impl Iterator<Item = Result<ReplayChangeItem, LoroError>> + '_, LoroError> {
+        let diff = from_vv.diff(to_vv).forward;
+        let mut iter = crate::dag::DagCausalIter::try_new(&self.dag, Frontiers::default(), diff)?;
+        let mut node = iter.next();
+        let mut cur_cnt = 0;
+        let vv = Rc::new(RefCell::new(VersionVector::default()));
+        let mut last_dag_node_start: Option<ID> = None;
+        let mut cold = self.change_store.replay_reader();
+        let stream_cold = self.pack_policy.should_stream_cold();
+        let mut read_change = move |id| {
+            if stream_cold {
+                cold(id)
+            } else {
+                self.change_store.get_change(id)
+            }
+        };
+        let from_vv = from_vv.clone();
+        let to_vv = to_vv.clone();
+        Ok(std::iter::from_fn(move || {
+            let result = (|| -> Result<_, LoroError> {
+                if let Some(inner) = &node {
+                    let dag_node = inner.data.clone();
+                    let peer = inner.data.peer;
+                    let cnt = inner
+                        .data
+                        .cnt
+                        .max(cur_cnt)
+                        .max(from_vv.get(&peer).copied().unwrap_or(0));
+                    let dag_node_end = (inner.data.cnt + inner.data.len as Counter)
+                        .min(to_vv.get(&peer).copied().unwrap_or(0));
+                    let change = match read_change(ID::new(peer, cnt)) {
+                        Some(change) => change,
+                        None => {
+                            self.check_history_parsable()?;
+                            panic!("DAG node must have a change");
+                        }
+                    };
+                    if change.ctr_end() < dag_node_end {
+                        cur_cnt = change.ctr_end();
+                    } else {
+                        node = iter.next();
+                        cur_cnt = 0;
+                    }
+                    let mut inner_vv = vv.borrow_mut();
+                    let dag_start = ID::new(dag_node.peer, dag_node.cnt);
+                    if last_dag_node_start != Some(dag_start) {
+                        inner_vv.clear();
+                        self.dag.try_ensure_vv_for(&dag_node)?;
+                        inner_vv.extend_to_include_vv(dag_node.vv.get().unwrap().iter());
+                        last_dag_node_start = Some(dag_start);
+                    }
+                    inner_vv.extend_to_include_end_id(change.id);
+                    return Ok(Some((change, (cnt, dag_node_end), vv.clone())));
+                }
+                Ok(None)
+            })();
+            match result {
+                Ok(item) => item.map(Ok),
+                Err(err) => {
+                    node = None;
+                    Some(Err(err))
+                }
+            }
+        }))
     }
 
     pub fn len_changes(&self) -> usize {

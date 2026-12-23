@@ -83,6 +83,10 @@ impl FileKvStore {
         self.inner.get(key)
     }
 
+    pub fn get_bounded(&self, key: &[u8], max_bytes: usize) -> crate::BoundedGet {
+        self.inner.get_bounded(key, max_bytes)
+    }
+
     /// Inserts or overwrites `key` in the in-memory write buffer.
     pub fn set(&mut self, key: &[u8], value: Bytes) {
         self.inner.set(key, value)

@@ -119,25 +119,101 @@ export function newRootContainerID(
   return `cid:root-${name}:${type}`;
 }
 
-function startPeriodicCleanup(
-  isEmpty: () => boolean,
-  getTimer: () => number | undefined,
-  setTimer: (id: number | undefined) => void,
-  intervalMs: number,
-  onTick: () => void,
-) {
-  if (isEmpty() || getTimer() != null) {
-    return;
+declare global {
+  interface SymbolConstructor {
+    readonly dispose: unique symbol;
+  }
+}
+
+const SYMBOL_DISPOSE: typeof Symbol.dispose =
+  (Symbol as { dispose?: typeof Symbol.dispose }).dispose ??
+  (Symbol.for("Symbol.dispose") as typeof Symbol.dispose);
+
+type PeriodicHandleState<T> =
+  | {
+      readonly alive: true;
+      readonly inner: T;
+      timer: ReturnType<typeof setInterval> | undefined;
+    }
+  | { readonly alive: false };
+
+class ManagedPeriodicHandle<T extends { free(): void }> {
+  private state: PeriodicHandleState<T>;
+  private readonly name: string;
+  private readonly intervalMs: number;
+  private readonly isIdle: (inner: T) => boolean;
+  private readonly onTick: (inner: T) => void;
+
+  constructor(options: {
+    readonly name: string;
+    readonly inner: T;
+    readonly intervalMs: number;
+    readonly isIdle: (inner: T) => boolean;
+    readonly onTick: (inner: T) => void;
+  }) {
+    this.name = options.name;
+    this.intervalMs = options.intervalMs;
+    this.isIdle = options.isIdle;
+    this.onTick = options.onTick;
+    this.state = { alive: true, inner: options.inner, timer: undefined };
   }
 
-  const id = setInterval(() => {
-    onTick();
-    if (isEmpty()) {
-      clearInterval(id);
-      setTimer(undefined);
+  require(): T {
+    if (!this.state.alive) {
+      throw new Error(`${this.name} has been destroyed`);
     }
-  }, intervalMs) as unknown as number;
-  setTimer(id);
+    return this.state.inner;
+  }
+
+  mutate<R>(fn: (inner: T) => R): R {
+    const inner = this.require();
+    try {
+      return fn(inner);
+    } finally {
+      this.ensureTimer();
+    }
+  }
+
+  destroy(onBeforeFree?: () => void): void {
+    if (!this.state.alive) return;
+    const { inner, timer } = this.state;
+    // Transition state and clear the timer before callbacks or freeing `inner`
+    // so reentrant destroy/mutations from listeners are safe and idempotent.
+    this.state = { alive: false };
+    if (timer !== undefined) clearInterval(timer);
+    try {
+      onBeforeFree?.();
+    } finally {
+      if ((inner as { __wbg_ptr?: number }).__wbg_ptr !== 0) {
+        inner.free();
+      }
+    }
+  }
+
+  private ensureTimer(): void {
+    const state = this.state;
+    if (!state.alive || state.timer !== undefined || this.isIdle(state.inner)) {
+      return;
+    }
+    const timer = setInterval(() => {
+      const current = this.state;
+      if (!current.alive) {
+        clearInterval(timer);
+        return;
+      }
+      try {
+        this.onTick(current.inner);
+      } finally {
+        if (!this.state.alive || this.isIdle(this.state.inner)) {
+          clearInterval(timer);
+          if (this.state.alive && this.state.timer === timer) {
+            this.state.timer = undefined;
+          }
+        }
+      }
+    }, this.intervalMs);
+    state.timer = timer;
+  }
 }
 
 /**
@@ -149,46 +225,55 @@ function startPeriodicCleanup(
  * The timeout is in milliseconds. This can be used to handle the offline state of a peer.
  */
 export class Awareness<T extends Value = Value> {
-  inner: AwarenessWasm<T>;
-  private peer: PeerID;
-  private timer: number | undefined;
-  private timeout: number;
-  private listeners: Set<AwarenessListener> = new Set();
+  private readonly handle: ManagedPeriodicHandle<AwarenessWasm<T>>;
+  private readonly peer: PeerID;
+  private readonly listeners: Set<AwarenessListener> = new Set();
+
   constructor(peer: PeerID, timeout: number = 30000) {
-    this.inner = new AwarenessWasm(peer, timeout);
     this.peer = peer;
-    this.timeout = timeout;
+    this.handle = new ManagedPeriodicHandle({
+      name: "Awareness",
+      inner: new AwarenessWasm(peer, timeout),
+      intervalMs: timeout / 2,
+      isIdle: (inner) => inner.isEmpty(),
+      onTick: (inner) => {
+        const removed = inner.removeOutdated();
+        if (removed.length > 0) {
+          this.listeners.forEach((listener) => {
+            listener({ updated: [], added: [], removed }, "timeout");
+          });
+        }
+      },
+    });
+  }
+
+  get inner(): AwarenessWasm<T> {
+    return this.handle.require();
   }
 
   apply(bytes: Uint8Array, origin = "remote") {
-    const { updated, added } = this.inner.apply(bytes);
-    this.listeners.forEach((listener) => {
-      listener({ updated, added, removed: [] }, origin);
+    this.handle.mutate((inner) => {
+      const { updated, added } = inner.apply(bytes);
+      this.listeners.forEach((listener) => {
+        listener({ updated, added, removed: [] }, origin);
+      });
     });
-
-    this.startTimerIfNotEmpty();
   }
 
   setLocalState(state: T) {
-    const wasEmpty = this.inner.getState(this.peer) == null;
-    this.inner.setLocalState(state);
-    if (wasEmpty) {
+    this.handle.mutate((inner) => {
+      const wasEmpty = inner.getState(this.peer) == null;
+      inner.setLocalState(state);
+      const peer = inner.peer();
       this.listeners.forEach((listener) => {
         listener(
-          { updated: [], added: [this.inner.peer()], removed: [] },
+          wasEmpty
+            ? { updated: [], added: [peer], removed: [] }
+            : { updated: [peer], added: [], removed: [] },
           "local",
         );
       });
-    } else {
-      this.listeners.forEach((listener) => {
-        listener(
-          { updated: [this.inner.peer()], added: [], removed: [] },
-          "local",
-        );
-      });
-    }
-
-    this.startTimerIfNotEmpty();
+    });
   }
 
   getLocalState(): T | undefined {
@@ -208,6 +293,7 @@ export class Awareness<T extends Value = Value> {
   }
 
   addListener(listener: AwarenessListener) {
+    this.handle.require();
     this.listeners.add(listener);
   }
 
@@ -220,28 +306,17 @@ export class Awareness<T extends Value = Value> {
   }
 
   destroy() {
-    clearInterval(this.timer);
-    this.timer = undefined;
-    this.listeners.clear();
+    this.handle.destroy(() => {
+      this.listeners.clear();
+    });
   }
 
-  private startTimerIfNotEmpty() {
-    startPeriodicCleanup(
-      () => this.inner.isEmpty(),
-      () => this.timer,
-      (id) => {
-        this.timer = id;
-      },
-      this.timeout / 2,
-      () => {
-        const removed = this.inner.removeOutdated();
-        if (removed.length > 0) {
-          this.listeners.forEach((listener) => {
-            listener({ updated: [], added: [], removed }, "timeout");
-          });
-        }
-      },
-    );
+  free() {
+    this.destroy();
+  }
+
+  [SYMBOL_DISPOSE]() {
+    this.destroy();
   }
 }
 
@@ -285,26 +360,32 @@ export class Awareness<T extends Value = Value> {
 export class EphemeralStore<
   T extends Record<string, Value> = Record<string, Value>,
 > {
-  inner: EphemeralStoreWasm;
-  private timer: number | undefined;
-  private timeout: number;
+  private readonly handle: ManagedPeriodicHandle<EphemeralStoreWasm>;
+
   constructor(timeout: number = 30000) {
-    this.inner = new EphemeralStoreWasm(timeout);
-    this.timeout = timeout;
+    this.handle = new ManagedPeriodicHandle({
+      name: "EphemeralStore",
+      inner: new EphemeralStoreWasm(timeout),
+      intervalMs: timeout / 2,
+      isIdle: (inner) => !inner.hasEntries(),
+      onTick: (inner) => inner.removeOutdated(),
+    });
+  }
+
+  get inner(): EphemeralStoreWasm {
+    return this.handle.require();
   }
 
   apply(bytes: Uint8Array) {
-    this.inner.apply(bytes);
-    this.startTimerIfNotEmpty();
+    this.handle.mutate((inner) => inner.apply(bytes));
   }
 
   set<K extends keyof T>(key: K, value: T[K]) {
-    this.inner.set(key as string, value);
-    this.startTimerIfNotEmpty();
+    this.handle.mutate((inner) => inner.set(key as string, value));
   }
 
   delete<K extends keyof T>(key: K) {
-    this.inner.delete(key as string);
+    this.handle.mutate((inner) => inner.delete(key as string));
   }
 
   get<K extends keyof T>(key: K): T[K] | undefined {
@@ -328,8 +409,15 @@ export class EphemeralStore<
   }
 
   destroy() {
-    clearInterval(this.timer);
-    this.timer = undefined;
+    this.handle.destroy();
+  }
+
+  free() {
+    this.destroy();
+  }
+
+  [SYMBOL_DISPOSE]() {
+    this.destroy();
   }
 
   subscribe(listener: EphemeralListener) {
@@ -338,18 +426,6 @@ export class EphemeralStore<
 
   subscribeLocalUpdates(listener: EphemeralLocalListener) {
     return this.inner.subscribeLocalUpdates(listener);
-  }
-
-  private startTimerIfNotEmpty() {
-    startPeriodicCleanup(
-      () => this.inner.isEmpty(),
-      () => this.timer,
-      (id) => {
-        this.timer = id;
-      },
-      this.timeout / 2,
-      () => this.inner.removeOutdated(),
-    );
   }
 }
 

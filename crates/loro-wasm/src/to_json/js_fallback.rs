@@ -103,17 +103,60 @@ impl<'a> SnapshotRoots<'a> {
     }
 }
 
+struct CaptureBudget {
+    remaining_containers: usize,
+    remaining_bytes: usize,
+}
+
+impl CaptureBudget {
+    fn new(limits: super::SmallReadLimits, initial_pending: usize) -> Option<Self> {
+        Some(Self {
+            remaining_containers: limits.max_containers.checked_sub(initial_pending)?,
+            remaining_bytes: limits.max_bytes,
+        })
+    }
+
+    #[inline]
+    fn try_reserve_child(&mut self) -> bool {
+        let Some(next) = self.remaining_containers.checked_sub(1) else {
+            return false;
+        };
+        self.remaining_containers = next;
+        true
+    }
+
+    #[inline]
+    fn refund_duplicate(&mut self) {
+        self.remaining_containers += 1;
+    }
+
+    #[inline]
+    fn consume_bytes(&mut self, shallow: &ContainerShallowValue) -> bool {
+        let used = shallow.estimated_bytes_capped(self.remaining_bytes.saturating_add(1));
+        let Some(next) = self.remaining_bytes.checked_sub(used) else {
+            return false;
+        };
+        self.remaining_bytes = next;
+        true
+    }
+}
+
 #[inline]
 fn push_pending_if_unseen(
     child_cid: ContainerID,
     state: &DocState,
     containers: &FxHashMap<ContainerID, SnapshotContainer>,
     pending: &mut Pending,
-) {
+    budget: &mut Option<CaptureBudget>,
+) -> bool {
     if !containers.contains_key(&child_cid) {
+        if budget.as_mut().is_some_and(|b| !b.try_reserve_child()) {
+            return false;
+        }
         let child_idx = state.register_container_id(&child_cid);
         pending.push((child_idx, child_cid, None));
     }
+    true
 }
 
 fn collect_map_children<'a, K: AsRef<str> + 'a>(
@@ -122,15 +165,18 @@ fn collect_map_children<'a, K: AsRef<str> + 'a>(
     state: &DocState,
     containers: &FxHashMap<ContainerID, SnapshotContainer>,
     pending: &mut Pending,
-) -> bool {
+    budget: &mut Option<CaptureBudget>,
+) -> Option<bool> {
     let mut has_child = false;
     for (k, v) in entries {
         if let Some(child_cid) = map_entry_child_cid(parent_id, k.as_ref(), v) {
             has_child = true;
-            push_pending_if_unseen(child_cid, state, containers, pending);
+            if !push_pending_if_unseen(child_cid, state, containers, pending, budget) {
+                return None;
+            }
         }
     }
-    has_child
+    Some(has_child)
 }
 
 fn collect_containers_into(
@@ -138,33 +184,85 @@ fn collect_containers_into(
     mut pending: Pending,
     containers: &mut FxHashMap<ContainerID, SnapshotContainer>,
     deep_value_key_order: bool,
-) -> Result<(), LoroError> {
+    limits: Option<super::SmallReadLimits>,
+) -> Result<bool, LoroError> {
+    let mut budget = match limits {
+        Some(limits) => {
+            let Some(b) = CaptureBudget::new(limits, pending.len()) else {
+                return Ok(false);
+            };
+            Some(b)
+        }
+        None => None,
+    };
     let mut tree_scan_stack: Vec<LoroValue> = Vec::new();
     while let Some((idx, id, shallow_preloaded)) = pending.pop() {
         if containers.contains_key(&id) {
+            if let Some(b) = &mut budget {
+                b.refund_duplicate();
+            }
             continue;
         }
         let kind = id.container_type();
         let shallow = match shallow_preloaded {
             Some(v) => v,
-            None => state.try_get_container_shallow_value_shared_ephemeral(idx)?,
+            None => match &budget {
+                Some(b) => {
+                    let Some(v) = state.try_get_container_shallow_value_bounded(
+                        idx,
+                        b.remaining_containers,
+                        b.remaining_bytes,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    v
+                }
+                None => state.try_get_container_shallow_value_shared_ephemeral(idx)?,
+            },
         };
+        if budget.as_mut().is_some_and(|b| !b.consume_bytes(&shallow)) {
+            return Ok(false);
+        }
         let entry = match (shallow, kind) {
             (
                 ContainerShallowValue::ColdPostcard(cold),
                 ContainerType::Map | ContainerType::List | ContainerType::MovableList,
             ) => {
+                let mut exceeded = false;
                 let rehashed = cold.scan_container(&id, deep_value_key_order, |child_cid| {
-                    push_pending_if_unseen(child_cid, state, containers, &mut pending);
+                    if exceeded {
+                        return;
+                    }
+                    if !push_pending_if_unseen(
+                        child_cid,
+                        state,
+                        containers,
+                        &mut pending,
+                        &mut budget,
+                    ) {
+                        exceeded = true;
+                    }
                 })?;
+                if exceeded {
+                    return Ok(false);
+                }
                 match rehashed {
                     Some(entries) => SnapshotContainer::ReorderedColdMap { cold, entries },
                     None => SnapshotContainer::Shallow(ContainerShallowValue::ColdPostcard(cold)),
                 }
             }
             (ContainerShallowValue::SharedMap(mut map), ContainerType::Map) => {
-                let has_child =
-                    collect_map_children(&id, map.iter(), state, containers, &mut pending);
+                let Some(has_child) = collect_map_children(
+                    &id,
+                    map.iter(),
+                    state,
+                    containers,
+                    &mut pending,
+                    &mut budget,
+                ) else {
+                    return Ok(false);
+                };
                 if super::map_needs_deep_rehash(
                     deep_value_key_order,
                     has_child,
@@ -176,8 +274,16 @@ fn collect_containers_into(
                 SnapshotContainer::Shallow(ContainerShallowValue::SharedMap(map))
             }
             (ContainerShallowValue::Value(LoroValue::Map(mut map)), ContainerType::Map) => {
-                let has_child =
-                    collect_map_children(&id, map.iter(), state, containers, &mut pending);
+                let Some(has_child) = collect_map_children(
+                    &id,
+                    map.iter(),
+                    state,
+                    containers,
+                    &mut pending,
+                    &mut budget,
+                ) else {
+                    return Ok(false);
+                };
                 if super::map_needs_deep_rehash(
                     deep_value_key_order,
                     has_child,
@@ -194,7 +300,15 @@ fn collect_containers_into(
             ) => {
                 for v in list.iter() {
                     if let LoroValue::Container(child_cid) = v {
-                        push_pending_if_unseen(child_cid.clone(), state, containers, &mut pending);
+                        if !push_pending_if_unseen(
+                            child_cid.clone(),
+                            state,
+                            containers,
+                            &mut pending,
+                            &mut budget,
+                        ) {
+                            return Ok(false);
+                        }
                     }
                 }
                 SnapshotContainer::Shallow(ContainerShallowValue::Value(LoroValue::List(list)))
@@ -205,12 +319,15 @@ fn collect_containers_into(
                     for node in list.iter() {
                         let LoroValue::Map(map) = node else { continue };
                         if let Some(LoroValue::Container(meta_cid)) = map.get("meta") {
-                            push_pending_if_unseen(
+                            if !push_pending_if_unseen(
                                 meta_cid.clone(),
                                 state,
                                 containers,
                                 &mut pending,
-                            );
+                                &mut budget,
+                            ) {
+                                return Ok(false);
+                            }
                         }
                         if let Some(children @ LoroValue::List(c)) = map.get("children") {
                             if !c.is_empty() {
@@ -225,19 +342,36 @@ fn collect_containers_into(
         };
         containers.insert(id, entry);
     }
-    Ok(())
+    Ok(true)
 }
 
-fn capture_eager<'a>(
+type CapturedSnapshot<'a> = (SnapshotRoots<'a>, FxHashMap<ContainerID, SnapshotContainer>);
+
+pub(super) fn capture_eager<'a>(
     doc: &InnerLoroDoc,
     container: Option<&'a ContainerID>,
-) -> Result<(SnapshotRoots<'a>, FxHashMap<ContainerID, SnapshotContainer>), LoroError> {
+    small_limits: Option<super::SmallReadLimits>,
+) -> Result<Option<CapturedSnapshot<'a>>, LoroError> {
     let mut state = doc.app_state().lock();
+    let active_limits =
+        match small_limits.map(|l| l.resolve(&state, super::budget::fast_path_byte_cap())) {
+            None | Some(super::ResolvedSmallLimits::NotLargeStore) => None,
+            Some(super::ResolvedSmallLimits::Bounded(bounded)) => Some(bounded),
+            Some(super::ResolvedSmallLimits::BudgetExhausted) => return Ok(None),
+        };
     let mut pending = Vec::new();
     let roots = SnapshotRoots::collect(&mut state, container, Some(&mut pending))?;
     let mut containers = FxHashMap::with_capacity_and_hasher(pending.len(), Default::default());
-    collect_containers_into(&mut state, pending, &mut containers, roots.deep())?;
-    Ok((roots, containers))
+    if !collect_containers_into(
+        &mut state,
+        pending,
+        &mut containers,
+        roots.deep(),
+        active_limits,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some((roots, containers)))
 }
 
 // =============================================================================
@@ -503,15 +637,18 @@ impl<'a> SnapshotSource<'a> {
     }
 }
 
-pub(super) fn materialize(
+pub(super) fn try_materialize(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-) -> JsResult<(JsValue, usize)> {
-    let (roots, containers) = capture_eager(doc, container)?;
+    small_limits: Option<super::SmallReadLimits>,
+) -> JsResult<Option<(JsValue, usize)>> {
+    let Some((roots, containers)) = capture_eager(doc, container, small_limits)? else {
+        return Ok(None);
+    };
     let visited = containers.len();
     let mut sink = JsValueSink::new();
     roots.walk(&mut SnapshotSource::Eager(&containers), &mut sink)?;
-    Ok((sink.take_root(), visited))
+    Ok(Some((sink.take_root(), visited)))
 }
 
 pub(super) fn walk_lazy_captured(

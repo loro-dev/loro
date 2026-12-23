@@ -294,6 +294,37 @@ pub enum ContainerShallowValue {
     ColdPostcard(ColdPostcard),
 }
 
+impl ContainerShallowValue {
+    /// Estimate payload/heap bytes held by this shallow value, stopping early
+    /// once the estimate reaches or exceeds `cap`.
+    pub fn estimated_bytes_capped(&self, cap: usize) -> usize {
+        match self {
+            Self::ColdPostcard(cold) => cold.encoded_len(),
+            Self::Value(v) => v.estimated_heap_bytes_capped(cap),
+            Self::SharedMap(map) => {
+                let mut total = std::mem::size_of::<FxHashMap<InternalString, LoroValue>>()
+                    .saturating_add(
+                        map.len().saturating_mul(
+                            std::mem::size_of::<(InternalString, LoroValue)>() + 16,
+                        ),
+                    );
+                if total >= cap {
+                    return total;
+                }
+                for (k, v) in map.iter() {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(v.estimated_heap_bytes_capped(cap.saturating_sub(total)));
+                    if total >= cap {
+                        return total;
+                    }
+                }
+                total
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SnapshotValue<'block, 'reader> {
     Text(&'block str),
@@ -953,6 +984,7 @@ impl State {
         match self {
             State::TreeState(s) => s.reclaim_auxiliary_caches(),
             State::RichtextState(s) => s.reclaim_auxiliary_caches(),
+            State::MovableListState(s) => s.reclaim_auxiliary_caches(),
             _ => {}
         }
     }
@@ -2166,12 +2198,10 @@ impl DocState {
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[cfg_attr(target_arch = "wasm32", inline)]
-    #[allow(unused)]
     pub(crate) fn with_state<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
         F: FnOnce(&State) -> R,
     {
-        let depth = self.arena.get_depth(idx).unwrap().get() as usize;
         let state = self.store.get_or_create_imm(idx);
         f(state)
     }
@@ -2438,11 +2468,28 @@ impl DocState {
             .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
     }
 
+    /// Like [`Self::try_get_container_shallow_value_shared_ephemeral`], but returns
+    /// `Ok(None)` before decoding or cloning when an O(1) size check already exceeds
+    /// `max_children` or `max_bytes`.
+    pub fn try_get_container_shallow_value_bounded(
+        &mut self,
+        idx: ContainerIdx,
+        max_children: usize,
+        max_bytes: usize,
+    ) -> LoroResult<Option<ContainerShallowValue>> {
+        self.store
+            .try_get_shallow_value_bounded(idx, max_children, max_bytes)
+    }
+
     pub fn snapshot_reader(
         &mut self,
         read: SnapshotRead<'_>,
     ) -> LoroResult<Option<SnapshotReader>> {
         self.store.snapshot_for_large_read(read)
+    }
+
+    pub fn is_large_snapshot_read(&self) -> bool {
+        self.store.is_large_snapshot_read()
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {
@@ -3517,6 +3564,7 @@ impl DocState {
                 &cache.indices,
             ));
         }
+        self.dead_containers_cache.clear();
         freed
     }
 

@@ -1149,8 +1149,10 @@ impl RichtextState {
     }
 
     pub(crate) fn reclaim_auxiliary_caches(&mut self) {
-        if let TextStorage::Rich(inner) = &mut self.state {
-            inner.reclaim_auxiliary_caches();
+        match &mut self.state {
+            TextStorage::Rich(inner) => inner.clear_cache(),
+            TextStorage::Packed(packed) => packed.compact_sources(),
+            TextStorage::Loader(_) => {}
         }
     }
 
@@ -1172,6 +1174,21 @@ impl RichtextState {
     #[inline]
     pub(crate) fn len(&mut self, ty: PosType) -> usize {
         dispatch_storage!(self, |s| s.len(ty))
+    }
+
+    pub(crate) fn len_utf8(&self) -> usize {
+        match &self.state {
+            TextStorage::Loader(loader) => loader
+                .elements
+                .iter()
+                .filter_map(|e| match e {
+                    RichtextStateChunk::Text(t) => Some(t.as_str().len()),
+                    _ => None,
+                })
+                .sum(),
+            TextStorage::Packed(p) => p.len(PosType::Bytes),
+            TextStorage::Rich(r) => r.len(PosType::Bytes),
+        }
     }
 
     pub(crate) fn validate_boundary(&mut self, pos: usize, ty: PosType) -> LoroResult<()> {

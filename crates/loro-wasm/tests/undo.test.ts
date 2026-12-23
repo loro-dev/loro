@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { Cursor, LoroDoc, LoroMap, LoroText, UndoManager } from "../bundler/index";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -888,4 +890,116 @@ describe("undo", () => {
     expect(undo.redo()).toBe(true);
     expect(list.toArray()).toEqual(before);
   });
+
+  test("doc.free cleans up self-referencing subscribe unsub closure", async () => {
+    const WeakRefCtor = (global as unknown as {
+      WeakRef?: new <T extends object>(target: T) => { deref(): T | undefined };
+    }).WeakRef;
+    const setup = () => {
+      const doc = new LoroDoc();
+      let fired = 0;
+      let unsub!: () => void;
+      const callback = () => {
+        fired += 1;
+        if (fired > 10) unsub();
+      };
+      const ref = WeakRefCtor ? new WeakRefCtor(callback) : undefined;
+      unsub = doc.subscribe(callback);
+      doc.getText("t").insert(0, "a");
+      doc.commit();
+      expect(fired).toBe(1);
+      doc.free();
+      return { unsub, ref };
+    };
+    const { unsub, ref } = setup();
+    if (ref && typeof global.gc === "function") {
+      // Do not call `ref.deref()` before GC: WeakRef.prototype.deref() keeps
+      // the target alive for the remainder of the current job.
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setImmediate(r));
+        global.gc();
+      }
+      expect(ref.deref()).toBeUndefined();
+    }
+    // Calling unsub after doc.free() must be a safe no-op.
+    unsub();
+  });
+});
+
+test("omitted cursors and throwing cursor getters do not retain the undo callback or publish partial metadata", () => {
+  const result = spawnSync(process.execPath, ["--expose-gc", "-e", `
+    const assert = require("node:assert/strict");
+    const { LoroDoc, UndoManager } = require("./nodejs/index.js");
+    const errors = [];
+    process.on("unhandledRejection", error => errors.push(String(error)));
+    function exercise(mode) {
+      const doc = new LoroDoc();
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      const popped = [];
+      undo.setOnPop((_isUndo, value) => popped.push(value.value));
+      const callback = () => {
+        if (mode === "omitted") return { value: 1 };
+        if (mode === "u8") {
+          return { value: new Uint8Array([1, 2]), cursors: [] };
+        }
+        if (mode === "proxy_u8") {
+          return { value: new Proxy(new Uint8Array([1, 2]), {}), cursors: [] };
+        }
+        if (mode === "proxy_u8_throw") {
+          return {
+            value: new Proxy(new Uint8Array([1]), {
+              get() { throw Error("proxy_u8"); },
+            }),
+            cursors: [],
+          };
+        }
+        let cursors = [];
+        if (mode === "index") {
+          Object.defineProperty(cursors, 0, { get() { throw Error("index"); } });
+        } else if (mode === "length") {
+          cursors = new Proxy([], { get() { throw Error("length"); } });
+        } else if (mode === "revoked") {
+          const pair = Proxy.revocable([], {});
+          pair.revoke();
+          cursors = pair.proxy;
+        }
+        return { value: 1, cursors };
+      };
+      const ref = new WeakRef(callback);
+      undo.setOnPush(callback);
+      const text = doc.getText("t");
+      text.insert(0, "a");
+      doc.commit();
+      if (mode === "normal" || mode === "omitted") {
+        assert.equal(undo.topUndoValue(), 1);
+        assert.equal(undo.undo(), true);
+        assert.deepEqual(popped, [1]);
+      } else if (mode === "u8") {
+        assert.deepEqual(Array.from(undo.topUndoValue()), [1, 2]);
+      } else {
+        assert.ok(undo.topUndoValue() == null);
+      }
+      // Verify the global WASM pending event queue is never wedged for other docs.
+      const other = new LoroDoc();
+      let fired = 0;
+      other.subscribe(() => { fired += 1; });
+      other.getText("t").insert(0, "b");
+      other.commit();
+      assert.equal(fired, 1, "mode " + mode + " wedged global pending events");
+      other.free();
+      text.free();
+      undo.free();
+      doc.free();
+      return ref;
+    }
+    const refs = ["normal", "omitted", "u8", "proxy_u8", "proxy_u8_throw", "index", "length", "revoked"].map(exercise);
+    let turns = 0;
+    setImmediate(function collect() {
+      global.gc();
+      if (++turns < 15) return setImmediate(collect);
+      assert.equal(errors.length, 5);
+      for (const ref of refs) assert.equal(ref.deref(), undefined);
+    });
+  `], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
 });

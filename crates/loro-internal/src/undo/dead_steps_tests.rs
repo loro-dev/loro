@@ -568,8 +568,7 @@ fn judge_top(undo: &UndoManager) -> bool {
         },
         item.inverse.as_deref().expect("a recorded step"),
         &later,
-        &undo.container_remap.lock(),
-        &undo.element_remap.lock(),
+        &undo.tables.lock(),
     )
     .is_some()
 }

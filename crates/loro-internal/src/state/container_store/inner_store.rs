@@ -407,7 +407,7 @@ impl InnerStore {
         Self::iter_pages_mut_inner(pages, true)
     }
 
-    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+    pub(super) fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
         Self::iter_pages(&self.pages)
     }
 
@@ -505,10 +505,17 @@ impl InnerStore {
         }
         let epoch = self.access_epoch;
         let ctx = Self::make_ctx(&self.config, &self.peer);
-        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        let page = self.pages.get_mut(page_idx)?.as_mut()?;
+        let entry = page.slots.get_mut(offset)?.as_mut()?;
+        debug_assert_eq!(entry.kind(), idx.get_type());
         entry.set_last_access_epoch(epoch);
+        let was_fully = entry.is_fully_materialized_state();
         let dropped = entry.decode_state(idx, ctx).unwrap();
         self.value_cache_bytes = self.value_cache_bytes.saturating_sub(dropped);
+        if !was_fully && entry.is_materialized_state() {
+            page.cached_state_bytes.set(None);
+        }
         Some(entry.get_state(idx, ctx))
     }
 
@@ -835,6 +842,12 @@ impl InnerStore {
         }
     }
 
+    const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+    pub(crate) fn is_large_snapshot_read(&self) -> bool {
+        self.kv_estimated_bytes() >= Self::LARGE_READ_THRESHOLD_BYTES
+    }
+
     /// Copy only resident overrides. Cloning the KV isolates this read from
     /// reentrant writes without decoding the whole graph under a lock.
     pub(crate) fn snapshot_for_large_read(
@@ -843,7 +856,6 @@ impl InnerStore {
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
         use crate::state::OverlayEntry;
         const CACHED_READ_THRESHOLD_BYTES: usize = 256 * 1024;
-        const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
         const CONTAINER_READ_MAX_OVERLAY: usize = 8 * 1024;
         let cache = matches!(
             read,
@@ -854,7 +866,7 @@ impl InnerStore {
         let threshold = if cache {
             CACHED_READ_THRESHOLD_BYTES
         } else {
-            LARGE_READ_THRESHOLD_BYTES
+            Self::LARGE_READ_THRESHOLD_BYTES
         };
         // A replica bootstrapped from incremental updates can have a
         // large resident graph and no encoded state at all. Its dirty
@@ -866,8 +878,9 @@ impl InnerStore {
             return Ok(None);
         }
         // A large number of *clean* wrappers is common just after export.
-        // Only modified ones need an overlay. Watch their count rather than
-        // rejecting a read based on sparsely occupied store pages.
+        // Only modified ones need an overlay; check their count up front before
+        // materializing any overlay values so bailing out above 8,192 dirty
+        // wrappers never allocates unrelated container snapshots.
         if matches!(read, crate::SnapshotRead::Container)
             && self.live_pages > CONTAINER_READ_MAX_OVERLAY / PAGE_SIZE
             && self
@@ -993,6 +1006,40 @@ impl InnerStore {
             |entry, ctx| entry.try_get_shallow_value_shared_ephemeral(idx, ctx),
             |bytes, ctx| ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx),
         )
+    }
+
+    /// Bounded variant of [`Self::try_get_shallow_value_shared_ephemeral`].
+    /// Missing keys return `Ok(Some(default_value))`; `Ok(None)` unambiguously
+    /// means the container exceeded `max_children` or `max_bytes`.
+    pub(crate) fn try_get_shallow_value_bounded(
+        &mut self,
+        idx: ContainerIdx,
+        max_children: usize,
+        max_bytes: usize,
+    ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
+            if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
+                debug_assert_eq!(entry.kind(), idx.get_type());
+                let was_fully = entry.is_fully_materialized_state();
+                let res = entry.try_get_shallow_value_bounded(idx, ctx, max_children, max_bytes);
+                if !was_fully && entry.is_materialized_state() {
+                    page.cached_state_bytes.set(None);
+                }
+                return res;
+            }
+        }
+        let id = self.arena.get_container_id(idx).unwrap();
+        match self.kv.get_bounded(&id.to_bytes(), max_bytes) {
+            crate::kv_store::BoundedGet::ExceedsLimit => Ok(None),
+            crate::kv_store::BoundedGet::Found(bytes) => {
+                ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx).map(Some)
+            }
+            crate::kv_store::BoundedGet::Missing => Ok(Some(
+                crate::state::ContainerShallowValue::Value(idx.get_type().default_value()),
+            )),
+        }
     }
 
     /// Read a container's encoded parent and shallow value together in one KV probe without
@@ -1350,6 +1397,14 @@ impl InnerStore {
     }
 
     #[cfg(test)]
+    pub(super) fn all_page_state_byte_caches_populated_for_test(&self) -> bool {
+        self.pages
+            .iter()
+            .flatten()
+            .all(|page| page.cached_state_bytes.get().is_some())
+    }
+
+    #[cfg(test)]
     pub(super) fn has_cached_value_for_test(&self, idx: ContainerIdx) -> bool {
         Self::get_entry_in(&self.pages, idx).is_some_and(|entry| entry.has_cached_value_for_test())
     }
@@ -1509,9 +1564,10 @@ impl InnerStore {
         if self.parent_resolver_installed {
             return;
         }
-        let kv = self.kv.arc_clone();
+        let kv = self.kv.downgrade();
         self.arena
             .set_parent_resolver(Some(move |child_id: ContainerID| {
+                let kv = kv.upgrade()?;
                 let k = child_id.to_bytes();
                 let v = kv.get(&k)?;
                 let c = ContainerWrapper::new_from_bytes(v);
@@ -2004,5 +2060,28 @@ mod tests {
         store.remove_created(&created);
         assert_eq!(store.live_pages, 0);
         assert!(store.pages.is_empty());
+    }
+
+    #[test]
+    fn dropping_inner_store_releases_parent_resolver_kv_store() {
+        let arena = SharedArena::new();
+        arena.set_creator_resolver(|_, _| crate::arena::CreatorOp::Absent);
+        let root_id = ContainerID::new_root("root", ContainerType::Map);
+        let child_id = ContainerID::new_normal(ID::new(1, 0), ContainerType::Text);
+        let child_idx = arena.register_container(&child_id);
+        let value = encoded_container_header(ContainerType::Text, Some(root_id));
+        let bytes = kv_bytes_with_entry(child_id, value);
+
+        let mut store = InnerStore::new(arena.clone(), Configure::default());
+        store.decode_twice(bytes, Bytes::new()).unwrap();
+        let kv_weak = store.kv.downgrade();
+        assert!(kv_weak.upgrade().is_some());
+
+        drop(store);
+        assert!(
+            kv_weak.upgrade().is_none(),
+            "parent_resolver must hold a Weak KvStore so dropping InnerStore frees it"
+        );
+        assert_eq!(arena.get_parent(child_idx), None);
     }
 }

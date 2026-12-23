@@ -218,9 +218,9 @@ mod inner {
         list: BTree<MovableListTreeTrait>,
         id_to_list_leaf: FxHashMap<IdLp, LeafIndex>,
         elements: FxHashMap<CompactIdLp, Element>,
-        /// This mapping may be out of date when elem is removed/updated.
-        /// But it's guaranteed that if there is a ContainerID in the actual list,
-        /// it will be mapped correctly.
+        /// Exact reverse index mapping each live child `ContainerID` in `elements`
+        /// to its owning `CompactIdLp`. Maintained in lockstep on insert, update,
+        /// and removal so stale entries never accumulate.
         child_container_to_elem: FxHashMap<ContainerID, CompactIdLp>,
         /// Recording for the import undo log; see [`super::MovableListUndo`].
         undo: UndoSlot,
@@ -359,8 +359,45 @@ mod inner {
         }
 
         pub fn remove_elem_by_id(&mut self, elem_id: &CompactIdLp) {
-            self.rec_elem(*elem_id);
-            self.elements.remove(elem_id);
+            Self::remove_elem_fields(
+                &mut self.elements,
+                &mut self.child_container_to_elem,
+                &mut self.undo,
+                elem_id,
+            );
+        }
+
+        fn remove_elem_fields(
+            elements: &mut FxHashMap<CompactIdLp, Element>,
+            child_container_to_elem: &mut FxHashMap<ContainerID, CompactIdLp>,
+            undo: &mut UndoSlot,
+            elem_id: &CompactIdLp,
+        ) {
+            if let Some(undo_vec) = &mut undo.0 {
+                undo_vec.push(Step::Element {
+                    elem_id: *elem_id,
+                    old: elements.get(elem_id).cloned(),
+                });
+            }
+            if let Some(elem) = elements.remove(elem_id) {
+                if let LoroValue::Container(c) = &elem.value {
+                    if child_container_to_elem.get(c) == Some(elem_id) {
+                        if let Some(undo_vec) = &mut undo.0 {
+                            undo_vec.push(Step::ChildMap {
+                                container: c.clone(),
+                                old: Some(*elem_id),
+                            });
+                        }
+                        child_container_to_elem.remove(c);
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn reclaim_auxiliary_caches(&mut self) {
+            loro_common::shrink_map_if_sparse(&mut self.elements, 64);
+            loro_common::shrink_map_if_sparse(&mut self.id_to_list_leaf, 64);
+            loro_common::shrink_map_if_sparse(&mut self.child_container_to_elem, 64);
         }
 
         pub(crate) fn estimated_heap_bytes(&self) -> usize {
@@ -442,10 +479,17 @@ mod inner {
         }
 
         fn check_child_container_to_elem_consistency(&self) -> Result<(), ()> {
+            let mut expected_count = 0usize;
             for (elem_id, elem) in self.elements.iter() {
                 if let LoroValue::Container(c) = &elem.value {
                     eq(self.child_container_to_elem.get(c), Some(elem_id))?;
+                    expected_count += 1;
                 }
+            }
+            eq(self.child_container_to_elem.len(), expected_count)?;
+            for (c, elem_id) in self.child_container_to_elem.iter() {
+                let elem = self.elements.get(elem_id).ok_or(())?;
+                eq(&elem.value, &LoroValue::Container(c.clone()))?;
             }
 
             Ok(())
@@ -603,17 +647,16 @@ mod inner {
                         pos: start,
                         item: item.clone(),
                     });
-                    if let Some(elem_id) = &item.pointed_by {
-                        undo.push(Step::Element {
-                            elem_id: *elem_id,
-                            old: self.elements.get(elem_id).cloned(),
-                        });
-                    }
                 }
-                if let Some(elem_id) = &item.pointed_by {
-                    let elem = self.elements.get(elem_id).unwrap();
-                    on_elem_id(*elem_id, elem);
-                    self.elements.remove(elem_id);
+                if let Some(elem_id) = item.pointed_by {
+                    let elem = self.elements.get(&elem_id).unwrap();
+                    on_elem_id(elem_id, elem);
+                    Self::remove_elem_fields(
+                        &mut self.elements,
+                        &mut self.child_container_to_elem,
+                        &mut self.undo,
+                        &elem_id,
+                    );
                 }
             }
         }
@@ -878,6 +921,10 @@ impl MovableListState {
     #[inline]
     pub(crate) fn elements(&self) -> &FxHashMap<CompactIdLp, Element> {
         self.inner.elements()
+    }
+
+    pub(crate) fn reclaim_auxiliary_caches(&mut self) {
+        self.inner.reclaim_auxiliary_caches();
     }
 
     /// Return whether the list item is activated by this change.
@@ -2239,6 +2286,81 @@ mod test {
                     "list": [0, 1, 2]
                 })
             );
+        }
+    }
+
+    #[test]
+    fn movable_list_delete_and_undo_maintain_child_container_to_elem() {
+        use crate::{handler::MapHandler, state::State};
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let ml = doc.get_movable_list("ml");
+        let mut cids = Vec::new();
+        for i in 0..32 {
+            let child = ml.insert_container(i, MapHandler::new_detached()).unwrap();
+            child.insert("i", i as i64).unwrap();
+            cids.push(child.id());
+        }
+        doc.commit_then_renew();
+
+        let ml_idx = doc.arena.id_to_idx(&ml.id()).unwrap();
+        {
+            let mut state = doc.app_state().lock();
+            let Some(State::MovableListState(s)) = state.store.get_container_mut(ml_idx) else {
+                panic!("expected MovableListState");
+            };
+            assert_eq!(s.inner.child_container_to_elem().len(), 32);
+            s.inner.check_consistency();
+
+            // Verify `remove_elem_by_id` + `apply_undo` `Step::ChildMap` rollback.
+            let first_cid = cids[0].clone();
+            let first_elem = *s.inner.child_container_to_elem().get(&first_cid).unwrap();
+            s.inner.start_undo();
+            s.inner.remove_elem_by_id(&first_elem);
+            assert_eq!(s.inner.child_container_to_elem().len(), 31);
+            assert!(!s.inner.child_container_to_elem().contains_key(&first_cid));
+            assert!(!s.inner.elements().contains_key(&first_elem));
+
+            let undo_steps = s.inner.take_undo();
+            s.inner.apply_undo(undo_steps);
+            assert_eq!(s.inner.child_container_to_elem().len(), 32);
+            assert_eq!(
+                s.inner.child_container_to_elem().get(&first_cid),
+                Some(&first_elem)
+            );
+            s.inner.check_consistency();
+
+            // Verify `list_drain` + `apply_undo` rollback too.
+            s.inner.start_undo();
+            s.inner.list_drain(0..32, |_, _| {});
+            assert_eq!(s.inner.child_container_to_elem().len(), 0);
+            let drain_undo = s.inner.take_undo();
+            s.inner.apply_undo(drain_undo);
+            assert_eq!(s.inner.child_container_to_elem().len(), 32);
+            s.inner.check_consistency();
+        }
+
+        ml.delete(0, 32).unwrap();
+        doc.commit_then_renew();
+
+        {
+            let mut state = doc.app_state().lock();
+            let Some(State::MovableListState(s)) = state.store.get_container_mut(ml_idx) else {
+                panic!("expected MovableListState");
+            };
+            assert_eq!(
+                s.inner.child_container_to_elem().len(),
+                0,
+                "deleted movable-list child containers must be removed from child_container_to_elem"
+            );
+            s.inner.check_consistency();
+        }
+
+        // Verify all child containers are still reported as deleted.
+        for cid in cids {
+            let idx = doc.arena.id_to_idx(&cid).unwrap();
+            assert!(doc.app_state().lock().is_deleted(idx));
         }
     }
 }

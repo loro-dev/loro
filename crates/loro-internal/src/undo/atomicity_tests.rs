@@ -88,8 +88,7 @@ fn application_errors_preserve_remote_row_metadata_and_both_identity_maps() {
         };
         assert!(!row.lock().cid_to_events.is_empty());
         let history = format!("{:?}", undo.inner.lock().borrow());
-        let containers = undo.container_remap.lock().clone();
-        let elements = undo.element_remap.lock().clone();
+        let tables = undo.tables.lock().clone();
         let value = doc.get_deep_value();
         let delta = text.get_delta();
         let frontiers = doc.state_frontiers();
@@ -117,8 +116,7 @@ fn application_errors_preserve_remote_row_metadata_and_both_identity_maps() {
                 assert_eq!(doc.oplog_vv(), vv);
                 assert_eq!(doc.get_pending_txn_len(), 0);
                 assert_eq!(format!("{:?}", undo.inner.lock().borrow()), history);
-                assert_eq!(*undo.container_remap.lock(), containers);
-                assert_eq!(*undo.element_remap.lock(), elements);
+                assert_eq!(*undo.tables.lock(), tables);
                 let lock = undo.inner.lock();
                 let inner = lock.borrow();
                 let stack = if redo {

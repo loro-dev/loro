@@ -51,9 +51,33 @@ over graceful degradation.
   and `crates/loro/tests/undo_deleted_containers.rs`.
 - `src/undo/remap.rs`: containers and list elements an earlier undo recreated
   are followed lazily (only while the original is dead, and only by older
-  steps); nothing prunes them on import:
+  steps); revivals on import never prune remaps, while `UndoTables` tracks
+  per-generation `copy_cutoffs` to expire copies once both stacks pass them and
+  `ProvenancePair` marks superseded single-winner map restores on remote map
+  overwrites before pruning in `UndoManagerInner::reconcile_tables`:
   [../../context/movable-list-apply-diff.md](../../context/movable-list-apply-diff.md),
   "Remaps are followed lazily".
+- Non-type-enforceable undo/handler invariants:
+  - Lock order: `UndoManagerInner -> UndoTables -> DocState/OpLog`. In
+    `UndoManager::perform`, drop the `UndoTables` lock before acquiring
+    `UndoManagerInner` to rebase `before_diff` onto `stack_mut(kind)` and before
+    dropping `CommitWhenDrop`.
+  - `processing_undo` `DiffBatch` `Arc::ptr_eq` rollback invariant:
+    `Stack::restore_popped` requires the popped row's `Arc<Mutex<DiffBatch>>` to
+    remain at the back of the stack while `processing_undo == true`.
+  - CRDT anchor pinning and `match_any_container`: `recheck_text_style_coverage`
+    must query monotonic CRDT anchor spans (`StyleRangeMap::active_by_key`),
+    never numeric text offsets, and must conservatively match across containers
+    (`match_any_container`) whenever `container_remap` is non-empty.
+  - `watch` hull completeness: `PruneState::Active { watch: Some(w) }` must
+    enclose every live chain hop, superseded expiry window, and `pinned_by`
+    span so disjoint stack removals (`RemovedSpans`) can skip live-span scans
+    safely.
+  - `StepTextStyles` delete conservatism: `text_styles_from_diff` must yield
+    `StepTextStyles::Unknown` whenever a checkout text diff contains a deletion
+    without styled retains.
+  - `DETACHED_EDGES -> DetachedInner` lock order in `src/handler.rs` when
+    inserting detached child containers.
 - `src/undo/text_styles.rs`: text-style undo applies that rule per character
   and style key: [../../context/undo-text-styles.md](../../context/undo-text-styles.md).
 - `src/loro.rs`: document-level orchestration for commit, import/export,
@@ -129,7 +153,15 @@ over graceful degradation.
   `src/handler/movable_list_apply_delta.rs` applies movable-list diffs for
   `apply_diff`; `src/undo/movable_list.rs` preserves undo identities/anchors:
   [../../context/movable-list-apply-diff.md](../../context/movable-list-apply-diff.md).
-- `src/diff_calc/`: diff calculation when moving between versions. The tree
+- `src/diff_calc/`: diff calculation when moving between versions. `DiffCalculator`
+  holds an optional `ConcurrentImportCache` (counted in `estimated_bytes()` and
+  cleared as a whole by any `reclaim_cold_caches` pass, `free_diff_calculator()`,
+  linear/critical imports including `direct_import::try_apply`, sync points
+  where `covered_frontiers` becomes critical for `after \ covered_vv`, and
+  import rollbacks) that advances cached `RichtextDiffCalculator`s incrementally
+  via `OpLog::try_iter_changes_causally_in_span` for small concurrent text
+  deltas (`<= 64` ops) with no intervening critical version (#1430), verifying
+  each new op still covers `base_vv` before trusting the cached base. The tree
   calculator's cache transitions:
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:

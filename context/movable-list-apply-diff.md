@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-12-12.
+Verified against code 2026-12-18.
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -27,10 +27,11 @@ Other container types keep their existing inverse calculation and transformation
 The private plan reverses spans newest first against the current list. It
 deletes inserted elements by identity wherever they moved, restores removed
 elements with fresh ids, and issues native moves/sets for surviving elements.
-`UndoManager::element_remap` links removed ids to their recreated ids so older
-steps, redo, and saved neighbour references can find them, and also holds
-`provenance` (values) and `position_provenance` (element and tree-node
-positions). Moves follow the same provenance rule as values
+`UndoTables::element_remap` (`ElementRemap`) links removed ids to their recreated
+ids so older steps, redo, and saved neighbour references can find them, while
+`UndoTables::provenance` (`ProvenancePair`) holds `values` (`ProvenanceCore` +
+`text_styles: TextStyleCoverageIndex`) and `positions` (`ProvenanceCore`, for
+element and tree-node positions). Moves follow the same provenance rule as values
 ([undo-log.md](undo-log.md)): a move is undone only when this peer's move op is
 currently in effect (`Ownership::owns_position` on `element.position`); if
 another peer's
@@ -92,17 +93,17 @@ encoding changes.
 
 ## Remaps are followed lazily
 
-`UndoManager` keeps two remaps of what its earlier steps recreated:
-`container_remap` (`original container -> copy`) and
-`UndoManager::element_remap` (`ElementRemap`, per owning list:
-`removed element id -> recreated element id`). A remotely revived original can
-coexist with its undo-created replacement: a concurrent move or set brings a
+`UndoManager` keeps both remaps of what its earlier steps recreated inside
+`UndoManager::tables` (`UndoTables`): `container_remap` (`original container ->
+copy`) and `element_remap` (`ElementRemap`, per owning list: `removed element id
+-> recreated element id`). A remotely revived original can coexist with its
+undo-created replacement: a concurrent move or set brings a removed element back,
 removed element back, with its child container and everything below it
 (loro-dev/loro#1234). Following `original -> copy` then would treat a later
 delete-undo of the original as "already present", anchor moves at the copy, and
 undo edits of the original's children on the copy.
 
-Nothing watches for revivals. The entries stay as they are, and each step
+A revival does not delete the entry. Each step
 decides which ones it follows (`crates/loro-internal/src/undo/remap.rs`). A step
 follows `original -> copy` only if all of these hold:
 
@@ -174,8 +175,70 @@ One difference to the pruned form: an entry whose original was revived and then
 deleted again *by another peer* is followed again by older steps (they reach the
 copy; the pruned entry made them no-ops).
 
-`EventTriggerKind::Checkout` still clears both remaps with the undo/redo stacks
-when the manager is not paused: no step is left that could name a recreated id.
+`UndoTables` records each copy generation's `(end_counter, last_lamport)` in a
+FIFO `copy_cutoffs` queue only when a step actually creates normal container or
+element copies (`UndoStepOutcome::new_copies`,
+`UndoStepOutcome::created_element_copies`). Once the oldest remaining item on
+**both** stacks starts at or after a cutoff's counter,
+`UndoManagerInner::reconcile_tables` calls `UndoTables::expire_copies_before`,
+which expires normal container copies and element copies through that point and
+advances `copy_cutoffs` for any surviving later-generation copies in the same
+`retain` pass. A newer step cannot follow expired hops. Derived container ids
+have no counter; their entries remain until both stacks are empty.
+
+Value and position provenance live in `ProvenancePair { values, text_styles,
+positions }` (`ProvenanceCore` shared by `values` and `positions`;
+`TextStyleCoverageIndex` paired only with `values`). Plain local restores are not
+stored at all (they always end at this peer). Each recorded restore tracks its
+`NonEmptySpan` and target (`ValueRestoreTarget` / `PositionRestoreTarget`):
+- Single-winner targets (Map key, MovableList element `Set`/`Move`/`Delete`,
+  recreated MovableList elements via `RecreatedMovableElem`, and Tree node
+  move/revive — excluding cross-container copies) are indexed by target key
+  (`latest_single`). A later restore on the same target (even when restoring a
+  newer remote op or reverting to a local value), deleting or recreating a
+  MovableList element (superseding the old deleted element id and indexing the
+  new `CompactIdLp::new(written.peer, written.lamport)`), or a remote Map import
+  overwriting that key transitions the prior `RestoreLink`'s `LinkState` to
+  `Superseded { valid_until, pinned_by: None }`.
+- Multi-character Text styles are indexed by `(container, style_key)` inside
+  `TextStyleCoverageIndex::active_text_styles`. After an undo/redo step writes
+  style marks, `UndoManager::perform` calls
+  `ProvenancePair::recheck_text_style_coverage`, which queries
+  `RichtextState::style_op_coverage` only for `UndoStepOutcome::touched_text_styles`:
+  ops that still win on any text character stay active (preserving
+  partial-coverage remote authors), while ops that now win on zero text
+  characters transition to `LinkState::Superseded`. If an expandable anchor
+  still exists in the tree, `recheck_text_style_coverage` checks older live
+  steps on that `(container, style_key)` via an O(log M) B-tree range overlap
+  query on `StyleRangeMap::active_by_key` against the covered op's live CRDT
+  anchor span (never static numeric indices). Only older steps whose CRDT anchor
+  span actually overlaps the covered op (or steps with unknown/remapped styles)
+  pin it in `pinned_by` until they leave the stacks. Unrelated Map edits, plain
+  Text inserts/deletes, other style keys, and disjoint ranges on the same style
+  key do not pin it.
+- `ProvenanceCore::prune` is gated by `PruneState` (`Idle`, or `Active {
+  superseded_count, has_chains, watch: Option<NonEmptySpan> }` where `watch:
+  None` means dirty and `Some(w)` is the clean watch hull). It skips chain
+  compression when `!has_chains`, compresses restore chains in place past
+  intermediate ops that no remaining undo/redo step overlaps (preserving
+  `step.contains` for live steps and original remote authors), and drops
+  superseded entries once no live step overlaps their expiry window or
+  `pinned_by` spans (merged via `merge_spans` and shared via `PinnedPool`).
+  Pruning only runs when `PruneState::needs_prune(RemovedSpans)` holds, so
+  normal commits perform zero live-span scans and budget eviction defers
+  live-span sweeps until `stack_bytes <= max_undo_bytes`. Untouched
+  remote-restored targets (`LinkState::Active`) stay intact across unrelated
+  edits until both stacks empty.
+
+The byte budget includes `UndoTables` (`remap_bytes`). Emptying both stacks via
+`clear_stack`, `clear_all_stacks`, or `pop_front_tracked` + `reconcile_tables`
+releases tables, empty-stack capacity, and `last_popped_selection`. A step in
+flight can temporarily empty the stacks, so `ProcessingUndoGuard` defers this
+reconciliation until `finish()` / `disarm()` or rollback (`Drop`).
+
+`EventTriggerKind::Checkout` and peer-id changes clear `UndoTables` with both
+stacks via `clear_all_stacks` when the manager is not paused: no step is left
+that could name a recreated id.
 
 ## Contract
 

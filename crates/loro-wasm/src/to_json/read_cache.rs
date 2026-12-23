@@ -396,7 +396,7 @@ impl ReadCache {
     pub(super) fn observe(&self, containers: usize) {
         if matches!(self.policy.get(), CachePolicy::Auto { .. }) {
             self.policy.set(CachePolicy::Auto {
-                qualified: containers >= 128,
+                qualified: containers >= super::READ_CACHE_MIN_CONTAINERS,
             });
         }
     }
@@ -673,9 +673,9 @@ mod tests {
     fn cache_policy_and_reentrant_lease_prevent_stale_clobber() {
         let rc = ReadCache::default();
         assert!(!rc.is_cache_eligible());
-        rc.observe(127);
+        rc.observe(crate::to_json::READ_CACHE_MIN_CONTAINERS - 1);
         assert!(!rc.is_cache_eligible());
-        rc.observe(128);
+        rc.observe(crate::to_json::READ_CACHE_MIN_CONTAINERS);
         assert!(rc.is_cache_eligible());
         rc.clear();
         assert!(!rc.is_cache_eligible());

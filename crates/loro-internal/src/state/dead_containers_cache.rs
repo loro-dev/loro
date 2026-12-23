@@ -47,7 +47,7 @@ impl DeadContainersCache {
     /// descendant of the current one (checkout, reset), because that can
     /// revive any container.
     pub fn clear(&mut self) {
-        self.final_deletions.clear();
+        self.final_deletions = FxHashSet::default();
         self.clear_revivable();
     }
 

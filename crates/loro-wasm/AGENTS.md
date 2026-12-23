@@ -158,7 +158,12 @@ upfront `importBatch` normalization invariants live in
 [context/wasm-low-memory.md](../../context/wasm-low-memory.md):
 
 - **Fast JSON path (`budget.rs`)**: Caps staging buffer at `headroom / 8` before
-  allocations/copies and drops `DocState` before `JSON.parse`.
+  allocations/copies and drops `DocState` before `JSON.parse`. Uncached
+  single-container reads on `>= 1 MiB` stores resolve `SmallReadLimits::DEFAULT`
+  (`<= READ_CACHE_MIN_CONTAINERS - 1` containers, `<= 256 KiB`) via
+  `DocState::try_get_container_shallow_value_bounded` before falling back to
+  whole-doc `SnapshotReader`, keeping small container `toJSON()` O(container)
+  with no gap before `ReadCache` promotion.
 - **Two-phase fallback (`js_fallback.rs`)**: Never hold `DocState` while
   constructing JS values or converting errors; capture fallibly in Rust first.
 - **Paged reads (`paged_snapshot.rs`)**: Copy bytes under locks via captured JS
@@ -166,3 +171,29 @@ upfront `importBatch` normalization invariants live in
   taking locks.
 - **Key order**: Independent container `toJSON()` matches
   `DocState::deep_value_of` order without duplicating map key strings.
+
+## Lifecycle & FFI Boundary Invariants
+
+- **Proxy/getter FFI `catch` & read-before-lock**: Never call unchecked
+  `.is_array()`, `.iter()`, or `.dyn_into::<Array>()` / `.dyn_ref::<Array>()` on
+  untrusted JS values (such as revoked `Proxy` objects or throwing getters). Use
+  the `#[wasm_bindgen(catch)]`-backed helpers in `src/convert.rs`
+  (`is_array_checked`, `js_array_len`, `js_array_get`, `expect_js_array`, and
+  `for_each_js_array_item`), and finish reading all JS properties/arrays (e.g.,
+  `read_undo_meta`, `normalize_js_binary_array`) before acquiring `DocState` or
+  `UndoManager` locks.
+- **`Weak` subscribe invariant**: `LoroDoc::subscribe` downgrades
+  `root_event_sub` to `Weak` inside `doc.subscribe_root`'s callback so no strong
+  `Arc` cycle forms, while `LoroDoc::drop` still drains and drops
+  `self.root_event_sub.lock().unwrap().take()`.
+- **`PendingCall::Rust` rule**: Internal deferred Rust work on the pending
+  event queue (e.g., `UndoManager::setOnPush`) enqueues
+  `PendingCall::Rust(Box::new(...))` directly rather than building a
+  self-referential `Closure::once` + `Rc<RefCell<Option<Closure>>>` JS trampoline.
+- **JS wrapper destroy-before-free lifecycle**: `Awareness` and `EphemeralStore`
+  in `index.ts` share `ManagedPeriodicHandle<T>`. `destroy(onBeforeFree)`
+  transitions state to `{ alive: false }` and clears the interval **before**
+  running `onBeforeFree` and `inner.free()` (reentrancy-safe and idempotent);
+  `mutate()` and periodic ticks wrap callbacks in `try`/`finally` so throwing
+  listeners still arm/stop the cleanup timer; post-destroy calls fail fast with
+  `"<Name> has been destroyed"`; and both classes implement `[Symbol.dispose]()`.

@@ -5,6 +5,10 @@ pub(crate) mod fast_snapshot;
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;
 mod shallow_snapshot;
+#[cfg(test)]
+pub(crate) use shallow_snapshot::{
+    export_multi_head_shallow_snapshot_for_test, export_multi_head_state_only_snapshot_for_test,
+};
 pub(crate) mod value;
 pub(crate) mod value_register;
 pub(crate) use outdated_encode_reordered::{
@@ -950,6 +954,14 @@ fn resolve_target_version(doc: &LoroDoc, f: &Frontiers) -> Result<Frontiers, Lor
     }
 
     Ok(crate::version::try_shrink_frontiers(f, &oplog.dag)?)
+}
+
+pub(crate) fn export_state_only_snapshot_at_shallow_root_for_check(
+    doc: &LoroDoc,
+    shallow_root: &Frontiers,
+) -> Result<fast_snapshot::Snapshot, LoroEncodeError> {
+    let shallow_root = resolve_target_version(doc, shallow_root)?;
+    shallow_snapshot::export_state_only_snapshot_at_shallow_root_for_check(doc, &shallow_root)
 }
 
 pub(crate) fn export_state_only_snapshot(

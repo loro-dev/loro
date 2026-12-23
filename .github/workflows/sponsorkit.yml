@@ -10,7 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: npx sponsorkit
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec sponsorkit --width 900
         env:
           SPONSORKIT_GITHUB_TOKEN: ${{ secrets.SPONSOR_PAT }}
           SPONSORKIT_GITHUB_LOGIN: loro-dev

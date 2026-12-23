@@ -12,6 +12,15 @@ pub(crate) struct KvWrapper {
     kv: Arc<Mutex<dyn KvStore>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WeakKvWrapper(std::sync::Weak<Mutex<dyn KvStore>>);
+
+impl WeakKvWrapper {
+    pub(crate) fn upgrade(&self) -> Option<KvWrapper> {
+        self.0.upgrade().map(|kv| KvWrapper { kv })
+    }
+}
+
 impl Clone for KvWrapper {
     /// Deep clone the inner kv store.
     fn clone(&self) -> Self {
@@ -40,10 +49,8 @@ impl KvWrapper {
         }
     }
 
-    pub fn arc_clone(&self) -> Self {
-        Self {
-            kv: self.kv.clone(),
-        }
+    pub(crate) fn downgrade(&self) -> WeakKvWrapper {
+        WeakKvWrapper(Arc::downgrade(&self.kv))
     }
 
     pub(crate) fn new_empty_same_backend(&self) -> Self {
@@ -68,6 +75,11 @@ impl KvWrapper {
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         let kv = self.kv.lock();
         kv.get(key)
+    }
+
+    pub(crate) fn get_bounded(&self, key: &[u8], max_bytes: usize) -> crate::kv_store::BoundedGet {
+        let kv = self.kv.lock();
+        kv.get_bounded(key, max_bytes)
     }
 
     pub(crate) fn keys(&self) -> FxHashSet<Vec<u8>> {

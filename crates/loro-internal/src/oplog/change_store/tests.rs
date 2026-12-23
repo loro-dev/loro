@@ -370,12 +370,62 @@ fn repeated_snapshot_updates_allocate_only_the_new_text_and_list_values() {
         target
             .import(&source.export(ExportMode::Snapshot).unwrap())
             .unwrap();
-        assert_eq!(
-            target.oplog().lock().arena.utf16_len(),
-            text_before + i as usize + 1
-        );
+        // Snapshot updates keep decoded text in block-owned slices without growing the
+        // permanent doc-wide string arena.
+        assert_eq!(target.oplog().lock().arena.utf16_len(), text_before);
     }
     assert_eq!(target.get_deep_value(), source.get_deep_value());
+}
+
+#[test]
+fn repeated_snapshot_suffix_does_not_pin_known_prefixes() {
+    use crate::HandlerTrait;
+    use crate::{container::list::list_op::InnerListOp, op::InnerContent};
+    // Keep each stream contiguous so trimming splits an insert, even
+    // when the new suffix contains only a single value.
+    for batch in [0, 1, 2] {
+        let source = peer(1);
+        let target = peer(2);
+        target.get_map("seed").insert("k", 1).unwrap();
+        target.commit_then_renew();
+        let text = source.get_text("t");
+        let list = source.get_list("l");
+        for i in 0..15 {
+            if batch == 0 {
+                text.insert(i, "z", PosType::Unicode).unwrap();
+            }
+            for j in 0..batch {
+                list.push((i * batch + j) as i64).unwrap();
+            }
+            source.commit_then_renew();
+            target
+                .import(&source.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+        }
+        let mut bytes = 0;
+        let mut values = 0;
+        target
+            .oplog()
+            .lock()
+            .change_store
+            .visit_all_changes(&mut |change| {
+                for op in change.ops.iter() {
+                    match &op.content {
+                        InnerContent::List(InnerListOp::InsertText { slice, .. }) => {
+                            bytes += slice.end()
+                        }
+                        InnerContent::List(InnerListOp::Insert { slice, .. }) => {
+                            values += slice.backing_len()
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        assert_eq!(bytes, if batch == 0 { 15 } else { 0 });
+        assert_eq!(values, 15 * batch);
+        assert_eq!(target.get_text("t").to_string(), text.to_string());
+        assert_eq!(target.get_list("l").get_value(), list.get_value());
+    }
 }
 
 #[test]
@@ -1316,4 +1366,75 @@ fn test_synced_doc() -> LoroResult<()> {
 
     test_encode_decode(doc_a);
     Ok(())
+}
+
+/// Regression for #1437: repeated single-change header lookups on cold blocks
+/// (as performed by `try_latest_critical_version_below_meet` after `fork()`)
+/// must decode and body-verify each cold block at most once without inserting
+/// cold blocks into `mem_parsed_kv`, and still fail closed on corrupt blocks.
+#[test]
+fn header_reader_caches_cold_block_headers_and_verifies_body_once() {
+    // Build a 2-peer interleaved history so each peer has dozens of distinct
+    // non-mergeable changes packed into a small number of cold KV blocks.
+    let doc_a = peer(1);
+    let doc_b = peer(2);
+    for i in 0..60 {
+        let va = doc_a.oplog_vv();
+        doc_a
+            .get_text("t")
+            .insert(0, &format!("a{i}"), PosType::Unicode)
+            .unwrap();
+        doc_a.commit_then_renew();
+        let ua = doc_a
+            .export(crate::encoding::ExportMode::updates(&va))
+            .unwrap();
+
+        let vb = doc_b.oplog_vv();
+        doc_b
+            .get_text("t")
+            .insert(0, &format!("b{i}"), PosType::Unicode)
+            .unwrap();
+        doc_b.commit_then_renew();
+        let ub = doc_b
+            .export(crate::encoding::ExportMode::updates(&vb))
+            .unwrap();
+
+        doc_a.import(&ub).unwrap();
+        doc_b.import(&ua).unwrap();
+    }
+    let (bytes, end_a) = encode_oplog_and_end(&doc_a);
+    let store = ChangeStore::new_for_test();
+    let _ = store.import_all(bytes).unwrap();
+    assert!(store.inner.lock().mem_parsed_kv.is_empty());
+
+    let expected = store
+        .try_iter_change_headers(IdSpan::new(1, 0, end_a))
+        .unwrap();
+    assert!(expected.len() >= 40);
+
+    let before_parses = BLOCK_PARSES.with(|n| n.get());
+    let mut reader = store.header_reader();
+    for (id, deps) in expected.iter().rev() {
+        let got = reader
+            .try_iter_change_headers(IdSpan::new(id.peer, id.counter, id.counter + 1))
+            .unwrap();
+        assert_eq!(got, vec![(*id, deps.clone())]);
+    }
+    let parses = BLOCK_PARSES.with(|n| n.get()) - before_parses;
+    // 60 small changes pack into ~6 cold blocks; repeated per-change lookups
+    // must parse/verify each cold block once, not once per change (which was 60).
+    assert!(
+        parses <= expected.len() / 5,
+        "header_reader re-parsed cold blocks per change: parses={parses}, changes={}",
+        expected.len()
+    );
+    drop(reader);
+    assert!(store.inner.lock().mem_parsed_kv.is_empty());
+
+    // Corrupt cold block still fails closed through header_reader.
+    let id = ID::new(1, 0);
+    truncate_block(&store, id);
+    let mut corrupt_reader = store.header_reader();
+    assert_corrupt(corrupt_reader.try_iter_change_headers(IdSpan::new(1, 0, 1)));
+    assert_corrupt(store.corrupt_block_error());
 }

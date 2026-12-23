@@ -211,7 +211,7 @@ pub(crate) fn restyle_text_diffs(
 /// Keep one write per restored op so each style keeps its original writer.
 fn apply_marks(text: &TextHandler, txn: &mut Transaction, marks: Vec<StyleMark>) -> LoroResult<()> {
     for m in marks {
-        txn.with_restores(Restores::value(m.restored), |txn| {
+        txn.with_restores(Restores::text_style(m.restored, m.key.clone()), |txn| {
             text.mark_with_txn(txn, m.start, m.end, m.key, m.value, PosType::Event)
         })?;
     }

@@ -265,27 +265,136 @@ pub struct Transaction {
     restores: Option<Box<RestoreRecorder>>,
 }
 
+/// In-container target of a restoring value write (`Restores::value`), paired
+/// with the op's `ContainerIdx` inside `ProvenancePair` so later writes to the
+/// same target can supersede old restore records in O(1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ValueRestoreTarget {
+    /// Single-winner Map key (including Tree node metadata keys).
+    MapKey {
+        op: Option<IdLp>,
+        key: InternalString,
+    },
+    /// Single-winner MovableList element value (in-place).
+    MovableElem {
+        op: Option<IdLp>,
+        elem: loro_common::CompactIdLp,
+    },
+    /// Recreated MovableList element value: supersedes the deleted `old_elem`
+    /// and tracks the newly inserted element (`CompactIdLp::from(written)`).
+    RecreatedMovableElem {
+        op: IdLp,
+        old_elem: loro_common::CompactIdLp,
+    },
+    /// Multi-character Text style key.
+    TextStyle {
+        op: Option<IdLp>,
+        key: InternalString,
+    },
+    /// Copied or recreated value target (never supersedes an earlier op).
+    Copied(IdLp),
+}
+
+/// In-container target of a restoring position write (`Restores::position`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PositionRestoreTarget {
+    /// Single-winner MovableList element position (in-place).
+    MovableElem {
+        op: Option<IdLp>,
+        elem: loro_common::CompactIdLp,
+    },
+    /// Recreated MovableList element position: supersedes the deleted `old_elem`
+    /// and tracks the newly inserted element (`CompactIdLp::from(written)`).
+    RecreatedMovableElem {
+        op: IdLp,
+        old_elem: loro_common::CompactIdLp,
+    },
+    /// Single-winner Tree node placement (in-place move or revive).
+    TreeNode { op: Option<IdLp>, node: TreeID },
+    /// Copied or recreated position target (never supersedes an earlier op).
+    Copied(IdLp),
+}
+
 /// The earlier ops whose value and position the next op of an undo/redo step
 /// writes back (context/undo-log.md, "Provenance on restore"). One op can
 /// restore both: an insert into a movable list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Restores {
-    pub(crate) value: Option<IdLp>,
-    pub(crate) position: Option<IdLp>,
+    pub(crate) value: Option<ValueRestoreTarget>,
+    pub(crate) position: Option<PositionRestoreTarget>,
 }
 
 impl Restores {
-    pub(crate) fn value(op: Option<IdLp>) -> Self {
+    pub(crate) fn map_value(op: Option<IdLp>, key: InternalString) -> Self {
         Self {
-            value: op,
+            value: Some(ValueRestoreTarget::MapKey { op, key }),
             position: None,
         }
     }
 
-    pub(crate) fn position(op: Option<IdLp>) -> Self {
+    pub(crate) fn movable_value(op: Option<IdLp>, elem: loro_common::CompactIdLp) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::MovableElem { op, elem }),
+            position: None,
+        }
+    }
+
+    pub(crate) fn movable_position(op: Option<IdLp>, elem: loro_common::CompactIdLp) -> Self {
         Self {
             value: None,
-            position: op,
+            position: Some(PositionRestoreTarget::MovableElem { op, elem }),
+        }
+    }
+
+    pub(crate) fn tree_position(op: Option<IdLp>, node: TreeID) -> Self {
+        Self {
+            value: None,
+            position: Some(PositionRestoreTarget::TreeNode { op, node }),
+        }
+    }
+
+    pub(crate) fn text_style(op: Option<IdLp>, key: InternalString) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::TextStyle { op, key }),
+            position: None,
+        }
+    }
+
+    pub(crate) fn movable_recreated(
+        old_elem: loro_common::CompactIdLp,
+        value: IdLp,
+        position: IdLp,
+    ) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::RecreatedMovableElem {
+                op: value,
+                old_elem,
+            }),
+            position: Some(PositionRestoreTarget::RecreatedMovableElem {
+                op: position,
+                old_elem,
+            }),
+        }
+    }
+
+    pub(crate) fn movable_delete(elem: loro_common::CompactIdLp) -> Self {
+        Self {
+            value: Some(ValueRestoreTarget::MovableElem { op: None, elem }),
+            position: Some(PositionRestoreTarget::MovableElem { op: None, elem }),
+        }
+    }
+
+    pub(crate) fn copied_value(op: Option<IdLp>) -> Self {
+        Self {
+            value: op.map(ValueRestoreTarget::Copied),
+            position: None,
+        }
+    }
+
+    pub(crate) fn copied_position(op: Option<IdLp>) -> Self {
+        Self {
+            value: None,
+            position: op.map(PositionRestoreTarget::Copied),
         }
     }
 
@@ -294,10 +403,21 @@ impl Restores {
     }
 }
 
+/// One op recorded by [`RestoreRecorder`] while an undo/redo step writes into
+/// this transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedRestore {
+    pub(crate) written: IdLp,
+    pub(crate) written_start: Counter,
+    pub(crate) written_end: Counter,
+    pub(crate) container: Option<ContainerIdx>,
+    pub(crate) restores: Restores,
+}
+
 /// Rule 2 of undo (context/undo-log.md, "Which ops an undo may revert"): a
 /// value an undo/redo restored keeps its original writer.
 ///
-/// What is recorded: `(new op, the op whose value or position it restores)`.
+/// What is recorded: `(new op, its counter span and container, what it restores)`.
 ///
 /// When: only while an undo/redo step writes into this transaction
 /// ([`Transaction::record_restores`]), and only when an op is emitted. The
@@ -305,14 +425,14 @@ impl Restores {
 /// and [`Transaction::apply_local_op`] logs it for the op it emits. A write
 /// that emits nothing (the value is already there) records nothing, and a
 /// rolled-back batch takes its records with it. The step moves the log into
-/// `undo::provenance::Provenance` after it succeeded.
+/// `undo::provenance::ProvenancePair` after it succeeded.
 ///
 /// Why: the restoring op is this peer's, and would otherwise look like this
 /// peer's own write to every later undo/redo step.
 #[derive(Debug, Default)]
 struct RestoreRecorder {
     next: Option<Restores>,
-    log: Vec<(IdLp, Restores)>,
+    log: Vec<RecordedRestore>,
     /// Per tree node the step puts back (as its diff names the node): the op
     /// whose placement that restores. A tree diff item does not carry it, so
     /// the step hands it over up front and the tree handler announces it per
@@ -836,17 +956,30 @@ impl Transaction {
     }
 
     /// What a move or creation of `node` restores in the recording step.
-    pub(crate) fn tree_restores(&self, node: TreeID) -> Option<Restores> {
-        let by = self.restores.as_ref()?.tree_placements.get(&node)?;
-        Some(Restores::position(Some(*by)))
+    /// `in_place_target` is `Some(target)` when the op moves or revives an
+    /// existing node in place, or `None` when creating a newly remapped copy.
+    pub(crate) fn tree_restores(
+        &self,
+        named: TreeID,
+        in_place_target: Option<TreeID>,
+    ) -> Option<Restores> {
+        let recorder = self.restores.as_ref()?;
+        let by = recorder.tree_placements.get(&named).copied();
+        match in_place_target {
+            Some(target) => Some(Restores::tree_position(by, target)),
+            None => by.map(|op| Restores::copied_position(Some(op))),
+        }
     }
 
     /// Announce what the next op restores, or with `None` that the write is
-    /// over. Ignored unless an undo/redo step records ([`Self::record_restores`]).
-    pub(crate) fn set_restores(&mut self, restores: Option<Restores>) {
-        if let Some(recorder) = &mut self.restores {
-            recorder.next = restores.filter(|r| !r.is_empty());
-        }
+    /// over. Returns `true` if a restore is now armed. Ignored unless an
+    /// undo/redo step records ([`Self::record_restores`]).
+    pub(crate) fn set_restores(&mut self, restores: Option<Restores>) -> bool {
+        let Some(recorder) = &mut self.restores else {
+            return false;
+        };
+        recorder.next = restores.filter(|r| !r.is_empty());
+        recorder.next.is_some()
     }
 
     /// Run `write`; the first op it emits restores `restores`.
@@ -868,15 +1001,30 @@ impl Transaction {
 
     /// Record that `written`, an op this transaction already holds, restores
     /// `restores`. For ops written through a diff, whose ids are read back.
-    pub(crate) fn push_restore(&mut self, written: IdLp, restores: Restores) {
+    pub(crate) fn push_restore(
+        &mut self,
+        written: IdLp,
+        container: Option<ContainerIdx>,
+        restores: Restores,
+    ) {
         if let Some(recorder) = &mut self.restores {
-            recorder.log.push((written, restores));
+            let written_start = self
+                .rollback_scopes
+                .last()
+                .map_or(self.start_counter, |s| s.counter);
+            let written_end = self.next_counter.max(written_start + 1);
+            recorder.log.push(RecordedRestore {
+                written,
+                written_start,
+                written_end,
+                container,
+                restores,
+            });
         }
     }
 
-    /// End the recording and return `(op, what it restores)` for each
-    /// recorded op.
-    pub(crate) fn take_restore_log(&mut self) -> Vec<(IdLp, Restores)> {
+    /// End the recording and return what each recorded op restores.
+    pub(crate) fn take_restore_log(&mut self) -> Vec<RecordedRestore> {
         self.restores.take().map_or_else(Vec::new, |r| r.log)
     }
 
@@ -1301,7 +1449,9 @@ impl Transaction {
         let scope = self.rollback_scopes.pop().unwrap();
         if let Some(recorder) = &mut self.restores {
             recorder.next = None;
-            recorder.log.retain(|(op, _)| op.lamport < scope.lamport);
+            recorder
+                .log
+                .retain(|entry| entry.written.lamport < scope.lamport);
         }
         if self.budget_base_scope == Some(id) {
             self.budget_base_scope = None;
@@ -1492,9 +1642,13 @@ impl Transaction {
         state.apply_local_op(&raw_op, &op)?;
         if let Some(recorder) = &mut self.restores {
             if let Some(restores) = recorder.next.take() {
-                recorder
-                    .log
-                    .push((IdLp::new(self.peer, self.next_lamport), restores));
+                recorder.log.push(RecordedRestore {
+                    written: IdLp::new(self.peer, self.next_lamport),
+                    written_start: self.next_counter,
+                    written_end: self.next_counter + len as Counter,
+                    container: Some(container),
+                    restores,
+                });
             }
         }
         if let Some(inverse) = inverse {

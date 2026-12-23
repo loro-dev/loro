@@ -22,7 +22,7 @@ use self::block::{search_change_by_counter, BlockStorage, ChangesBlock};
 use self::block_encode::decode_header;
 use self::block_encode::{
     decode_block, decode_block_bytes_once, decode_block_cids, decode_block_range,
-    decode_lamport_and_timestamp_at, encode_block,
+    decode_lamport_and_timestamp_at, encode_block, ChangesBlockHeader,
 };
 use self::span_containers::SpanContainers;
 use super::AppDagNode;
@@ -511,6 +511,51 @@ pub(super) fn visit_cold_span_blocks_locked(
     Ok(())
 }
 
+type CachedHeaderMap = FxHashMap<PeerID, ((Counter, Counter), Arc<ChangesBlockHeader>)>;
+
+pub(crate) struct ChangeHeaderReader<'a> {
+    store: &'a ChangeStore,
+    cached: CachedHeaderMap,
+}
+
+impl ChangeHeaderReader<'_> {
+    pub(crate) fn try_iter_change_headers(
+        &mut self,
+        id_span: IdSpan,
+    ) -> LoroResult<Vec<(ID, Frontiers)>> {
+        self.store
+            .try_iter_change_headers_with_cache(id_span, Some(&mut self.cached))
+    }
+}
+
+fn collect_headers_from_block_header(
+    counter_range: (Counter, Counter),
+    header: &ChangesBlockHeader,
+    id_span: IdSpan,
+    out: &mut Vec<(ID, Frontiers)>,
+) {
+    let find_idx = |target: Counter| -> Result<usize, usize> {
+        let starts = &header.counters[..header.n_changes];
+        match starts.binary_search(&target) {
+            Ok(i) => Ok(i),
+            Err(0) => Err(0),
+            Err(k) if target < header.counters[k] => Ok(k - 1),
+            Err(k) => Err(k),
+        }
+    };
+    let Some((start, end)) =
+        block_change_index_range(counter_range, header.n_changes, id_span, find_idx)
+    else {
+        return;
+    };
+    for i in start..end {
+        out.push((
+            ID::new(header.peer, header.counters[i]),
+            header.deps_groups[i].clone(),
+        ));
+    }
+}
+
 fn block_change_index_range(
     counter_range: (Counter, Counter),
     len: usize,
@@ -781,8 +826,15 @@ impl ChangeStore {
                 .map_err(|_| LoroError::DecodeDataCorruptionError)?
         };
 
+        if !start_frontiers.is_empty() && start_vv.is_empty() {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+        if start_frontiers.is_empty() && start_vv.values().any(|&c| c > 0) {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+
         let (next_lamport, max_timestamp) =
-            self.validate_frontiers_and_head_summary(&frontiers, &vv, &start_vv)?;
+            self.validate_frontiers_and_head_summary(&frontiers, &vv, &start_vv, &start_frontiers)?;
 
         {
             let mut inner = self.inner.lock();
@@ -815,11 +867,27 @@ impl ChangeStore {
         frontiers: &Frontiers,
         vv: &VersionVector,
         start_vv: &VersionVector,
+        start_frontiers: &Frontiers,
     ) -> Result<(Lamport, Timestamp), LoroError> {
         const CORRUPT: LoroError = LoroError::DecodeDataCorruptionError;
         for id in frontiers.iter() {
             let end = id.counter.checked_add(1).ok_or(CORRUPT)?;
             if id.counter < 0 || vv.get(&id.peer) != Some(&end) {
+                return Err(CORRUPT);
+            }
+        }
+        for (&peer, &start) in start_vv.iter() {
+            if start < 0 || vv.get(&peer).copied().unwrap_or(0) < start {
+                return Err(CORRUPT);
+            }
+        }
+        for id in start_frontiers.iter() {
+            if id.counter < 0 {
+                return Err(CORRUPT);
+            }
+            let start = start_vv.get(&id.peer).copied().unwrap_or(0);
+            let end = vv.get(&id.peer).copied().unwrap_or(0);
+            if start != id.counter || end <= id.counter {
                 return Err(CORRUPT);
             }
         }
@@ -858,6 +926,28 @@ impl ChangeStore {
                     .ok_or(CORRUPT)?;
                 next_lamport = next_lamport.max(lp.checked_add(1).ok_or(CORRUPT)?);
                 max_timestamp = max_timestamp.max(ts);
+            }
+        }
+        // Verify each shallow root head is continuously reachable in the block
+        // chain before `AppDag::set_version_by_fast_snapshot_import` lazy-loads it.
+        for id in start_frontiers.iter() {
+            let mut cur_end = vv.get(&id.peer).copied().ok_or(CORRUPT)?;
+            while cur_end > id.counter {
+                let target = ID::new(id.peer, cur_end - 1);
+                let (key, bytes) = store.get_le(&target.to_bytes()).ok_or(CORRUPT)?;
+                let block = decode_block_key(&key).ok_or(CORRUPT)?;
+                let (block_start, block_end) = Self::encoded_block_counter_range(&bytes)?;
+                if block.peer != id.peer
+                    || block_start != block.counter
+                    || block_end != cur_end
+                    || block_start >= block_end
+                {
+                    return Err(CORRUPT);
+                }
+                cur_end = block_start;
+            }
+            if cur_end != id.counter {
+                return Err(CORRUPT);
             }
         }
         Ok((next_lamport, max_timestamp))
@@ -1056,15 +1146,13 @@ impl ChangeStore {
             .into_iter()
             .map(|mut change| {
                 let mut ops = RleVec::new();
-                for op in change.ops.iter() {
-                    let remote = super::local_op_to_remote(&arena, op);
-                    ops.push(oplog.arena.convert_single_op(
-                        &remote.container,
-                        change.id.peer,
-                        remote.counter,
-                        change.lamport + (remote.counter - change.id.counter) as Lamport,
-                        remote.content,
-                    ));
+                for mut op in change.ops.into_iter() {
+                    op.detach_insert_payload();
+                    let cid = arena
+                        .idx_to_id(op.container)
+                        .expect("snapshot op container must exist in temporary arena");
+                    let container = oplog.arena.register_container(&cid);
+                    ops.push(crate::op::Op { container, ..op });
                 }
                 change.ops = ops;
                 register_container_and_parent_link(&oplog.arena, &change);
@@ -1488,10 +1576,39 @@ impl ChangeStore {
         &self,
         id_span: IdSpan,
     ) -> LoroResult<Vec<(ID, Frontiers)>> {
+        self.try_iter_change_headers_with_cache(id_span, None)
+    }
+
+    /// Scoped reader for repeated header lookups across cold blocks (e.g.
+    /// `try_latest_critical_version_below_meet`). Keeps at most one verified
+    /// `ChangesBlockHeader` per peer for the lifetime of the reader without
+    /// inserting anything into `mem_parsed_kv` or retaining block bytes.
+    pub(crate) fn header_reader(&self) -> ChangeHeaderReader<'_> {
+        ChangeHeaderReader {
+            store: self,
+            cached: FxHashMap::default(),
+        }
+    }
+
+    fn try_iter_change_headers_with_cache(
+        &self,
+        id_span: IdSpan,
+        mut cache: Option<&mut CachedHeaderMap>,
+    ) -> LoroResult<Vec<(ID, Frontiers)>> {
         if id_span.counter.start >= id_span.counter.end {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
+        if let Some(cache) = cache.as_deref() {
+            if let Some(&(counter_range, ref header)) = cache.get(&id_span.peer) {
+                if counter_range.0 <= id_span.counter.start
+                    && id_span.counter.end <= counter_range.1
+                {
+                    collect_headers_from_block_header(counter_range, header, id_span, &mut out);
+                    return Ok(out);
+                }
+            }
+        }
         let kv = self.external_kv.lock();
         let inner = self.inner.lock();
         visit_cold_span_blocks_locked(
@@ -1519,29 +1636,20 @@ impl ChangeStore {
                             b.verify_body(&self.arena)
                                 .map_err(|err| self.record_parse_err(block_id, &err))?;
                         }
-                        let header = &b.header;
-                        let find_idx = |target: Counter| -> Result<usize, usize> {
-                            let starts = &header.counters[..header.n_changes];
-                            match starts.binary_search(&target) {
-                                Ok(i) => Ok(i),
-                                Err(0) => Err(0),
-                                Err(k) if target < header.counters[k] => Ok(k - 1),
-                                Err(k) => Err(k),
-                            }
-                        };
-                        let Some((start, end)) = block_change_index_range(
+                        collect_headers_from_block_header(
                             block.counter_range,
-                            header.n_changes,
+                            &b.header,
                             id_span,
-                            find_idx,
-                        ) else {
-                            return Ok(());
-                        };
-                        for i in start..end {
-                            out.push((
-                                ID::new(header.peer, header.counters[i]),
-                                header.deps_groups[i].clone(),
-                            ));
+                            &mut out,
+                        );
+                        if let Some(cache) = cache.as_deref_mut() {
+                            const MAX_CACHED_PEERS: usize = 64;
+                            if cache.len() >= MAX_CACHED_PEERS && !cache.contains_key(&id_span.peer)
+                            {
+                                cache.clear();
+                            }
+                            cache
+                                .insert(id_span.peer, (block.counter_range, Arc::clone(&b.header)));
                         }
                     }
                 }

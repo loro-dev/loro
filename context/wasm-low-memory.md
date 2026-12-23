@@ -1,6 +1,6 @@
 # Adaptive WASM storage and reads
 
-Verified against code 2026-12-14.
+Verified against code 2026-12-18.
 
 ## Default behavior
 
@@ -140,11 +140,32 @@ while `len_unicode` and `len_entity` are Unicode scalars).
 unflushed wrappers and gives the view a 1 MiB block cache. A single-value
 block is consumed directly. Whole-document reads stay on this path even
 with more than 8,192 unflushed wrappers. An uncached single-container read
-can fall back based on that threshold. State access ends
-before `JsValueSink` calls JS. Reentrant edits from JS see a live document
-while this read continues on its original snapshot. `ContainerWrapper`
-can borrow the leading postcard text for the duration of the visit. Avoid
-registering every cold descendant in the arena on a full read.
+first tries the bounded small-container path (`SmallReadLimits::DEFAULT`:
+`<= READ_CACHE_MIN_CONTAINERS - 1` = 127 containers and `<= 256 KiB`, resolved
+via `SmallReadLimits::resolve` only when `DocState::is_large_snapshot_read()`
+is true so small docs never regress from `JSON.parse` to the JS object builder)
+through `budget::try_to_json_string` and, for binary/non-finite values,
+`js_fallback::try_materialize`, using `DocState::try_get_container_shallow_value_bounded`
+and the document's existing warm block cache so reading small containers in a
+`>= 1 MiB` document stays O(container) instead of scanning all resident pages,
+copying unrelated dirty overlays, or cloning KV (loro-dev/loro#1434). Read-only
+handler queries (`BasicHandler::with_state` / `MaybeDetached::with_attached_state`)
+borrow `&State` via `get_or_create_imm` so reads such as `TreeHandler::get_nodes_under`
+do not mark clean flushed containers dirty. Larger single-container subtrees
+(`>= READ_CACHE_MIN_CONTAINERS` containers or `> 256 KiB`) fall through to
+`SnapshotRead::Container` (which pre-checks whether dirty wrappers exceed 8,192
+before materializing any overlay values, and uses `KvStore::get_bounded` so
+oversized cold single-value blocks are rejected without decoding twice or
+polluting the warm block cache) and automatically qualify for `ReadCache` once
+`>= READ_CACHE_MIN_CONTAINERS` containers are visited. `budget::fast_path_byte_cap`
+reads the O(1) allocator and linear-memory counters directly instead of calling
+`global_memory_stats()`, and `InnerStore::get_container` preserves
+`StorePage::cached_state_bytes` when a container is already materialized. State
+access ends before `JsValueSink` calls JS.
+Reentrant edits from JS see a live document while this read continues on its
+original snapshot. `ContainerWrapper` can borrow the leading postcard text for
+the duration of the visit. Avoid registering every cold descendant in the arena
+on a full read.
 
 Automatic caching is per WASM wrapper. Each uncached JSON path counts
 containers already visited by that view. A read of at least 128 containers
@@ -436,6 +457,18 @@ retry. Reads and writes are synchronous. A workload that continually cycles
 through more active documents than fit can be substantially slower. Call
 `pool.close()` to discard the file and free the active handles. Save application
 data separately for durability.
+
+`disk.cjs` separates POSIX fd lifecycle (`openUnlinkedTempFd(dir)` +
+`TemporaryStorage`) from the pure-data `FreeBlockIndex` (`alloc(size)`,
+`free(off, block)`, `trimTail()`, `clear()`, `get end()`). `FreeBlockIndex`
+indexes free blocks by size class and by end offset; removing a slot moves the
+last slot into it and updates the end index, and `trimTail()` coalesces across
+`k` adjacent trailing free blocks in `O(k)` expected time. `TemporaryStorage`
+allocates from `_index` before writing; on any `writeSync` failure it returns
+the block via `_index.free(off, block)` and calls `_trimEnd()` so trailing
+partial writes are truncated via `ftruncateSync`. `stats.fileBytes` tracks the OS
+file extent (`Math.max(fileBytes, off + size)` on write, and `_index.end` after
+`ftruncateSync` succeeds in `_trimEnd()`).
 
 ## Regression checks
 

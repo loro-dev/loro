@@ -79,6 +79,21 @@ pub struct RichOp<'a> {
 }
 
 impl Op {
+    /// Retain just this insert when a replay window or a snapshot suffix
+    /// outlives its decoded block. Even one value can be a slice of a larger insert.
+    pub(crate) fn detach_insert_payload(&mut self) {
+        use crate::container::list::list_op::InnerListOp;
+        match &mut self.content {
+            InnerContent::List(InnerListOp::InsertText { slice, .. }) => {
+                *slice = append_only_bytes::BytesSlice::from_bytes(slice.as_bytes());
+            }
+            InnerContent::List(InnerListOp::Insert { slice, .. }) => {
+                slice.detach();
+            }
+            _ => {}
+        }
+    }
+
     /// See [`InnerContent::payload_heap_bytes`].
     pub(crate) fn payload_heap_bytes(&self) -> usize {
         self.content.payload_heap_bytes()
@@ -379,6 +394,14 @@ enum Repr {
 }
 
 impl ValueSlice {
+    #[cfg(test)]
+    pub(crate) fn backing_len(&self) -> usize {
+        match &self.0 {
+            Repr::One(_) => 1,
+            Repr::Shared { values, .. } => values.len(),
+        }
+    }
+
     pub fn new(mut values: Vec<LoroValue>) -> Self {
         if values.len() == 1 {
             return Self::one(values.pop().unwrap());
@@ -405,6 +428,15 @@ impl ValueSlice {
             start: range.start as u32,
             end,
         })
+    }
+
+    /// Detach from a shared block buffer if this slice subsets it or shares ownership.
+    pub(crate) fn detach(&mut self) {
+        if let Repr::Shared { values, .. } = &self.0 {
+            if values.len() != self.len() || Arc::strong_count(values) > 1 {
+                *self = Self::new(self.as_slice().to_vec());
+            }
+        }
     }
 
     /// Points this slice at `to` if it points at `from`.

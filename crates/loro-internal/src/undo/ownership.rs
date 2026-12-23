@@ -53,7 +53,7 @@ use loro_common::{FxHashMap, FxHashSet};
 
 use super::{
     movable_list,
-    provenance::{Provenance, StepOps},
+    provenance::{ProvenanceCore, ProvenancePair, StepOps},
     remap::{resolve, ContainerView},
     text_styles, tree_revive, DiffBatch,
 };
@@ -72,16 +72,16 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct Ownership<'a> {
     pub(crate) step: StepOps,
-    values: &'a Provenance,
-    positions: &'a Provenance,
+    values: &'a ProvenanceCore,
+    positions: &'a ProvenanceCore,
 }
 
 impl<'a> Ownership<'a> {
-    pub(crate) fn new(step: StepOps, remapped: &'a movable_list::ElementRemap) -> Self {
+    pub(crate) fn new(step: StepOps, provenance: &'a ProvenancePair) -> Self {
         Self {
             step,
-            values: &remapped.provenance,
-            positions: &remapped.position_provenance,
+            values: &provenance.values,
+            positions: &provenance.positions,
         }
     }
 

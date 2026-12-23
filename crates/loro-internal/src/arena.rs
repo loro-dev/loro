@@ -444,8 +444,8 @@ impl SharedArena {
                         root_c_idx: containers.root_c_idx.clone(),
                         top_level_root_c_idx: containers.top_level_root_c_idx.clone(),
                         top_level_roots_by_name: containers.top_level_roots_by_name.clone(),
-                        parent_resolver: containers.parent_resolver.clone(),
-                        // It reads the source document's op log.
+                        // Both resolvers read the source document's stores.
+                        parent_resolver: None,
                         creator_resolver: None,
                     }
                 }),

@@ -1225,6 +1225,67 @@ impl StyleRangeMap {
         out
     }
 
+    fn active_span(&self, active: &ActiveStyle, tree: &impl EntityTree) -> Range<usize> {
+        let start = self.active_start_pos(active, tree);
+        let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
+        start..end
+    }
+
+    /// Active entity range `[start, end + 1)` and expand flags for the style op
+    /// identified by `(key, op_id)`, if it is still active.
+    pub(super) fn active_style_span(
+        &self,
+        key: &StyleKey,
+        op_id: loro_common::IdLp,
+        tree: &impl EntityTree,
+    ) -> Option<(Range<usize>, crate::container::richtext::TextStyleInfoFlag)> {
+        let prio = StylePriority {
+            lamport: op_id.lamport,
+            peer: op_id.peer,
+        };
+        let active = self.active_by_key.get(key)?.get(&prio)?;
+        Some((self.active_span(active, tree), active.op.info))
+    }
+
+    /// Whether any active style op of `peer` for `key` with lamport in
+    /// `[first_lamport, last_lamport]` has an entity anchor span overlapping
+    /// `target_span`. Because CRDT anchor order is monotonic, two disjoint
+    /// spans can never share any future concurrent insert.
+    pub(super) fn has_active_style_overlapping(
+        &self,
+        key: &StyleKey,
+        peer: PeerID,
+        first_lamport: Lamport,
+        last_lamport: Lamport,
+        target_span: Range<usize>,
+        tree: &impl EntityTree,
+    ) -> bool {
+        if target_span.is_empty() || first_lamport > last_lamport {
+            return false;
+        }
+        let Some(map) = self.active_by_key.get(key) else {
+            return false;
+        };
+        let lo = StylePriority {
+            lamport: first_lamport,
+            peer,
+        };
+        let hi = StylePriority {
+            lamport: last_lamport,
+            peer,
+        };
+        for (_, active) in map.range(lo..=hi) {
+            if active.op.peer != peer {
+                continue;
+            }
+            let span = self.active_span(active, tree);
+            if span.start < target_span.end && target_span.start < span.end {
+                return true;
+            }
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn has_style(&self) -> bool {
         self.active_count > 0

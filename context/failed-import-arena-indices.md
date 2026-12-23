@@ -1,6 +1,6 @@
 # Failed Imports Keep Their Arena Indices
 
-Verified against code 2026-09-30.
+Verified against code 2026-12-18.
 
 A failed import rolls the op log back (`OpLog::rollback_import`, `rollback_arena`,
 `reset_to_empty_for_failed_snapshot_import`), including the arena
@@ -60,6 +60,10 @@ root that the failed import registered but that has no store entry:
   clears it on every rollback path (the `OpLog` rollback methods take `&mut DocState`
   and call it). A deletion cached through a link the rollback drops is not true of the
   kept history. It is a cache, so clearing only costs recomputation.
+
+`DocState::reset_to_empty_for_failed_snapshot_import` replaces `DocState::store`
+with a fresh empty backend; because `parent_resolver` captures only a `WeakKvWrapper`,
+dropping the discarded `InnerStore` frees the rolled-back KV store structurally.
 
 Local transactions cannot register containers during an import: `import`,
 `import_json_updates`, and `import_batch` hold the transaction lock
