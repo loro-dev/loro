@@ -1,0 +1,166 @@
+import { runInNewContext } from "node:vm";
+import { describe, expect, it } from "vitest";
+import * as bundler from "../bundler/index";
+import * as nodejs from "../nodejs/index";
+
+for (const [name, makeDoc, api, other] of [
+  ["bundler", () => new bundler.LoroDoc(), bundler, nodejs],
+  ["nodejs", () => new nodejs.LoroDoc(), nodejs, bundler],
+] as const) {
+  const { VersionVector, decodeImportBlobMeta } = api;
+
+  describe(`${name} version vector exports (#1452)`, () => {
+    it("rejects invalid, freed and foreign wrappers before committing", () => {
+      const doc = makeDoc();
+      const text = doc.getText("text");
+      const freed = doc.version();
+      freed.free();
+      const live = doc.version();
+      const foreign = new other.VersionVector(null);
+      let reads = 0;
+      const plain = {
+        get __wbg_ptr() {
+          reads++;
+          return undefined;
+        },
+      };
+      const revoked = Proxy.revocable(live, {});
+      revoked.revoke();
+      text.insert(0, "abc");
+      const pending = doc.getPendingTxnLength();
+      expect(pending).toBeGreaterThan(0);
+      for (const value of [
+        plain,
+        Object.create(VersionVector.prototype),
+        new Proxy(live, {}),
+        revoked.proxy,
+        text,
+        freed,
+        foreign,
+      ]) {
+        const from = value as bundler.VersionVector;
+        expect(() => doc.export({ mode: "update", from })).toThrow(
+          /live VersionVector/,
+        );
+        expect(() => doc.exportJsonUpdates(from)).toThrow(/live VersionVector/);
+        expect(() => doc.exportJsonUpdates(live, from)).toThrow(
+          /live VersionVector/,
+        );
+      }
+      expect(reads).toBe(0);
+      expect(doc.getPendingTxnLength()).toBe(pending);
+      const copy = makeDoc();
+      const transferred = VersionVector.decode(foreign.encode());
+      copy.import(doc.export({ mode: "update", from: transferred }));
+      expect(copy.toJSON()).toEqual({ text: "abc" });
+      expect(doc.exportJsonUpdates(live).changes).toHaveLength(1);
+      transferred.free();
+      foreign.free();
+      live.free();
+      copy.free();
+      doc.free();
+    });
+
+    it("keeps the current export stable when a pre-commit callback edits a vector", () => {
+      const doc = makeDoc();
+      doc.setPeerId(1);
+      const start = doc.version();
+      const end = new VersionVector(new Map([["1", 3]]));
+      const unsubscribe = doc.subscribePreCommit(() => {
+        start.setEnd({ peer: "1", counter: 2 });
+      });
+      doc.getText("text").insert(0, "abc");
+      const first = doc.exportJsonUpdates(start, end);
+      const second = doc.exportJsonUpdates(start, end);
+      expect(first.changes[0].ops[0].counter).toBe(0);
+      expect(second.changes[0].ops[0].counter).toBe(2);
+      unsubscribe();
+      start.free();
+      end.free();
+      doc.free();
+    });
+
+    it("registers every vector factory and keeps wrappers reusable", () => {
+      const doc = makeDoc();
+      doc.setPeerId(1);
+      const text = doc.getText("text");
+      text.insert(0, "abc");
+      doc.commit();
+      const initial = doc.version();
+      const meta = decodeImportBlobMeta(doc.export({ mode: "update" }), true);
+      const starts = [
+        initial,
+        doc.oplogVersion(),
+        doc.frontiersToVV(doc.frontiers()),
+        new VersionVector(initial),
+        new VersionVector(initial.toJSON()),
+        new VersionVector(runInNewContext('new Map([["1", 3]])')),
+        new VersionVector(initial.encode()),
+        VersionVector.parseJSON(initial.toJSON()),
+        VersionVector.decode(initial.encode()),
+        meta.partialEndVersionVector,
+      ];
+      text.insert(3, "d");
+      doc.commit();
+      const end = doc.oplogVersion();
+      const update = doc.export({ mode: "update", from: initial });
+      const range = doc.exportJsonUpdates(initial, end, false);
+      expect(range.changes[0].ops[0].counter).toBe(3);
+      for (const from of starts) {
+        expect(from).toBeInstanceOf(VersionVector);
+        expect(doc.export({ mode: "update", from })).toEqual(update);
+        expect(doc.exportJsonUpdates(from, end, false)).toEqual(range);
+        expect(doc.exportJsonUpdates(from, from).changes).toHaveLength(0);
+        expect(from.get("1")).toBe(3);
+        from.free();
+      }
+      for (const from of [
+        new VersionVector(null),
+        new VersionVector(undefined),
+        doc.shallowSinceVV(),
+        meta.partialStartVersionVector,
+      ]) {
+        expect(doc.export({ mode: "update", from })).toEqual(
+          doc.export({ mode: "update" }),
+        );
+        expect(doc.exportJsonUpdates(from, end)).toEqual(
+          doc.exportJsonUpdates(),
+        );
+        from.free();
+      }
+      end.free();
+      doc.free();
+    });
+
+    it("reads the current value after each mutation", () => {
+      const doc = makeDoc();
+      doc.setPeerId(1);
+      doc.getText("text").insert(0, "abcd");
+      doc.commit();
+      const from = doc.version();
+      const check = (counter: number) => {
+        const expected = new VersionVector(
+          counter ? new Map([["1", counter]]) : null,
+        );
+        expect(doc.exportJsonUpdates(from)).toEqual(
+          doc.exportJsonUpdates(expected),
+        );
+        expect(doc.exportJsonUpdates(undefined, from)).toEqual(
+          doc.exportJsonUpdates(undefined, expected),
+        );
+        expect(doc.export({ mode: "update", from })).toEqual(
+          doc.export({ mode: "update", from: expected }),
+        );
+        expected.free();
+      };
+      from.setEnd({ peer: "1", counter: 1 });
+      check(1);
+      from.setLast({ peer: "1", counter: 2 });
+      check(3);
+      from.remove("1");
+      check(0);
+      from.free();
+      doc.free();
+    });
+  });
+}

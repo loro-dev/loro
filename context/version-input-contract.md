@@ -94,6 +94,26 @@ failed edit did not reach. `update` returns it as `UpdateTimeoutError::Loro`,
 which outranks a timeout. A diff with no edits touches nothing and returns `Ok`,
 even on a deleted container.
 
+## WASM update exports
+
+Verified against code 2026-12-24.
+
+`LoroDoc.export({ mode: "update", from })` and `exportJsonUpdates(start, end)`
+receive version vectors as JS values. In `crates/loro-wasm/src/lib.rs`,
+`VersionVector::resolve` checks each supplied vector before the document can
+commit. Only a live wrapper created by the same WASM instance is accepted.
+To move a vector between instances, encode it and call `VersionVector.decode`
+in the receiving instance.
+
+Every factory must return `VersionVector::wrap`, including the constructor
+and the two vectors in import metadata. It registers the wrapper as a weak
+key in a per-instance JS `WeakMap`. The value is a unique ID, so callers
+cannot select Rust data through properties of the input. The Rust table
+stores weak references and `Drop` removes the entry on release. Resolving
+an export borrows the current vector by `Rc` without iterating over peers.
+`VersionVector::edit` updates the entry after a mutation and preserves an
+in-progress export's view if a callback edits the same vector.
+
 ## Tests
 
 - `crates/loro/tests/contracts/version_frontiers.rs`: constructors, `checkout`,
@@ -102,3 +122,4 @@ even on a deleted container.
   writes, recovery, and the import that makes a peer unusable.
 - `crates/loro/tests/integration_test/text_update_test.rs`.
 - `crates/loro-wasm/tests/detached_editing.test.ts`.
+- `crates/loro-wasm/tests/version_vector_export.test.ts`.

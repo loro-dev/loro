@@ -263,7 +263,7 @@ mod to_json;
 use bytes::Bytes;
 use convert::{
     import_batch_detail_to_js_value, import_blob_metadata_to_js, import_status_to_js_value,
-    js_diff_to_inner_diff, js_json_schema_to_loro_json_schema, js_to_id_span, js_to_version_vector,
+    js_diff_to_inner_diff, js_json_schema_to_loro_json_schema, js_to_id_span,
     js_value_to_loro_value, loro_json_schema_to_js_json_schema, resolved_diff_to_js,
 };
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
@@ -599,6 +599,7 @@ wasm_ts_types! {
     pub type JsTreeNodeOrUndefined = "LoroTreeNode | undefined";
     pub type JsPositionOrUndefined = "string | undefined";
     pub type JsStringDelta = "Delta<string>[]";
+    pub type JsVersionVector = "VersionVector";
     pub type JsVersionVectorMap = "Map<PeerID, number>";
     pub type JsChanges = "Map<PeerID, Change[]>";
     pub type JsChange = "Change";
@@ -1470,10 +1471,10 @@ delegate_wasm!(LoroDoc {
     #[wasm_bindgen(js_name = "getDeepValueWithID")]
     fn get_deep_value_with_id(&self) -> JsValue => self.doc.get_deep_value_with_id().into();
     /// Get the version vector of the current document state.
-    fn version(&self) -> JsResult<VersionVector> => Ok(VersionVector(self.doc.try_state_vv()?));
+    fn version(&self) -> JsResult<JsVersionVector> => Ok(VersionVector::wrap(self.doc.try_state_vv()?));
     /// The doc only contains the history since this version.
     #[wasm_bindgen(js_name = "shallowSinceVV")]
-    fn shallow_since_vv(&self) -> VersionVector => VersionVector(InternalVersionVector::from_im_vv(&self.doc.shallow_since_vv()));
+    fn shallow_since_vv(&self) -> JsVersionVector => VersionVector::wrap(InternalVersionVector::from_im_vv(&self.doc.shallow_since_vv()));
     /// Check if the doc contains the full history.
     #[wasm_bindgen(js_name = "isShallow")]
     fn is_shallow(&self) -> bool => self.doc.is_shallow();
@@ -1482,7 +1483,7 @@ delegate_wasm!(LoroDoc {
     fn shallow_since_frontiers(&self) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.shallow_since_frontiers());
     /// Get the version vector of the latest known version in OpLog.
     #[wasm_bindgen(js_name = "oplogVersion")]
-    fn oplog_version(&self) -> VersionVector => VersionVector(self.doc.oplog_vv());
+    fn oplog_version(&self) -> JsVersionVector => VersionVector::wrap(self.doc.oplog_vv());
     /// Get the frontiers of the current document state.
     fn frontiers(&self) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.state_frontiers());
     /// Get the frontiers of the latest version in OpLog.
@@ -1544,7 +1545,7 @@ delegate_wasm!(LoroDoc {
     fn opCount(&self) -> usize => self.doc.len_ops();
     /// Convert a version vector to frontiers
     #[wasm_bindgen(js_name = "vvToFrontiers")]
-    fn vv_to_frontiers(&self, vv: &VersionVector) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.try_vv_to_frontiers(&vv.0)?);
+    fn vv_to_frontiers(&self, vv: &VersionVector) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.try_vv_to_frontiers(&vv.inner)?);
     /// Revert the document to the given frontiers.
     #[wasm_bindgen(js_name = "revertTo")]
     fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.revert_to(&ids_to_frontiers(frontiers)?).map_err(Into::into);
@@ -1916,21 +1917,19 @@ impl LoroDoc {
         end_vv: JsValue,
         with_peer_compression: Option<bool>,
     ) -> JsResult<JsJsonSchema> {
-        let mut json_start_vv: &InternalVersionVector = &Default::default();
-        let temp_start_vv: Option<wasm_bindgen::__rt::RcRef<VersionVector>>;
-        if !start_vv.is_null() && !start_vv.is_undefined() {
-            temp_start_vv = Some(js_to_version_vector(start_vv)?);
-            json_start_vv = &temp_start_vv.as_ref().unwrap().0;
-        }
-        let mut json_end_vv = &self.oplog_version().0;
-        let temp_end_vv: Option<wasm_bindgen::__rt::RcRef<VersionVector>>;
-        if !end_vv.is_null() && !end_vv.is_undefined() {
-            temp_end_vv = Some(js_to_version_vector(end_vv)?);
-            json_end_vv = &temp_end_vv.as_ref().unwrap().0;
-        }
+        let start = if start_vv.is_null() || start_vv.is_undefined() {
+            Rc::default()
+        } else {
+            VersionVector::resolve(&start_vv)?
+        };
+        let end = if end_vv.is_null() || end_vv.is_undefined() {
+            Rc::new(self.doc.oplog_vv())
+        } else {
+            VersionVector::resolve(&end_vv)?
+        };
         let json_schema = self.doc.try_export_json_updates(
-            json_start_vv,
-            json_end_vv,
+            &start,
+            &end,
             with_peer_compression.unwrap_or(true),
         )?;
 
@@ -2137,11 +2136,11 @@ impl LoroDoc {
 
     /// Convert frontiers to a version vector
     #[wasm_bindgen(js_name = "frontiersToVV")]
-    pub fn frontiers_to_vv(&self, frontiers: Vec<JsID>) -> JsResult<VersionVector> {
+    pub fn frontiers_to_vv(&self, frontiers: Vec<JsID>) -> JsResult<JsVersionVector> {
         let frontiers = ids_to_frontiers(frontiers)?;
         self.doc
             .try_frontiers_to_vv(&frontiers)?
-            .map(VersionVector)
+            .map(VersionVector::wrap)
             .ok_or_else(|| JsError::new("Frontiers not found").into())
     }
 
@@ -4002,32 +4001,91 @@ fn throw_error_after_micro_task(error: JsValue) {
 /// i.e. a [VersionVector] of `{A: 1, B: 2}` means that A has 1 atomic op and B has 2 atomic ops,
 /// thus ID of `{client: A, counter: 1}` is out of the range.
 #[wasm_bindgen]
-#[derive(Debug, Default)]
-pub struct VersionVector(pub(crate) InternalVersionVector);
+#[derive(Debug)]
+pub struct VersionVector {
+    id: u64,
+    inner: Rc<InternalVersionVector>,
+}
+
+// Export options contain arbitrary JS values. Only a wrapper we created in this
+// WASM instance can name a vector, and neither table keeps that wrapper alive.
+thread_local! {
+    static VECTOR_IDS: js_sys::WeakMap = js_sys::WeakMap::new();
+    static NEXT_VECTOR_ID: Cell<u64> = const { Cell::new(0) };
+    static LIVE_VECTORS: RefCell<FxHashMap<u64, std::rc::Weak<InternalVersionVector>>> = RefCell::default();
+}
+
+impl VersionVector {
+    fn wrap(value: InternalVersionVector) -> JsVersionVector {
+        // Never reuse an id. A freed JS object may still be reachable.
+        let id = NEXT_VECTOR_ID.with(|next| {
+            let id = next.get();
+            next.set(id.checked_add(1).expect("VersionVector id space exhausted"));
+            id
+        });
+        let inner = Rc::new(value);
+        LIVE_VECTORS.with_borrow_mut(|live| live.insert(id, Rc::downgrade(&inner)));
+        // Wrap here so we can register the actual JS object, including when
+        // called by the JS constructor or a factory such as decode().
+        let wrapper = JsValue::from(Self { id, inner });
+        VECTOR_IDS.with(|ids| ids.set(wrapper.unchecked_ref(), &id.into()));
+        wrapper.unchecked_into()
+    }
+
+    fn resolve(js: &JsValue) -> JsResult<Rc<InternalVersionVector>> {
+        let id = VECTOR_IDS.with(|ids| ids.get(js.unchecked_ref()));
+        u64::try_from(id)
+            .ok()
+            .and_then(|id| LIVE_VECTORS.with_borrow(|live| live.get(&id)?.upgrade()))
+            .ok_or_else(|| {
+                JsValue::from_str("Expected a live VersionVector from this WASM instance")
+            })
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut InternalVersionVector)) {
+        LIVE_VECTORS.with_borrow_mut(|live| {
+            let weak = live.get_mut(&self.id).expect("live VersionVector");
+            // Drop the weak reference first so an ordinary edit stays in place.
+            // An in-flight export keeps its own immutable snapshot.
+            *weak = std::rc::Weak::new();
+            f(Rc::make_mut(&mut self.inner));
+            *weak = Rc::downgrade(&self.inner);
+        });
+    }
+}
+
+impl Drop for VersionVector {
+    fn drop(&mut self) {
+        LIVE_VECTORS.with_borrow_mut(|live| live.remove(&self.id));
+    }
+}
 
 #[wasm_bindgen]
 impl VersionVector {
     /// Create a new version vector.
     #[wasm_bindgen(constructor)]
-    pub fn new(value: JsIntoVersionVector) -> JsResult<VersionVector> {
+    #[allow(clippy::new_ret_no_self)] // Register and return the actual JS wrapper.
+    pub fn new(value: JsIntoVersionVector) -> JsResult<JsVersionVector> {
         let value: JsValue = value.into();
         if value.is_null() || value.is_undefined() {
-            return Ok(Self::default());
+            return Ok(Self::wrap(InternalVersionVector::default()));
         }
 
-        let is_bytes = value.is_instance_of::<js_sys::Uint8Array>();
-        if is_bytes {
-            let bytes = js_sys::Uint8Array::from(value.clone());
-            let bytes = bytes.to_vec();
-            return VersionVector::decode(&bytes);
+        if convert::is_uint8_array_checked(&value)? {
+            return Self::decode(&convert::read_uint8_array_checked(&value)?);
         }
 
-        VersionVector::from_json(JsVersionVectorMap::from(value))
+        if VECTOR_IDS.with(|ids| ids.has(value.unchecked_ref())) {
+            return Ok(Self::wrap((*Self::resolve(&value)?).clone()));
+        }
+
+        // Keep accepting Maps from other JS realms, where instanceof Map is false.
+        Self::from_json(JsVersionVectorMap::from(value))
     }
 
     /// Create a new version vector from a Map.
     #[wasm_bindgen(js_name = "parseJSON")]
-    pub fn from_json(version: JsVersionVectorMap) -> JsResult<VersionVector> {
+    pub fn from_json(version: JsVersionVectorMap) -> JsResult<JsVersionVector> {
         let map: JsValue = version.into();
         let map: js_sys::Map = map.into();
         let mut vv = InternalVersionVector::new();
@@ -4045,13 +4103,13 @@ impl VersionVector {
             );
         }
 
-        Ok(Self(vv))
+        Ok(Self::wrap(vv))
     }
 
     /// Convert the version vector to a Map
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsVersionVectorMap {
-        let vv = &self.0;
+        let vv = &*self.inner;
         let map = js_sys::Map::new();
         for (k, v) in vv.iter() {
             let k = k.to_string().into();
@@ -4066,41 +4124,43 @@ impl VersionVector {
 
 delegate_wasm!(VersionVector {
     /// Encode the version vector into a Uint8Array.
-    fn encode(&self) -> Vec<u8> => self.0.encode();
+    fn encode(&self) -> Vec<u8> => self.inner.encode();
 
     /// Decode the version vector from a Uint8Array.
-    fn decode(bytes: &[u8]) -> JsResult<VersionVector> =>
-        Ok(Self(InternalVersionVector::decode(bytes)?));
+    fn decode(bytes: &[u8]) -> JsResult<JsVersionVector> =>
+        Ok(Self::wrap(InternalVersionVector::decode(bytes)?));
 
     /// Get the counter of a peer.
     fn get(&self, peer_id: JsIntoPeerID) -> JsResult<Option<Counter>> =>
-        Ok(self.0.get(&js_peer_to_peer(peer_id.into())?).copied());
+        Ok(self.inner.get(&js_peer_to_peer(peer_id.into())?).copied());
 
     /// Compare the version vector with another version vector.
     ///
     /// If they are concurrent, return undefined.
     fn compare(&self, other: &VersionVector) -> Option<i32> =>
-        self.0.partial_cmp(&other.0).map(ordering_to_i32);
+        self.inner.partial_cmp(&other.inner).map(ordering_to_i32);
 
     /// set the exclusive ending point. target id will NOT be included by self
     fn setEnd(&mut self, id: JsID) -> JsResult<()> => {
-        self.0.set_end(js_id_to_id(id)?);
+        let id = js_id_to_id(id)?;
+        self.edit(|vv| vv.set_end(id));
         Ok(())
     };
 
     /// set the inclusive ending point. target id will be included
     fn setLast(&mut self, id: JsID) -> JsResult<()> => {
-        self.0.set_last(js_id_to_id(id)?);
+        let id = js_id_to_id(id)?;
+        self.edit(|vv| vv.set_last(id));
         Ok(())
     };
 
     fn remove(&mut self, peer: JsStrPeerID) -> LoroResult<()> => {
         let peer = js_peer_to_peer(peer.into())?;
-        self.0.remove(&peer);
+        self.edit(|vv| { vv.remove(&peer); });
         Ok(())
     };
 
-    fn length(&self) -> usize => self.0.len();
+    fn length(&self) -> usize => self.inner.len();
 });
 
 const ID_CONVERT_ERROR: &str = "Invalid peer id. It must be a number, a BigInt, or a decimal string that can be parsed to a unsigned 64-bit integer";
@@ -4231,9 +4291,8 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
             if from.is_undefined() {
                 Ok(ExportMode::all_updates())
             } else {
-                let from = js_to_version_vector(from)?;
-                // TODO: PERF: avoid this clone
-                Ok(ExportMode::updates_owned(from.0.clone()))
+                let from = VersionVector::resolve(&from)?;
+                Ok(ExportMode::updates_owned((*from).clone()))
             }
         }
         "snapshot" => Ok(ExportMode::Snapshot),

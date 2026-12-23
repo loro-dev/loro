@@ -142,20 +142,6 @@ pub(crate) fn js_to_id_span(js: JsIdSpan) -> JsResult<IdSpan> {
     Ok(IdSpan::new(peer, counter, counter + length))
 }
 
-pub(crate) fn js_to_version_vector(
-    js: JsValue,
-) -> JsResult<wasm_bindgen::__rt::RcRef<VersionVector>> {
-    if !js.is_object() || js.is_null() || js.is_undefined() {
-        return Err(JsValue::from_str(&format!(
-            "Value supplied is not an object, but {:?}",
-            js
-        )));
-    }
-
-    let ptr_u32 = js_wbg_ptr(&js)?;
-    ref_from_checked_abi::<VersionVector>(ptr_u32, "VersionVector")
-}
-
 // Keep the public {type, increment} shape. A live diff passed back to
 // applyDiff can represent a sum that needs several binary64 operations.
 // Weak keys avoid retaining either the event or the document.
@@ -332,8 +318,8 @@ pub(crate) fn import_blob_metadata_to_js(
     meta: ImportBlobMetadata,
 ) -> JsResult<JsImportBlobMetadata> {
     let ans = js_obj! {
-        "partialStartVersionVector" => super::VersionVector(meta.partial_start_vv),
-        "partialEndVersionVector" => super::VersionVector(meta.partial_end_vv),
+        "partialStartVersionVector" => VersionVector::wrap(meta.partial_start_vv),
+        "partialEndVersionVector" => VersionVector::wrap(meta.partial_end_vv),
         "startFrontiers" => frontiers_to_ids(&meta.start_frontiers)?,
         "startTimestamp" => meta.start_timestamp as f64,
         "endTimestamp" => meta.end_timestamp as f64,
