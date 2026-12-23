@@ -1,12 +1,28 @@
 # Unknown Container Types
 
-Verified against code 2026-12-13 (mergeable removal order).
+Verified against code 2026-12-24 (snapshot type tags).
 
 A container whose type this version doesn't know (`ContainerType::Unknown(k)`,
 written by a newer Loro) can be imported, exported, checked out, moved in a
 MovableList and deleted. This version never *creates* one: its state is opaque
 (`state/unknown_state.rs` decodes to `Null`), so a copy or a recreation would
 silently lose content.
+
+## Which type tags survive a snapshot
+
+Snapshot state keys use bit 7 of the type byte for the root flag
+(`loro_common::ContainerID::encode`). Binary and JSON update decoders call
+`encoding::validate_container_type` on both the op target and a child created
+by the op. They reject tags 128–255 and a typed JSON `Unknown(k)` that aliases
+a known type in this build. A build without counters can still relay tag 5.
+
+For a supported unknown tag through 127, the arena's `ContainerID` is the
+source of the full type. `ContainerIdx` keeps a 27-bit slot and only four
+bits of an unknown tag for dispatch. `ContainerWrapper::new` reads the full
+unknown tag from the arena so the wrapper matches its key on reload (#1445).
+`InnerStore` checks the packed tag with `ContainerIdx::matches_type`.
+`check_state_entry` still compares the **full** key and header tags on import.
+This does not change the restrictions on shallow and state-only exports.
 
 ## What rejects creation
 

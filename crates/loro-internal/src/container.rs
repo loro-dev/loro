@@ -13,9 +13,9 @@ pub mod tree;
 pub mod idx {
     use super::super::ContainerType;
 
-    /// Inner representation for ContainerID.
-    /// It contains the unique index for the container and the type of the container.
-    /// It uses top 4 bits to represent the type of the container.
+    /// A 27-bit arena slot and a 5-bit tag for dispatch. Unknown types use
+    /// one bit for the discriminator, leaving only four bits of their kind.
+    /// The full type always lives on the arena's ContainerID.
     ///
     /// It's only used inside this crate and should not be exposed to the user.
     ///
@@ -46,7 +46,7 @@ pub mod idx {
         pub(crate) const TYPE_MASK: u32 = 0b11111 << 27;
         pub(crate) const INDEX_MASK: u32 = !Self::TYPE_MASK;
 
-        #[allow(unused)]
+        /// For dispatch only. Use the arena's ID for the wire type (#1445).
         pub(crate) fn get_type(self) -> ContainerType {
             let a = (self.0 & Self::TYPE_MASK) >> 27;
             if self.is_unknown() {
@@ -71,6 +71,11 @@ pub mod idx {
             Self(prefix | index)
         }
 
+        /// Compare the packed tag with a possibly wider type from a state entry.
+        pub(crate) fn matches_type(self, kind: ContainerType) -> bool {
+            self == Self::from_index_and_type(self.to_index(), kind)
+        }
+
         pub(crate) fn is_unknown(&self) -> bool {
             self.0 >> 31 == 1
         }
@@ -86,7 +91,7 @@ pub mod idx {
         // So when we convert an unknown type to a prefix, we need to set the first bit to 1.
         fn unknown_to_prefix(c: ContainerType) -> u32 {
             if let ContainerType::Unknown(c) = c {
-                (0b10000 | c) as u32
+                (0b10000 | (c & 0b1111)) as u32
             } else {
                 unreachable!()
             }
@@ -141,15 +146,15 @@ impl IntoContainerId for &ContainerID {
 
 impl IntoContainerId for ContainerIdx {
     fn into_container_id(self, arena: &SharedArena, kind: ContainerType) -> ContainerID {
-        assert_eq!(self.get_type(), kind);
-        arena.get_container_id(self).unwrap()
+        let id = arena.get_container_id(self).unwrap();
+        assert_eq!(id.container_type(), kind);
+        id
     }
 }
 
 impl IntoContainerId for &ContainerIdx {
     fn into_container_id(self, arena: &SharedArena, kind: ContainerType) -> ContainerID {
-        assert_eq!(self.get_type(), kind);
-        arena.get_container_id(*self).unwrap()
+        (*self).into_container_id(arena, kind)
     }
 }
 

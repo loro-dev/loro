@@ -789,7 +789,11 @@ For a root container, `peer_index` is zero and `key_or_counter` is an index in
 `keys`. For a normal container, `peer_index` indexes the block peer table and
 `key_or_counter` is the container's creation counter. Container kind tags are
 `0 Map`, `1 List`, `2 Text`, `3 Tree`, `4 MovableList`, and `5 Counter` when the
-counter feature is enabled; other `u8` values are preserved as unknown kinds.
+counter feature is enabled. Other tags through 127 are preserved as unknown
+kinds. Since the #1445 fix (2026-12-24), the update reader rejects tags
+128–255 for both op targets and child container values. The high bit is
+reserved for root IDs in [snapshot state keys](./encoding-container-states.md#11-containerid-state-key).
+See [`validate_container_type`](../crates/loro-internal/src/encoding.rs).
 
 The leading `container_count` comes from the ordinary postcard `Vec`. The
 per-row `4` comes from `EncodedContainer`'s generated `Serialize` sequence. It

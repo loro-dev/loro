@@ -971,11 +971,9 @@ impl<'a> ValueReader<'a> {
             LoroValueKind::Str => LoroValue::String(self.read_str()?.to_owned().into()),
             LoroValueKind::Binary => LoroValue::Binary(self.read_binary()?.to_owned().into()),
             LoroValueKind::ContainerType => {
-                let u8 = self.read_u8()?;
-                LoroValue::Container(ContainerID::new_normal(
-                    id,
-                    ContainerType::try_from_u8(u8).unwrap_or(ContainerType::Unknown(u8)),
-                ))
+                let kind = ContainerType::try_from_u8(self.read_u8()?)?;
+                super::validate_container_type(kind)?;
+                LoroValue::Container(ContainerID::new_normal(id, kind))
             }
             LoroValueKind::List | LoroValueKind::Map => return Ok(None),
         }))
@@ -1623,6 +1621,39 @@ pub(in crate::encoding) mod tests {
                 decode_delta_int(bytes).unwrap(),
                 OwnedValue::DeltaInt(expected)
             );
+        }
+    }
+
+    #[test]
+    fn binary_container_ids_respect_the_snapshot_key_range() {
+        use crate::encoding::arena::EncodedContainer;
+
+        // Operation targets and child values use separate binary codecs.
+        // Tag 5 is unknown on builds without counters and must still work.
+        for raw in [5, 127, 128, 255] {
+            let kind = ContainerType::try_from_u8(raw).unwrap();
+            let root = ContainerID::new_root("future", kind);
+            let id = ID::new(7, 2);
+            let child = LoroValue::Container(ContainerID::new_normal(id, kind));
+            let mut registers = TestRegisters::default();
+            let target = EncodedContainer::register(&root, &mut registers.peer, &mut registers.key);
+            let mut writer = ValueWriter::new();
+            writer.write_value_type_and_content(&child, &mut registers);
+            let bytes = writer.finish();
+            let arenas = TestArenas {
+                keys: registers.key.unwrap_vec(),
+                peers: registers.peer.unwrap_vec(),
+            };
+            let decoded_target = target.as_container_id(&arenas);
+            let decoded_child =
+                ValueReader::new(&bytes).read_value_type_and_content(&arenas.keys, id);
+            if raw < 128 {
+                assert_eq!(decoded_target.unwrap(), root);
+                assert_eq!(decoded_child.unwrap(), child);
+            } else {
+                assert!(decoded_target.is_err());
+                assert!(decoded_child.is_err());
+            }
         }
     }
 
