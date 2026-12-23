@@ -461,8 +461,8 @@ fn fork_at_accepts_non_minimal_frontiers_of_one_peer() {
 }
 
 /// The exported version kept the ancestor ids. With `1@1`, which is not the last op of
-/// peer 1 in that version, the bytes could not be imported (loro-dev/loro#1426). With `1@4`
-/// they could, and the new doc had `1@4` as a head next to its descendant `2@0`.
+/// peer 1 in that version, the bytes could not be imported (loro-dev/loro#1426). With `4@1`
+/// they could, and the new doc had `4@1` as a head next to its descendant `0@2`.
 #[test]
 fn exports_accept_ancestor_ids_of_other_peers_in_frontiers() {
     let doc = five_ops_of_peer_1();
@@ -490,9 +490,56 @@ fn exports_accept_ancestor_ids_of_other_peers_in_frontiers() {
             assert_eq!(imported.oplog_frontiers(), Frontiers::from(version));
         }
 
+        // A shallow snapshot retains the tail after the requested cut.
+        let shallow = LoroDoc::new();
+        let bytes = doc
+            .export(ExportMode::shallow_snapshot(&frontiers))
+            .unwrap();
+        shallow.import(&bytes).unwrap();
+        assert_eq!(shallow.shallow_since_frontiers(), Frontiers::from(version));
+        assert_eq!(shallow.oplog_frontiers(), doc.oplog_frontiers());
+        assert_eq!(shallow.get_deep_value(), doc.get_deep_value());
+
         assert_eq!(doc.get_text("t").to_string(), "abcdefg");
         assert_still_writable(&doc);
     }
+}
+
+#[test]
+fn redundant_ancestor_preserves_both_concurrent_heads_at_a_past_version() -> anyhow::Result<()> {
+    let doc = five_ops_of_peer_1();
+    let seed = doc.oplog_frontiers();
+    let other = doc.fork();
+    doc.set_peer_id(2)?;
+    other.set_peer_id(3)?;
+    doc.get_text("t").insert(0, "left")?;
+    other.get_text("t").insert(5, "right")?;
+    doc.import(&other.export(ExportMode::all_updates())?)?;
+    let heads = doc.oplog_frontiers();
+    assert_eq!(heads.len(), 2);
+    let mut redundant = heads.clone();
+    redundant.push(ID::new(1, 1));
+    let expected = doc.get_deep_value();
+    let version = doc.oplog_vv();
+
+    doc.get_text("t").insert(0, "later")?;
+    doc.commit();
+    doc.checkout(&seed)?;
+    let fork = doc.fork_at(&redundant)?;
+    let snapshot = LoroDoc::new();
+    snapshot.import(&doc.export(ExportMode::snapshot_at(&redundant))?)?;
+    let state = LoroDoc::new();
+    state.import(&doc.export(ExportMode::state_only(Some(&redundant)))?)?;
+    for copy in [fork, snapshot, state] {
+        assert_eq!(copy.get_deep_value(), expected);
+        assert_eq!(copy.oplog_vv(), version);
+        assert_eq!(copy.oplog_frontiers(), heads);
+        assert!(copy.shallow_since_frontiers().len() <= 1);
+    }
+    assert!(doc.is_detached());
+    assert_eq!(doc.state_frontiers(), seed);
+    assert_eq!(doc.get_text("t").to_string(), "abcde");
+    Ok(())
 }
 
 fn assert_still_writable(doc: &LoroDoc) {

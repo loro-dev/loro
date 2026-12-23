@@ -1088,13 +1088,14 @@ fn prepare_snapshot_container_state(
     Ok(state_kv)
 }
 
-pub(crate) fn encode_snapshot_at_inner(
+pub(super) fn encode_snapshot_at_inner(
     doc: &LoroDoc,
     frontiers: &Frontiers,
 ) -> Result<Snapshot, LoroEncodeError> {
     let is_attached = !doc.is_detached();
     let version_before_start = doc.state_frontiers().clone();
-    doc._checkout_without_emitting(frontiers, true, false)
+    // The caller already resolved the same minimal frontier for history and state.
+    doc._checkout_without_emitting(frontiers, false, false)
         .map_err(LoroEncodeError::from)?;
     let result = (|| -> Result<Snapshot, LoroEncodeError> {
         let oplog = doc.oplog().lock();

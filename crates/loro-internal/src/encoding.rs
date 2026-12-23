@@ -949,11 +949,21 @@ fn shallow_snapshot_sections(
 /// snapshot: import rejects a head that is not the last op of its peer.
 fn resolve_target_version(doc: &LoroDoc, f: &Frontiers) -> Result<Frontiers, LoroEncodeError> {
     let oplog = doc.oplog.lock();
-    if !oplog.dag.can_export_shallow_snapshot_on(f) {
+    // Validate every supplied id before dropping ancestors. A retained root
+    // head may be redundant beside a later op, but a trimmed id is unavailable.
+    if f.iter()
+        .any(|id| !oplog.vv().includes_id(id) || oplog.shallow_since_vv().includes_id(id))
+    {
         return Err(LoroEncodeError::FrontiersNotFound(format!("{f:?}")));
     }
 
-    Ok(crate::version::try_shrink_frontiers(f, &oplog.dag)?)
+    let target = crate::version::try_shrink_frontiers(f, &oplog.dag)?;
+    // Only the minimal version determines whether the entire shallow root
+    // is covered. In particular, a proper subset of a multi-head root fails.
+    if oplog.dag.is_before_shallow_root(&target) {
+        return Err(LoroEncodeError::FrontiersNotFound(format!("{f:?}")));
+    }
+    Ok(target)
 }
 
 pub(crate) fn export_state_only_snapshot_at_shallow_root_for_check(

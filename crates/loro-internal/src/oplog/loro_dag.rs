@@ -920,20 +920,6 @@ impl AppDag {
         }
     }
 
-    pub(crate) fn can_export_shallow_snapshot_on(&self, deps: &Frontiers) -> bool {
-        for id in deps.iter() {
-            if !self.vv.includes_id(id) {
-                return false;
-            }
-        }
-
-        if self.is_before_shallow_root(deps) {
-            return false;
-        }
-
-        true
-    }
-
     pub(crate) fn is_before_shallow_root(&self, deps: &Frontiers) -> bool {
         // trace!("Is on shallow history? deps={:?}", deps);
         // trace!("self.shallow_since_vv {:?}", &self.shallow_since_vv);

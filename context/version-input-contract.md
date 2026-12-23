@@ -1,6 +1,6 @@
 # Versions and Peer Ids From Callers
 
-Verified against code 2026-11-08.
+Verified against code 2026-12-24.
 
 Frontiers, version vectors, id spans and peer ids reach the public API from
 callers, so they follow "invalid external input returns `Err`": no panic, and
@@ -20,11 +20,17 @@ relies on. All constructors now go through `FromIterator`/`push`, and
 `Frontiers::decode` inherits that. So callers normalize nothing; a caller who
 wants the minimal form uses `minimize_frontiers`.
 
-`fork_at` and the exports that take a version minimize it too, in
-`resolve_target_version` (`encoding.rs`). A snapshot stores its frontiers, and
-import rejects a head that is not the last op of its peer
-(`validate_frontiers_and_head_summary`), so an ancestor id must not reach the
-bytes (loro-dev/loro#1426).
+`fork_at`, `SnapshotAt`, `StateOnly` and `ShallowSnapshot` resolve the requested
+version in `encoding.rs::resolve_target_version`. Check each id for missing or
+trimmed history first, then minimize the frontiers before testing coverage of
+the shallow root. A retained root head can be redundant beside a later op.
+A proper subset of a multi-head root by itself still fails. Use the same
+minimal frontiers for checkout and the exported history. Otherwise
+`validate_frontiers_and_head_summary` rejects a head behind its peer's last op,
+or a redundant last op survives as a spurious head (loro-dev/loro#1426).
+The [single-head export guard](internal-encoding.md#shallow-state-only-and-snapshotat)
+applies to the selected shallow root. Concurrent heads of the target version
+must all survive.
 
 `AppDag::try_get` returns `None` for any id it does not hold, including negative
 counters. `ensure_lazy_load_node` must stop for those before it treats a missing

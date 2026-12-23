@@ -491,7 +491,7 @@ fn multi_head_import_into_non_empty_doc() {
 
 #[test]
 fn phase1_reexport_guard_and_fork_on_imported_multi_head_shallow_doc() {
-    let (full, _seed, root, _a1, _b1, _a2, _b2) = build_seed_a1_b1_a2_b2();
+    let (full, seed, root, a1, ..) = build_seed_a1_b1_a2_b2();
     let (blob, selected) =
         export_multi_head_shallow_snapshot_for_test(&full, &root, Some(false)).unwrap();
     assert_eq!(selected, root);
@@ -529,6 +529,37 @@ fn phase1_reexport_guard_and_fork_on_imported_multi_head_shallow_doc() {
     shallow.commit_then_renew();
     let single_head = shallow.oplog_frontiers();
     assert_eq!(single_head.len(), 1);
+
+    // A retained root head is redundant beside its descendant. One head
+    // alone is incomplete, and a trimmed or unknown id still invalidates
+    // the request even beside a valid descendant.
+    let latest = single_head.as_single().unwrap();
+    for invalid in [
+        Frontiers::from_id(a1),
+        Frontiers::from([seed.as_single().unwrap(), latest]),
+        Frontiers::from([ID::new(999, 0), latest]),
+    ] {
+        for mode in [
+            ExportMode::shallow_snapshot(&invalid),
+            ExportMode::state_only(Some(&invalid)),
+        ] {
+            assert!(matches!(
+                shallow.export(mode),
+                Err(loro_common::LoroEncodeError::FrontiersNotFound(_))
+            ));
+        }
+    }
+    let redundant = Frontiers::from([a1, latest]);
+    for mode in [
+        ExportMode::shallow_snapshot(&redundant),
+        ExportMode::state_only(Some(&redundant)),
+    ] {
+        let restored = LoroDoc::new_auto_commit();
+        restored.import(&shallow.export(mode).unwrap()).unwrap();
+        assert_eq!(restored.shallow_since_frontiers(), single_head);
+        assert_eq!(restored.oplog_frontiers(), single_head);
+        assert_eq!(restored.get_deep_value(), shallow.get_deep_value());
+    }
 
     let re_shallow = shallow
         .export(ExportMode::shallow_snapshot(&single_head))
