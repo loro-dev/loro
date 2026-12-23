@@ -254,7 +254,7 @@ pub(crate) fn dead_step_inverse(
             rule,
             span: id_span,
             deps: &spans[0].1,
-            has_style_ops: false,
+            marked_texts: &[],
             tree_placed_by: &tree_placed_by,
         },
         &mut prepared.diff,

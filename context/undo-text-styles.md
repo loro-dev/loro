@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-24.
 
 ## Rule
 
@@ -24,11 +24,10 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
    while the text is reachable and drops the diff's write of that key. Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.
-3. Otherwise (another op of this peer is in effect): the diff's write stands.
-   Undo/redo of deletes re-inserts text as new elements: a redo of a mark can
-   target such copies, which the original style ops do not cover, and only the
-   positional diff knows them (`crates/loro/tests/large_text_time_travel.rs`
-   caught this).
+3. For other writes by this peer, keep the diff's write when it changes the
+   value. Skip a repeated value so the new mark cannot extend the range.
+   On characters re-inserted by an undo, check which style the step originally
+   changed and who wrote the previous value (see below).
 
 The text must be reachable when its marks are written. For live text,
 `StyleWrites::apply_visible` consumes the plan before a native movable-list
@@ -93,9 +92,9 @@ text: it starts from the event ranges the diff styles (`styled_ranges`),
 converts them to entity ranges, and when `has_step_ops` is true unions them with
 the entity ranges of the step's active styles from Level B
 (`StyleRangeMap::active_ranges_matching`), then walks those windows forward
-(`StyleRangeMap::walk_forward_from`). `marked_texts` returns `Vec<ContainerID>`
-so `has_step_ops: bool` tells `undo_style_overrides` whether any step style ops
-exist on that text. Debug builds compare the windowed answer with the full walk
+(`StyleRangeMap::walk_forward_from`). Each `MarkedText` identifies a text with
+step style ops and can also hold its original style decisions for this call.
+Debug builds compare the windowed answer with the full walk
 (`debug_assert_eq!`). Only style ranges with a decision are
 converted to event positions (one tree query per boundary). The caller drops
 the kept keys from the diff's retains (`without_kept_keys`, over the sparse
@@ -112,6 +111,30 @@ kept as they are.
 A step served by its recorded inverse ([undo-log.md](undo-log.md)) has no
 style ops: marks are never recorded (`txn.rs` `local_op_inverse_diff` returns
 `None` for them), so such steps skip the history read entirely.
+
+## Re-inserted characters
+
+Start with `p` on `ab`, remove `p`, delete `b`, then mark `a` with `q`.
+Undoing `q` used to write a redundant `p = null` that changed the positions
+of the anchors. Without that extra write, undoing the deletion can put the
+new `b` inside the unmark and outside the original `p`. Looking only at
+the current anchors would restore `p` on `a` alone.
+
+When an older step might touch copies (`UndoTables::last_text_copy` or an
+existing container remap), `MarkedText::capture` uses the checkout already
+made at the end of the step's last run. For each key the step won, it keeps
+the written value, the prior value and its writer. `MarkedText::rebase` indexes
+the positions retained through the same later edits as the inverse. Later
+insertions, including typing while the manager was paused, are excluded.
+
+`restore_reinserted_styles` checks local characters created after the step.
+Where the step's value still applies, it restores the original writer on
+the copied portion of the range. A collaborator's current or newly covering
+style still wins. Extending `p` over a character already carrying `p` can
+require restoring its earlier mark so a second undo/redo cycle works. An
+unrelated `q` step has no such claim on `p`. The anchors of a redone mark
+may also absorb a copy the redo never touched. In that case the copied
+portion is excluded from the mark even if the diff ends before it.
 
 ## Why not the positional transform
 
@@ -133,12 +156,12 @@ separate, public `loro-delta` change.
 
 ## Limits
 
-- A text is only rewritten if one of the step's style ops is still in its
-  state (`undo_style_overrides` returns `None` otherwise).
 - A collaborator's style op that covers a re-inserted copy but is older than
   the step also wins (rule 1).
-- No provenance is recorded for rule 3 (the transformed value's writer is not
-  known) or for a write back to no style (nothing to point at).
+- Plain positional writes and writes back to no style have no known source.
+  A deletion inverse carries style values alone. When concurrent writers
+  chose the same value and no covering op identifies the other writer on
+  the copy, comparing values cannot distinguish the writers.
 - Whether a concurrent insert at a style boundary takes the style is decided by
   peer order (anchors are list elements, `tracker/crdt_rope.rs`), not by the
   expand setting; that is merge semantics and is unchanged. See
@@ -152,6 +175,13 @@ styled-range boundary, a walk over the style ranges in the windows, and one
 tree query per decided range. The full walk (O(style ranges)) only runs when
 a step op lies outside the windows. A step served by a recorded inverse
 (typing) skips all of it.
+
+For potential copies, the existing checkout also visits the text runs of
+the step's winning ranges. The latest state is checked over styled retains
+and planned marks. `MarkedText::copies` and `originals_in` each locate the
+first overlapping range by binary search and walk just the overlaps. The
+manager keeps one counter between calls and releases the captured ranges
+after the step.
 
 Measured 2026-11-30 (release, one undo+redo pair of a 1000-char mark with a
 concurrent remote insert, averaged over 40 steps, four runs, same binary with

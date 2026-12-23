@@ -513,10 +513,14 @@ fn undo_lets_a_concurrent_losing_style_decide() {
 }
 
 fn pq_doc(peer_id: u64) -> LoroDoc {
+    pq_doc_with_expansion(peer_id, ExpandType::None, ExpandType::None)
+}
+
+fn pq_doc_with_expansion(peer_id: u64, p: ExpandType, q: ExpandType) -> LoroDoc {
     let doc = peer(peer_id);
     let mut styles = StyleConfigMap::new();
-    styles.insert("p".into(), StyleConfig::new().expand(ExpandType::None));
-    styles.insert("q".into(), StyleConfig::new().expand(ExpandType::None));
+    styles.insert("p".into(), StyleConfig::new().expand(p));
+    styles.insert("q".into(), StyleConfig::new().expand(q));
     doc.config_text_style(styles);
     doc
 }
@@ -599,6 +603,184 @@ fn undo_of_one_style_does_not_spread_another_to_concurrent_text() {
                 expected,
                 "seeded_by_a={seeded_by_a} A={id_a} B={id_b}"
             );
+        }
+    }
+}
+
+#[test]
+fn undo_unmark_restores_a_reinserted_suffix_without_rewriting_another_style() {
+    let doc = pq_doc(1);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    text.mark(0..2, "p", true).unwrap();
+    doc.commit();
+    let initial = delta(&doc);
+    let mut undo = undo_mgr(&doc);
+    text.unmark(0..2, "p").unwrap();
+    doc.commit();
+    text.delete(1, 1).unwrap();
+    doc.commit();
+    text.mark(0..1, "q", true).unwrap();
+    doc.commit();
+
+    let before = doc.oplog_vv();
+    assert!(undo.undo().unwrap());
+    assert_eq!(marked_keys(&doc, &before), ["q"]);
+    assert!(undo.undo().unwrap());
+    assert_eq!(delta(&doc), json!([{ "insert": "ab" }]));
+    // The new b is inside the unmark but outside the original p mark.
+    assert!(undo.undo().unwrap());
+    assert_eq!(delta(&doc), initial);
+}
+
+#[test]
+fn undo_extending_a_mark_keeps_the_reinserted_part_already_styled() {
+    let doc = pq_doc_with_expansion(1, ExpandType::After, ExpandType::None);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    text.mark(1..2, "p", true).unwrap();
+    doc.commit();
+    let mut states = vec![delta(&doc)];
+    let undo = undo_mgr(&doc);
+    text.mark(0..2, "p", true).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.delete(1, 1).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.mark(0..1, "q", true).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    check_two_cycles(&doc, undo, &states);
+}
+
+#[test]
+fn a_redone_mark_does_not_claim_an_adjacent_reinserted_run() {
+    let doc = peer(1);
+    let mut styles = StyleConfigMap::new();
+    for key in ["p", "q", "r"] {
+        styles.insert(key.into(), StyleConfig::new().expand(ExpandType::None));
+    }
+    doc.config_text_style(styles);
+    let text = doc.get_text("text");
+    text.insert(0, "a😀bc").unwrap();
+    text.mark(1..2, "p", "red").unwrap();
+    text.mark(2..4, "p", "blue").unwrap();
+    text.mark(0..2, "q", true).unwrap();
+    doc.commit();
+    let mut states = vec![delta(&doc)];
+    let undo = undo_mgr(&doc);
+    text.mark(0..4, "p", "blue").unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.delete(1, 3).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.mark(0..1, "r", true).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    // Redo only recolors a😀. Undoing it must leave the blue on bc.
+    check_two_cycles(&doc, undo, &states);
+}
+
+#[test]
+fn undo_keeps_the_writer_of_a_style_restored_on_reinserted_text() {
+    for unmark in [false, true] {
+        let (a, b) = (pq_doc(1), pq_doc(2));
+        let text = a.get_text("text");
+        text.insert(0, "ab").unwrap();
+        a.commit();
+        let mut undo = undo_mgr(&a);
+        text.mark(0..2, "p", "red").unwrap();
+        a.commit();
+        send(&a, &b);
+        b.get_text("text").mark(1..2, "p", "blue").unwrap();
+        b.commit();
+        send(&b, &a);
+        let mixed = delta(&a);
+        if unmark {
+            text.unmark(0..2, "p").unwrap();
+        } else {
+            text.mark(0..2, "p", "green").unwrap();
+        }
+        a.commit();
+        text.delete(1, 1).unwrap();
+        a.commit();
+        text.mark(0..1, "q", true).unwrap();
+        a.commit();
+
+        assert!(undo.undo().unwrap());
+        assert!(undo.undo().unwrap());
+        assert!(undo.undo().unwrap());
+        assert_eq!(delta(&a), mixed);
+        // A may undo the red on a. The blue on the new b still belongs to B.
+        assert!(undo.undo().unwrap());
+        assert_eq!(
+            delta(&a),
+            json!([{ "insert": "a" }, { "insert": "b", "attributes": { "p": "blue" } }])
+        );
+        send(&a, &b);
+        assert_eq!(delta(&b), delta(&a));
+    }
+}
+
+#[test]
+fn undo_on_a_reinserted_character_keeps_a_shifted_remote_overwrite() {
+    let (a, b) = styled_text_pair(1, 2, "p", ExpandType::None, "ab");
+    let text = a.get_text("text");
+    let mut undo = undo_mgr(&a);
+    text.mark(0..2, "p", "red").unwrap();
+    a.commit();
+    send(&a, &b);
+    b.get_text("text").mark(1..2, "p", "blue").unwrap();
+    b.commit();
+    send(&b, &a);
+    text.delete(1, 1).unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    send(&a, &b);
+    b.get_text("text").insert(0, "🐈").unwrap();
+    b.commit();
+    send(&b, &a);
+    let shifted = delta(&a);
+    assert!(undo.undo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "🐈a" }, { "insert": "b", "attributes": { "p": "blue" } }])
+    );
+    assert!(undo.redo().unwrap());
+    assert_eq!(delta(&a), shifted);
+}
+
+#[test]
+fn repeated_undo_of_a_mark_on_reinserted_text() {
+    let doc = pq_doc_with_expansion(1, ExpandType::None, ExpandType::Before);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    doc.commit();
+    let undo = undo_mgr(&doc);
+    let mut states = vec![delta(&doc)];
+    text.mark(1..2, "q", true).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.mark(0..2, "p", true).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.delete(1, 1).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    check_two_cycles(&doc, undo, &states);
+}
+
+fn check_two_cycles(doc: &LoroDoc, mut undo: loro::UndoManager, states: &[serde_json::Value]) {
+    for _ in 0..2 {
+        for expected in states.iter().rev().skip(1) {
+            assert!(undo.undo().unwrap());
+            assert_eq!(&delta(doc), expected);
+        }
+        for expected in states.iter().skip(1) {
+            assert!(undo.redo().unwrap());
+            assert_eq!(&delta(doc), expected);
         }
     }
 }

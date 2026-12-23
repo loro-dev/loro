@@ -105,9 +105,8 @@ pub(crate) struct Step<'a> {
     pub(crate) span: IdSpan,
     /// The version the step's (first) run of ops was made on.
     pub(crate) deps: &'a Frontiers,
-    /// Whether the step may hold style ops (not when it is served by a
-    /// recorded inverse, which never holds marks).
-    pub(crate) has_style_ops: bool,
+    /// Texts the step marked. Recorded inverses never hold marks.
+    pub(crate) marked_texts: &'a [text_styles::MarkedText],
     /// The op that placed each tree node the step's inverse puts back, at
     /// the step's deps.
     pub(crate) tree_placed_by: &'a tree_revive::Placements,
@@ -216,7 +215,7 @@ pub(crate) fn keep_owned(
 ) -> Owned {
     let rule = &step.rule;
     let styles =
-        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
+        text_styles::restyle_text_diffs(doc, diff, step.span, step.marked_texts, rule, view);
     let keys = keep_owned_map_keys(doc, diff, rule, &view.map);
     let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
     Owned {

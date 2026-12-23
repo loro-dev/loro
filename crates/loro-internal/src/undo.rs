@@ -537,6 +537,9 @@ pub(crate) struct UndoTables {
     pub(crate) container_remap: FxHashMap<ContainerID, ContainerID>,
     pub(crate) element_remap: movable_list::ElementRemap,
     pub(crate) provenance: provenance::ProvenancePair,
+    /// Start counter of the last undo/redo that could have re-inserted text.
+    /// Only older steps need to look up style writers on copies.
+    pub(crate) last_text_copy: Counter,
     /// Earliest `(end_counter, last_lamport)` cutoffs for generations that
     /// created container or element copies, ordered oldest-first.
     copy_cutoffs: VecDeque<(Counter, loro_common::Lamport)>,
@@ -556,6 +559,7 @@ impl UndoTables {
         self.container_remap = FxHashMap::default();
         self.element_remap.clear();
         self.provenance = provenance::ProvenancePair::default();
+        self.last_text_copy = 0;
         self.copy_cutoffs = VecDeque::new();
     }
 
@@ -3495,6 +3499,14 @@ impl UndoManager {
                     if let Ok(ref outcome) = res {
                         if let Some(ref diff) = outcome.before_diff {
                             next_affected_cids.extend(diff.cid_to_events.keys().cloned());
+                            if diff.cid_to_events.values().any(|change| match change {
+                                Diff::Text(t) => t.iter().any(|op| {
+                                    matches!(op, loro_delta::DeltaItem::Replace { value, .. } if !value.is_empty())
+                                }),
+                                _ => false,
+                            }) {
+                                tables.last_text_copy = end_counter;
+                            }
                         }
                         let extra: Vec<ContainerID> = next_affected_cids
                             .iter()

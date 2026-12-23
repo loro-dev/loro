@@ -20,22 +20,23 @@
 
 use std::ops::Range;
 
-use loro_common::FxHashMap;
+use generic_btree::rle::HasLength;
 use loro_common::{ContainerID, IdSpan, LoroError, LoroResult};
+use loro_common::{FxHashMap, InternalString, LoroValue, ID};
 use loro_delta::DeltaItem;
 
-use super::{ownership::Ownership, remap::resolve as resolve_remap};
+use super::{ownership::Ownership, provenance::StepOps, remap::resolve as resolve_remap};
 use crate::{
     container::{
         idx::ContainerIdx,
         list::list_op::InnerListOp,
         richtext::{
-            richtext_state::{KeptKeys, StyleMark},
-            StyleOp,
+            richtext_state::{KeptKeys, RichtextStateChunk, StyleMark, UndoStyleOverrides},
+            RichtextState, StyleKey, StyleOp, Styles,
         },
     },
     cursor::PosType,
-    event::{Diff, TextDiff},
+    event::{Diff, TextDiff, TextMeta},
     handler::{Handler, TextHandler},
     op::InnerContent,
     txn::{Restores, Transaction},
@@ -98,6 +99,178 @@ impl DeferredStyles {
     }
 }
 
+/// A text the step marked. Only a step that may encounter re-inserted
+/// characters needs its original per-character decisions.
+pub(crate) struct MarkedText {
+    cid: ContainerID,
+    originals: FxHashMap<InternalString, Vec<OriginalStyle>>,
+    /// Current ranges and their starts at step end. Empty means no later edits.
+    retained: Vec<(Range<usize>, usize)>,
+}
+
+struct OriginalStyle {
+    written: LoroValue,
+    restore: StyleMark,
+}
+
+impl MarkedText {
+    /// At the existing checkout at the end of the step, use the same winner
+    /// and loser selection as on the latest text. Equal adjacent values can
+    /// still have different original writers.
+    pub(crate) fn capture(&mut self, doc: &LoroDoc, step: &StepOps) {
+        let Some(idx) = doc.arena.id_to_idx(&self.cid) else {
+            return;
+        };
+        doc.state.lock().with_state_mut(idx, |state| {
+            let Some(text) = state.as_richtext_state_mut() else {
+                return;
+            };
+            if !text.has_styles() {
+                return;
+            }
+            let text = text.inner_mut();
+            let Some(plan) =
+                text.undo_style_overrides(|op| step.contains(op.idlp()), |_| true, &[], true)
+            else {
+                return;
+            };
+            for mark in plan.marks {
+                let key = StyleKey::Key(mark.key.clone());
+                let entries = self.originals.entry(mark.key.clone()).or_default();
+                for (range, _, styles) in text_runs(text, mark.start..mark.end) {
+                    let written = &styles.get(&key).expect("step winner").winner().value;
+                    if let Some(last) = entries.last_mut() {
+                        if last.restore.end == range.start
+                            && &last.written == written
+                            && last.restore.restored == mark.restored
+                        {
+                            last.restore.end = range.end;
+                            continue;
+                        }
+                    }
+                    entries.push(OriginalStyle {
+                        written: written.clone(),
+                        restore: StyleMark {
+                            start: range.start,
+                            end: range.end,
+                            ..mark.clone()
+                        },
+                    });
+                }
+            }
+        });
+    }
+
+    pub(crate) fn rebase(
+        &mut self,
+        doc: &LoroDoc,
+        later: &DiffBatch,
+        view: &super::remap::ContainerView,
+    ) {
+        if self.originals.is_empty() {
+            return;
+        }
+        let target = resolve_remap(&view.map, &self.cid);
+        let Some(Diff::Text(changes)) =
+            later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
+        else {
+            return;
+        };
+        // Only positions retained across the later edits can be copies.
+        // In particular, the same peer may have typed with undo paused.
+        let (mut old, mut now) = (0, 0);
+        for change in changes.iter() {
+            match change {
+                DeltaItem::Retain { len, .. } => {
+                    self.retained.push((now..now + len, old));
+                    old += len;
+                    now += len;
+                }
+                DeltaItem::Replace { value, delete, .. } => {
+                    old += delete;
+                    now += value.rle_len();
+                }
+            }
+        }
+        self.retained.push((now..usize::MAX, old));
+    }
+
+    /// Local runs with new ids at positions that existed at the end of
+    /// the step. Return the current range and its original start.
+    fn copies<'a>(
+        &'a self,
+        text: &'a RichtextState,
+        span: IdSpan,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, usize, &'a Styles)> {
+        let retained = if self.retained.is_empty() {
+            &[(0..usize::MAX, 0)][..]
+        } else {
+            &self.retained
+        };
+        text_runs(text, range)
+            .filter(move |(_, id, _)| id.peer == span.peer && id.counter >= span.counter.end)
+            .flat_map(move |(r, _, styles)| {
+                let first = retained.partition_point(|(now, _)| now.end <= r.start);
+                retained[first..]
+                    .iter()
+                    .take_while(move |(now, _)| now.start < r.end)
+                    .map(move |(now, old)| {
+                        let start = r.start.max(now.start);
+                        (start..r.end.min(now.end), old + (start - now.start), styles)
+                    })
+            })
+    }
+}
+
+/// Intersect the original decisions for a key with a retained run, in
+/// current coordinates. Adjacent equal values may have different writers.
+fn originals_in(
+    original: &[OriginalStyle],
+    r: Range<usize>,
+    old: usize,
+) -> impl Iterator<Item = (&LoroValue, StyleMark)> {
+    let first = original.partition_point(|s| s.restore.end <= old);
+    let end = old + r.len();
+    original[first..]
+        .iter()
+        .take_while(move |s| s.restore.start < end)
+        .map(move |s| {
+            let m = &s.restore;
+            (
+                &s.written,
+                StyleMark {
+                    start: r.start + m.start.saturating_sub(old),
+                    end: r.start + (m.end.min(end) - old),
+                    ..m.clone()
+                },
+            )
+        })
+}
+
+/// Text runs in event coordinates, ignoring zero-width style anchors.
+/// A text chunk cannot straddle the step's style ops in id order.
+fn text_runs(
+    text: &RichtextState,
+    range: Range<usize>,
+) -> impl Iterator<Item = (Range<usize>, ID, &Styles)> {
+    let mut pos = range.start;
+    let from = text.event_index_to_index(range.start, PosType::Entity);
+    let to = text.event_index_to_index(range.end, PosType::Entity);
+    (from < to)
+        .then(|| text.iter_range(from..to))
+        .into_iter()
+        .flatten()
+        .filter_map(move |run| {
+            let RichtextStateChunk::Text(chunk) = run.chunk else {
+                return None;
+            };
+            let start = pos;
+            pos += run.event_len;
+            Some((start..pos, chunk.id(), run.styles))
+        })
+}
+
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
 /// applied to the latest state. Texts looked at: those the step's style ops
 /// mark, and those whose diff writes a style. On each, after
@@ -115,29 +288,30 @@ impl DeferredStyles {
 ///   re-inserted, which the step's ops do not cover) the diff's write stands,
 ///   unless it repeats the value in effect.
 ///
+/// On re-inserted text, `restore_reinserted_styles` also checks the original
+/// range and writer. The copy can be inside different style anchors.
+///
 /// The texts the step's style ops mark matter even when `diff` has nothing
 /// there: a collaborator may have deleted everything the step marked except
 /// text they typed inside it. A step served by a recorded inverse has no style
 /// ops (marks are never recorded, `txn.rs` `local_op_inverse_diff`);
-/// `has_style_ops = false` skips reading its history.
+/// its list of marked texts is empty.
 pub(crate) fn restyle_text_diffs(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
     span: IdSpan,
-    has_style_ops: bool,
+    marked: &[MarkedText],
     rule: &Ownership,
     view: &mut super::remap::ContainerView,
 ) -> StyleWrites {
     let mut writes = StyleWrites::default();
     // Per text: the event ranges the diff writes styles on (the rule's
     // "another peer wins" check), and whether any style op of the step marks it.
-    let mut texts: Vec<(ContainerID, Vec<Range<usize>>, bool)> = Vec::new();
+    let mut texts = Vec::with_capacity(marked.len());
     let mut index: FxHashMap<ContainerID, usize> = FxHashMap::default();
-    if has_style_ops {
-        for cid in marked_texts(doc, span) {
-            index.insert(cid.clone(), texts.len());
-            texts.push((cid, Vec::new(), true));
-        }
+    for text in marked {
+        index.insert(text.cid.clone(), texts.len());
+        texts.push((text.cid.clone(), Vec::new(), Some(text)));
     }
     for cid in diff.order.iter() {
         let Some(Diff::Text(t)) = diff.cid_to_events.get(cid) else {
@@ -149,7 +323,7 @@ pub(crate) fn restyle_text_diffs(
         }
         match index.get(cid) {
             Some(&i) => texts[i].1 = styled,
-            None => texts.push((cid.clone(), styled, false)),
+            None => texts.push((cid.clone(), styled, None)),
         }
     }
     if texts.is_empty() {
@@ -157,7 +331,9 @@ pub(crate) fn restyle_text_diffs(
     }
     let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
-    for (cid, styled, has_step_ops) in texts {
+    for (cid, styled, history) in texts {
+        let has_step_ops = history.is_some();
+        let history = history.filter(|h| !h.originals.is_empty());
         // The step's style ops may mark a text its diff does not name.
         view.cover(&mut doc.state.lock(), &cid);
         let target = resolve_remap(&view.map, &cid);
@@ -174,15 +350,20 @@ pub(crate) fn restyle_text_diffs(
                 state.as_richtext_state_mut().and_then(|text| {
                     // A style lookup during plain-text undo must not expand
                     // all pages into individual rich-text chunks.
-                    if !text.has_styles() {
+                    if !text.has_styles() && history.is_none() {
                         return None;
                     }
-                    text.inner_mut().undo_style_overrides(
-                        in_step,
-                        may_revert,
-                        &styled,
-                        has_step_ops,
-                    )
+                    let text = text.inner_mut();
+                    let plan =
+                        text.undo_style_overrides(in_step, may_revert, &styled, has_step_ops);
+                    let (Some(history), Some(Diff::Text(t))) =
+                        (history, diff.cid_to_events.get_mut(&cid))
+                    else {
+                        return plan;
+                    };
+                    let mut plan = plan.unwrap_or_default();
+                    restore_reinserted_styles(text, &mut plan, history, span, rule, t);
+                    Some(plan)
                 })
             });
             (recovery, overrides)
@@ -220,8 +401,8 @@ fn apply_marks(text: &TextHandler, txn: &mut Transaction, marks: Vec<StyleMark>)
 }
 
 /// The texts the style ops in `span` mark, in first-seen order.
-fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
-    let mut texts: Vec<ContainerID> = Vec::new();
+pub(crate) fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<MarkedText> {
+    let mut texts = Vec::new();
     let mut seen: loro_common::FxHashSet<ContainerIdx> = Default::default();
     let oplog = doc.oplog.lock();
     for op in oplog.iter_ops(span) {
@@ -233,33 +414,127 @@ fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
         }
         if seen.insert(op.container()) {
             if let Some(cid) = doc.arena.get_container_id(op.container()) {
-                texts.push(cid);
+                texts.push(MarkedText {
+                    cid,
+                    originals: Default::default(),
+                    retained: Vec::new(),
+                });
             }
         }
     }
     texts
 }
 
-/// The event ranges (in the text before the step) whose retains in `diff`
-/// write a style.
+/// The style writes in the text before the step, in event positions.
+fn styled_retains(diff: &TextDiff) -> impl Iterator<Item = (Range<usize>, &TextMeta)> {
+    let mut pos = 0;
+    diff.iter().filter_map(move |item| match item {
+        DeltaItem::Retain { len, attr } => {
+            let start = pos;
+            pos += len;
+            (!attr.0.is_empty()).then_some((start..pos, attr))
+        }
+        DeltaItem::Replace { delete, .. } => {
+            pos += delete;
+            None
+        }
+    })
+}
+
 fn styled_ranges(diff: &TextDiff) -> Vec<Range<usize>> {
     let mut ans: Vec<Range<usize>> = Vec::new();
-    let mut pos = 0;
-    for item in diff.iter() {
-        match item {
-            DeltaItem::Retain { len, attr } => {
-                if !attr.0.is_empty() {
-                    match ans.last_mut() {
-                        Some(last) if last.end == pos => last.end = pos + len,
-                        _ => ans.push(pos..pos + len),
-                    }
-                }
-                pos += len;
-            }
-            DeltaItem::Replace { delete, .. } => pos += delete,
+    for (range, _) in styled_retains(diff) {
+        match ans.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => ans.push(range),
         }
     }
     ans
+}
+
+/// A copy can land inside the step's anchors but outside those which used
+/// to determine its value. On a copied character use its original restore,
+/// unless the current anchors bring back a collaborator's style.
+fn restore_reinserted_styles(
+    text: &RichtextState,
+    plan: &mut UndoStyleOverrides,
+    history: &MarkedText,
+    span: IdSpan,
+    rule: &Ownership,
+    diff: &mut TextDiff,
+) {
+    let mut keep = Vec::new();
+    let mut extra = Vec::new();
+
+    // The current anchors of a step can now also cover copies the step
+    // never marked. Replace its decisions on copies only, even outside
+    // styled retains. A collaborator's covering op still takes precedence.
+    for m in &mut plan.marks {
+        let Some(original) = history.originals.get(&m.key) else {
+            continue;
+        };
+        if m.restored.is_some_and(|id| !rule.owns_value(id)) {
+            continue;
+        }
+        for (r, old, _) in history.copies(text, span, m.start..m.end) {
+            let mut sources = originals_in(original, r.clone(), old).peekable();
+            if sources.peek().is_some_and(|(_, s)| {
+                s.start == r.start && s.end == r.end && s.restored == m.restored
+            }) {
+                continue;
+            }
+            if m.start < r.start {
+                extra.push(StyleMark {
+                    end: r.start,
+                    ..m.clone()
+                });
+            }
+            extra.extend(sources.map(|(_, m)| m));
+            m.start = r.end;
+        }
+    }
+    plan.marks.retain(|m| m.start < m.end);
+
+    // Outside the step's anchors, the positional diff reaches the copy.
+    // Restore only where the value written by the step is still in effect.
+    for (range, attr) in styled_retains(diff) {
+        for (r, old, styles) in history.copies(text, span, range) {
+            let mut keys = KeptKeys::new();
+            for (k, value) in &attr.0 {
+                let key = InternalString::from(k.as_str());
+                let Some(original) = history.originals.get(&key) else {
+                    continue;
+                };
+                let winner = styles.get(&StyleKey::Key(key.clone())).map(|s| s.winner());
+                if winner
+                    .is_some_and(|s| rule.step.contains(s.idlp()) || !rule.owns_value(s.idlp()))
+                {
+                    continue;
+                }
+                let current = winner.map_or(&LoroValue::Null, |s| &s.value);
+                keys.push((key, None));
+                if value != current {
+                    for (written, mark) in originals_in(original, r.clone(), old) {
+                        if written == current && &mark.value == value {
+                            extra.push(mark);
+                        }
+                    }
+                }
+            }
+            if !keys.is_empty() {
+                keep.push((r, keys));
+            }
+        }
+    }
+    if !keep.is_empty() {
+        *diff = without_kept_keys(diff, &keep);
+    }
+    if !extra.is_empty() {
+        plan.marks.extend(extra);
+        loro_common::compact_sort::sort_by(&mut plan.marks, |a, b| {
+            (a.start, &a.key).cmp(&(b.start, &b.key))
+        });
+    }
 }
 
 /// `diff` with the keys of `keep` removed from its retains (those with a value
