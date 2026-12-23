@@ -49,6 +49,55 @@ fn no_pending_updates_with_empty_or_applied_history() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn pending_child_is_visible_only_after_its_dependencies_arrive() -> anyhow::Result<()> {
+    use loro::{ContainerTrait, LoroMap, LoroText};
+
+    let src = peer(4);
+    src.get_map("work").insert("title", "next")?;
+    let dep = src.export(ExportMode::all_updates())?;
+    let base = src.oplog_vv();
+    let task = src
+        .get_map("work")
+        .insert_container("task", LoroMap::new())?;
+    let creation = src.export(ExportMode::updates(&base))?;
+    let middle = src.oplog_vv();
+    let body = task.insert_container("body", LoroText::new())?;
+    body.insert(0, "draft")?;
+    src.commit();
+
+    for json_first in [true, false] {
+        let doc = LoroDoc::new();
+        let first = if json_first {
+            doc.import_json_updates(src.export_json_updates(&base, &middle)?)?
+        } else {
+            doc.import(&creation)?
+        };
+        assert!(first.pending.is_some());
+        let second = if json_first {
+            doc.import(&src.export(ExportMode::updates(&middle))?)?
+        } else {
+            doc.import_json_updates(src.export_json_updates(&middle, &src.oplog_vv())?)?
+        };
+        assert!(second.pending.is_some());
+        for id in [task.id(), body.id()] {
+            assert!(!doc.has_container(&id));
+            assert!(doc.get_container(id).is_none());
+        }
+        let restored = restore_with_pending(&doc)?;
+        for target in [doc, restored] {
+            target.import(&dep)?;
+            assert_no_pending(&target)?;
+            assert_eq!(target.get_deep_value(), src.get_deep_value());
+            assert_eq!(
+                target.get_path_to_container(&body.id()),
+                src.get_path_to_container(&body.id())
+            );
+        }
+    }
+    Ok(())
+}
+
 fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
     let (base_snapshot, a, b) = text_ab_updates(base)?;
 

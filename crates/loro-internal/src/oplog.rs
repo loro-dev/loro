@@ -1008,7 +1008,7 @@ impl OpLog {
             }
         }
 
-        crate::parent::validate_parent_links_no_cycle(&self.arena, changes)?;
+        crate::parent::validate_parent_links_no_cycle(self, changes)?;
 
         // Any newly applied change can unlock pending changes whose ops are not
         // visible in `changes`, so include pending in the rollback decision.

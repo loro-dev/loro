@@ -11,6 +11,7 @@ use crate::{
     },
     id::Counter,
     op::{InnerContent, ListSlice, Op, RawOp, RawOpContent, ValueSlice},
+    VersionVector,
 };
 use append_only_bytes::BytesSlice;
 use loro_common::FxHashMap;
@@ -181,6 +182,7 @@ pub struct SharedArena {
 
 pub(crate) struct SharedArenaRollback {
     container_len: usize,
+    parent_len: usize,
     str: StrArenaCheckpoint,
 }
 
@@ -492,9 +494,14 @@ impl SharedArena {
     pub(crate) fn checkpoint_for_rollback(&self) -> SharedArenaRollback {
         let containers = self.inner.containers.read();
         let container_len = containers.container_idx_to_id.len();
+        let parent_len = containers.parents.len();
         drop(containers);
         let str = self.inner.str.lock().checkpoint();
-        SharedArenaRollback { container_len, str }
+        SharedArenaRollback {
+            container_len,
+            parent_len,
+            str,
+        }
     }
 
     /// Call it through the op log's change store (`ChangeStore::rollback_arena` and friends),
@@ -506,20 +513,31 @@ impl SharedArena {
     /// it, and a new container that reused it would inherit their state (loro-dev/loro#1164).
     /// What the failed import may have told the arena about those containers is dropped: the
     /// parent links of normal containers registered since the checkpoint, and links to them.
+    /// If history moved, `kept_vv` also excludes links created between old indices
+    /// when a pending change applied and was then rolled back.
     /// The resolvers find the links again from the kept history or the state. Roots keep their
     /// links, which their IDs determine. Text is truncated; only parsed changes refer to it. See `context/failed-import-arena-indices.md`.
-    pub(crate) fn rollback(&self, checkpoint: SharedArenaRollback) {
+    pub(crate) fn rollback(
+        &self,
+        checkpoint: SharedArenaRollback,
+        kept_vv: Option<&VersionVector>,
+    ) {
         {
             let mut guard = self.containers_write();
             let containers = &mut *guard;
             let container_len = checkpoint.container_len;
-            if containers.container_idx_to_id.len() > container_len {
+            if containers.container_idx_to_id.len() > container_len
+                || (kept_vv.is_some() && containers.parents.len() > checkpoint.parent_len)
+            {
                 let ids = &containers.container_idx_to_id;
                 containers.parents.retain(|child, parent| {
-                    let child_is_new = (child.to_index() as usize) >= container_len;
-                    let parent_is_new =
-                        parent.is_some_and(|p| (p.to_index() as usize) >= container_len);
-                    !((child_is_new || parent_is_new) && ids[child.to_index() as usize].is_normal())
+                    let index = child.to_index() as usize;
+                    let ContainerID::Normal { peer, counter, .. } = ids[index] else {
+                        return true;
+                    };
+                    index < container_len
+                        && parent.is_none_or(|p| (p.to_index() as usize) < container_len)
+                        && kept_vv.is_none_or(|vv| vv.includes_id(ID::new(peer, counter)))
                 });
                 // A cached depth may have been computed through a dropped link, also for the
                 // descendants of a container registered before the checkpoint. Roots and

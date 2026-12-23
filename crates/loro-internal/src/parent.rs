@@ -4,8 +4,7 @@
 //!
 //!
 
-use loro_common::{ContainerID, LoroError, LoroValue};
-use rustc_hash::FxHashMap;
+use loro_common::{ContainerID, FxHashMap, LoroError, LoroValue};
 use smallvec::SmallVec;
 
 use crate::{
@@ -36,18 +35,20 @@ pub(super) fn register_container_and_parent_link(arena: &SharedArena, change: &C
     }
 }
 
-/// Validate that the parent links introduced by `changes` do not form a cycle
-/// (either within `changes` themselves or together with already-registered
-/// parent links in `arena`).
+/// Check incoming, applied and pending links without publishing any of them.
+/// Only `insert_new_change_inner` links incoming children in the live arena.
 pub(super) fn validate_parent_links_no_cycle(
-    arena: &SharedArena,
+    oplog: &OpLog,
     changes: &[Change],
 ) -> Result<(), LoroError> {
+    let arena = &oplog.arena;
     let mut new_edges: FxHashMap<ContainerIdx, ContainerIdx> = FxHashMap::default();
     for change in changes {
         for op in change.ops.iter() {
             let parent = op.container;
             op.content.visit_created_children(&mut |c| {
+                // All op targets already have indices. An unregistered child
+                // cannot itself be a parent on a cycle.
                 if let Some(child) = arena.id_to_idx(c) {
                     new_edges.insert(child, parent);
                 }
@@ -81,10 +82,12 @@ pub(super) fn validate_parent_links_no_cycle(
                 _ => {
                     state.insert(cur, 1);
                     path.push(cur);
-                    let next = new_edges
-                        .get(&cur)
-                        .copied()
-                        .or_else(|| arena.get_registered_parent(cur).flatten());
+                    let next = new_edges.get(&cur).copied().or_else(|| {
+                        match arena.get_registered_parent(cur) {
+                            Some(parent) => parent,
+                            None => oplog.pending_changes.parent_of(&arena.idx_to_id(cur)?),
+                        }
+                    });
                     match next {
                         Some(p) => cur = p,
                         None => break,

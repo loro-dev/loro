@@ -2,4 +2,4 @@
 "loro-crdt": patch
 ---
 
-Reject malformed updates that introduce container parent-link cycles during import decoding and preflight instead of panicking in `SharedArena::depth_step` and poisoning the document lock (#1446).
+Importing an update that creates a cycle in container parent links now returns a decode error and leaves the document usable (#1446). Rejected updates preserve existing container paths. Children created by pending updates become accessible once their dependencies arrive.

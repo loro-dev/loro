@@ -65,8 +65,9 @@ impl ChangeStore {
     ) {
         let mut inner = self.inner.lock();
         inner.active_rollback = false;
+        let kept_vv = rollback.old_vv.clone();
         Self::rollback_changes_in(&self.arena, &mut inner, rollback);
-        self.rollback_arena_in(&mut inner, arena);
+        self.rollback_arena_in(&mut inner, arena, Some(&kept_vv));
     }
 
     /// [`Self::rollback_import`] without rolling the arena back: everything registered in it
@@ -139,10 +140,16 @@ impl ChangeStore {
     /// restored and before the arena is rolled back.
     pub(crate) fn rollback_arena(&self, arena: SharedArenaRollback) {
         let mut inner = self.inner.lock();
-        self.rollback_arena_in(&mut inner, arena);
+        // Decode and preflight have not added anything to history.
+        self.rollback_arena_in(&mut inner, arena, None);
     }
 
-    fn rollback_arena_in(&self, inner: &mut ChangeStoreInner, arena: SharedArenaRollback) {
+    fn rollback_arena_in(
+        &self,
+        inner: &mut ChangeStoreInner,
+        arena: SharedArenaRollback,
+        kept_vv: Option<&VersionVector>,
+    ) {
         inner.invalidate_scans();
         let mut dropped_body = false;
         for block in inner.mem_parsed_kv.values_mut() {
@@ -156,7 +163,7 @@ impl ChangeStore {
         {
             inner.body_verification = super::BodyVerificationState::Unverified;
         }
-        self.arena.rollback(arena);
+        self.arena.rollback(arena, kept_vv);
     }
 
     /// Rolls the arena back to `arena` after the op log replaced this store (a failed
@@ -165,7 +172,8 @@ impl ChangeStore {
     /// discarded history in the arena.
     pub(crate) fn retire(&self, arena: SharedArenaRollback) {
         let mut inner = self.inner.lock();
-        self.arena.rollback(arena);
+        // A failed snapshot bootstrap restores an empty applied history.
+        self.arena.rollback(arena, Some(&VersionVector::default()));
         inner.mem_parsed_kv.clear();
         inner.invalidate_scans();
         inner.active_rollback = false;

@@ -2,14 +2,16 @@ use std::{ops::Deref, sync::Arc};
 
 use crate::{
     change::Change,
+    container::{idx::ContainerIdx, list::list_op::InnerListOp},
     estimated_size::EstimatedSize,
+    op::InnerContent,
     oplog::AppDag,
     version::{ImVersionVector, VersionRange},
     OpLog, VersionVector,
 };
 use loro_common::{
-    Counter, CounterSpan, FxHashMap, HasCounterSpan, HasIdSpan, HashMapEntry, IdSpan,
-    LoroEncodeError, LoroError, LoroResult, MemoryLimitKind, OrderedMap, PeerID, ID,
+    ContainerID, Counter, CounterSpan, FxHashMap, HasCounterSpan, HasIdSpan, HashMapEntry, IdSpan,
+    LoroEncodeError, LoroError, LoroResult, LoroValue, MemoryLimitKind, OrderedMap, PeerID, ID,
 };
 use rle::{HasLength, Sliceable};
 
@@ -149,6 +151,28 @@ impl<C: Deref<Target = Change>> ClaimedSpans<C> {
 }
 
 impl PendingChanges {
+    /// A normal child's id identifies its creating atom. Look up just its
+    /// claimant so checking one incoming link never scans the pending pool.
+    pub(crate) fn parent_of(&self, child: &ContainerID) -> Option<ContainerIdx> {
+        let &ContainerID::Normal { peer, counter, .. } = child else {
+            return None;
+        };
+        let (_, _, change) = self
+            .claims_in(peer, counter, counter.checked_add(1)?)
+            .next()?;
+        let op = &change.ops[change.ops.search_atom_index(counter)];
+        // A merged list insertion can hold many children. Inspect only this atom.
+        if let InnerContent::List(InnerListOp::Insert { slice, .. }) = &op.content {
+            let value = slice.as_slice().get((counter - op.counter) as usize)?;
+            return matches!(value, LoroValue::Container(id) if id == child)
+                .then_some(op.container);
+        }
+        let mut creates_child = false;
+        op.content
+            .visit_created_children(&mut |id| creates_child |= id == child);
+        creates_child.then_some(op.container)
+    }
+
     /// Replay each id from its original claimant. Re-importing every parked
     /// overlap under Exact equality could reject duplicates previously accepted
     /// through JsonLossy equality, or choose a different claimant by hash order.
