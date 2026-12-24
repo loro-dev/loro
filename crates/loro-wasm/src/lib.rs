@@ -4049,7 +4049,9 @@ export function newVectorRegistry() {
         register(wrapper, id) {
             destroy ??= wrapper.__destroy_into_raw;
             define(wrapper, ownerKey, { value: wrapper, writable: true });
-            define(wrapper, '__destroy_into_raw', { value: destroyAsOwner });
+            // A proxy may wrap methods even on a sealed vector. Its get trap
+            // can return a different function only if the slot stays writable.
+            define(wrapper, '__destroy_into_raw', { value: destroyAsOwner, writable: true });
             ids.set(wrapper, id);
         },
         lookup(value) {

@@ -139,6 +139,32 @@ for (const [name, makeDoc, api, other] of [
       doc.free();
     });
 
+    it("releases a vector through a proxy that wraps method calls", () => {
+      const doc = makeDoc();
+      const original = Object.seal(doc.version());
+      const from = new Proxy(original, {
+        get(target, key, receiver) {
+          const value = Reflect.get(target, key, receiver);
+          return typeof value === "function"
+            ? (...args: unknown[]) => Reflect.apply(value, receiver, args)
+            : value;
+        },
+      });
+      doc.getText("text").insert(0, "abc");
+      expect(doc.export({ mode: "update", from })).toEqual(
+        doc.export({ mode: "update" }),
+      );
+      expect(doc.exportJsonUpdates(from).changes).toHaveLength(1);
+      from.free();
+      expect(() => doc.exportJsonUpdates(original)).toThrow(
+        /live VersionVector/,
+      );
+      expect(() => doc.export({ mode: "update", from })).toThrow(
+        /live VersionVector/,
+      );
+      doc.free();
+    });
+
     it("keeps the subclass prototype on the registered wrapper", () => {
       const Base: typeof bundler.VersionVector = VersionVector;
       class Bookmark extends Base {
