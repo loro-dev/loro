@@ -969,10 +969,10 @@ pub(crate) fn export_multi_head_shallow_snapshot_for_test(
     force_overlay: Option<bool>,
 ) -> Result<(Vec<u8>, Frontiers), LoroEncodeError> {
     doc.with_barrier(|| {
-        super::check_target_version_reachable(doc, start_from)?;
+        let start_from = super::resolve_target_version(doc, start_from)?;
         let oplog = doc.oplog().lock();
         let start_from =
-            calc_multi_head_shallow_doc_start_for_test(&oplog, start_from, oplog.frontiers())?;
+            calc_multi_head_shallow_doc_start_for_test(&oplog, &start_from, oplog.frontiers())?;
         let (start_from, root_vv, start_vv) =
             resolve_shallow_start_vvs(&oplog, start_from, "multi_head_shallow_test")?;
         let latest_frontiers = oplog.frontiers().clone();
@@ -1008,7 +1008,7 @@ pub(crate) fn export_multi_head_state_only_snapshot_for_test(
     target_frontiers: &Frontiers,
 ) -> Result<(Vec<u8>, Frontiers), LoroEncodeError> {
     doc.with_barrier(|| {
-        super::check_target_version_reachable(doc, target_frontiers)?;
+        let target_frontiers = &super::resolve_target_version(doc, target_frontiers)?;
         let oplog = doc.oplog().lock();
         let start_from =
             calc_multi_head_shallow_doc_start_for_test(&oplog, target_frontiers, target_frontiers)?;
@@ -1088,13 +1088,14 @@ fn prepare_snapshot_container_state(
     Ok(state_kv)
 }
 
-pub(crate) fn encode_snapshot_at_inner(
+pub(super) fn encode_snapshot_at_inner(
     doc: &LoroDoc,
     frontiers: &Frontiers,
 ) -> Result<Snapshot, LoroEncodeError> {
     let is_attached = !doc.is_detached();
     let version_before_start = doc.state_frontiers().clone();
-    doc._checkout_without_emitting(frontiers, true, false)
+    // The caller already resolved the same minimal frontier for history and state.
+    doc._checkout_without_emitting(frontiers, false, false)
         .map_err(LoroEncodeError::from)?;
     let result = (|| -> Result<Snapshot, LoroEncodeError> {
         let oplog = doc.oplog().lock();
