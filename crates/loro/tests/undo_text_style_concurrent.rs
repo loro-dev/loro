@@ -961,3 +961,58 @@ fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
         assert_eq!(delta(&a), before);
     }
 }
+
+/// A checkout reports p alongside q. Only the group that also changed
+/// p on b may undo the later local color there.
+#[test]
+fn undo_keeps_a_skipped_style_outside_the_range_it_changed() {
+    for grouped in [false, true] {
+        for paused in [false, true] {
+            let doc = pq_doc(1);
+            let text = doc.get_text("text");
+            text.insert(0, "ab").unwrap();
+            text.mark(0..2, "p", "green").unwrap();
+            doc.commit();
+            let mut undo = undo_mgr(&doc);
+            undo.add_exclude_origin_prefix("sys");
+            if grouped {
+                undo.group_start().unwrap();
+                text.mark(1..2, "p", "red").unwrap();
+                doc.commit();
+            }
+            text.mark(0..2, "q", true).unwrap();
+            doc.commit();
+            if grouped {
+                undo.group_end();
+            }
+            if paused {
+                undo.pause();
+            }
+            text.mark(0..2, "p", "blue").unwrap();
+            if !paused {
+                doc.set_next_commit_origin("sys:paint");
+            }
+            doc.commit();
+            if paused {
+                undo.resume();
+            }
+
+            let blue = delta(&doc);
+            if grouped {
+                text.delete(0, 1).unwrap();
+                doc.commit();
+                assert!(undo.undo().unwrap());
+                assert_eq!(delta(&doc), blue);
+            }
+            let expected = if grouped {
+                json!([
+                    {"insert":"a","attributes":{"p":"blue"}},
+                    {"insert":"b","attributes":{"p":"green"}}
+                ])
+            } else {
+                json!([{"insert":"ab","attributes":{"p":"blue"}}])
+            };
+            check_two_cycles(&doc, undo, &[expected, blue]);
+        }
+    }
+}

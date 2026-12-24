@@ -24,8 +24,10 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
    while the text is reachable and drops the diff's write of that key. Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.
-3. For other writes by this peer, keep the diff's write when it changes the
-   value. Skip a repeated value so the new mark cannot extend the range.
+3. A checkout can report other keys alongside the one the step changed.
+   Leave later marks alone outside the ranges the step wrote for that key.
+   Within those ranges, keep the diff's write when it changes the value.
+   Skip a repeated value so the new mark cannot extend the range.
    On characters re-inserted by an undo, check which style the step originally
    changed and who wrote the previous value (see below).
 
@@ -121,11 +123,20 @@ new `b` inside the unmark and outside the original `p`. Looking only at
 the current anchors would restore `p` on `a` alone.
 
 When an older step might touch copies (`UndoTables::last_text_copy` or an
-existing container remap), `MarkedText::capture` uses the checkout already
+existing container remap) or its row tracks skipped local marks on the text,
+`MarkedText::capture` uses the checkout already
 made at the end of the step's last run. For each key the step won, it keeps
 the written value, the prior value and its writer. `MarkedText::rebase` indexes
 the positions retained through the same later edits as the inverse. Later
 insertions, including typing while the manager was paused, are excluded.
+
+If a later edit marks a retained range, `keep_later_marks` identifies the
+parts where the step did not touch that key. `rebase` drops the inverse
+writes there. For example,
+undoing `q` on `ab` must leave a later skipped blue `p` alone. If the
+same group also changed `p` on `b`, only `b` gets its earlier color back.
+Check coverage at the end of the step, then filter at the rebased offsets.
+With no copies to inspect, discard these decisions before the chunk walk.
 
 `restore_reinserted_styles` checks local characters created after the step.
 Where the step's value still applies, it restores the original writer on
@@ -177,8 +188,8 @@ the same changes again. See
 On catch-up, `diff_events_at_target` captures those flags at
 the end of each missed stretch, before checkout returns to the live state.
 The same offset may now refer to a different letter. All stretches are
-read successfully before the manager updates any row. No extra checkout
-is needed.
+read successfully before the manager updates any row. Ordinary imports
+read the current winners under the state lock without a checkout.
 
 `MarkedText::rebase` carries the flags on retained ranges. A skipped
 local mark on a re-inserted character follows the same positional inverse

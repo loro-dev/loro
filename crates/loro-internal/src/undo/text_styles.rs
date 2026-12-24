@@ -99,8 +99,8 @@ impl DeferredStyles {
     }
 }
 
-/// A text the step marked. Only a step that may encounter re-inserted
-/// characters needs its original per-character decisions.
+/// A text the step marked. Copies and later skipped marks can require
+/// the step's original per-key decisions.
 pub(crate) struct MarkedText {
     cid: ContainerID,
     originals: FxHashMap<InternalString, Vec<OriginalStyle>>,
@@ -169,11 +169,53 @@ impl MarkedText {
         });
     }
 
+    pub(crate) fn has_skipped_marks(&self, later: Option<&DiffBatch>) -> bool {
+        later.is_some_and(|later| {
+            later.tracks_local_marks && later.cid_to_events.get(&self.cid).is_some_and(has_mark)
+        })
+    }
+
+    /// A checkout can report every style on a run. Keep a later mark
+    /// wherever this step did not write that key. A group can mark
+    /// different ranges for each key, so split at the next boundary.
+    fn keep_later_marks(
+        &self,
+        attr: &TextMeta,
+        old: Range<usize>,
+        now: usize,
+        keep: &mut Vec<(Range<usize>, KeptKeys)>,
+    ) {
+        let mut pos = old.start;
+        while pos < old.end {
+            let mut end = old.end;
+            let mut keys = KeptKeys::new();
+            for name in attr.0.keys() {
+                let key = InternalString::from(name.as_str());
+                if let Some(mark) = self.originals.get(&key).and_then(|entries| {
+                    entries.get(entries.partition_point(|s| s.restore.end <= pos))
+                }) {
+                    if mark.restore.start <= pos {
+                        end = end.min(mark.restore.end);
+                        continue;
+                    }
+                    end = end.min(mark.restore.start);
+                }
+                keys.push((key, None));
+            }
+            if !keys.is_empty() {
+                keep.push((now + (pos - old.start)..now + (end - old.start), keys));
+            }
+            pos = end;
+        }
+    }
+
     pub(crate) fn rebase(
         &mut self,
         doc: &LoroDoc,
         later: &DiffBatch,
         view: &super::remap::ContainerView,
+        inverse: &mut DiffBatch,
+        may_have_copies: bool,
     ) {
         if self.originals.is_empty() {
             return;
@@ -186,16 +228,22 @@ impl MarkedText {
         };
         // Only positions retained across the later edits can be copies.
         // In particular, the same peer may have typed with undo paused.
+        let mut keep = Vec::new();
         let (mut old, mut now) = (0, 0);
         for change in changes.iter() {
             match change {
                 DeltaItem::Retain { len, attr } => {
-                    self.retained.push(RetainedText {
-                        now: now..now + len,
-                        old,
-                        local: (later.tracks_local_marks && !attr.0.is_empty())
-                            .then(|| Box::new(attr.clone())),
-                    });
+                    if !attr.0.is_empty() {
+                        self.keep_later_marks(attr, old..old + len, now, &mut keep);
+                    }
+                    if may_have_copies {
+                        self.retained.push(RetainedText {
+                            now: now..now + len,
+                            old,
+                            local: (later.tracks_local_marks && !attr.0.is_empty())
+                                .then(|| Box::new(attr.clone())),
+                        });
+                    }
                     old += len;
                     now += len;
                 }
@@ -204,6 +252,17 @@ impl MarkedText {
                     now += value.rle_len();
                 }
             }
+        }
+        if !keep.is_empty() {
+            if let Some(Diff::Text(t)) = inverse.cid_to_events.get_mut(&self.cid) {
+                *t = without_kept_keys(t, &keep);
+            }
+        }
+        if !may_have_copies {
+            // The captured ranges were only needed for filtering. No
+            // character can have a fresh id, so skip the text chunk walk.
+            self.originals.clear();
+            return;
         }
         self.retained.push(RetainedText {
             now: now..usize::MAX,

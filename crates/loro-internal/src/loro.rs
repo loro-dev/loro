@@ -1961,14 +1961,16 @@ impl LoroDoc {
         } else {
             let mut checkout = UndoCheckout::new(self, &spans)?;
             let mut marked = crate::undo::text_styles::marked_texts(self, id_span);
+            let may_have_copies =
+                id_span.counter.end <= tables.last_text_copy || !stored_remap.is_empty();
             let mut view = ContainerView::new(stored_remap, id_span);
             let (mut diff, tail) = checkout.compose(
                 &latest_frontiers,
                 post_transform_base.is_none(),
                 &mut view,
                 || {
-                    if id_span.counter.end <= tables.last_text_copy || !stored_remap.is_empty() {
-                        for text in &mut marked {
+                    for text in &mut marked {
+                        if may_have_copies || text.has_skipped_marks(post_transform_base) {
                             text.capture(self, &step);
                         }
                     }
@@ -1979,7 +1981,7 @@ impl LoroDoc {
             let followed_copies = view.rebase(self, &mut diff, later, crate::undo::StepMode::Full);
             if let Some(later) = later {
                 for text in &mut marked {
-                    text.rebase(self, later, &view);
+                    text.rebase(self, later, &view, &mut diff, may_have_copies);
                 }
             }
             movable_list::cover_remaps(self, &mut view, &checkout.lists, &checkout.revivals);
