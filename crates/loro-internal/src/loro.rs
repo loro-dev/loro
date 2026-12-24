@@ -1942,7 +1942,7 @@ impl LoroDoc {
             revived_lists,
             all_scopes,
             tree_placed_by,
-            recorded_used,
+            marked_texts,
         ) = if let Some(prepared) = prepared {
             let tree_placed_by = prepared.sealed.tree.placements();
             #[cfg(test)]
@@ -1956,20 +1956,34 @@ impl LoroDoc {
                 Default::default(),
                 prepared.all_scopes,
                 tree_placed_by,
-                true,
+                Vec::new(),
             )
         } else {
             let mut checkout = UndoCheckout::new(self, &spans)?;
+            let mut marked = crate::undo::text_styles::marked_texts(self, id_span);
+            let may_have_copies =
+                id_span.counter.end <= tables.last_text_copy || !stored_remap.is_empty();
             let mut view = ContainerView::new(stored_remap, id_span);
-            let (mut diff, tail) =
-                checkout.compose(&latest_frontiers, post_transform_base.is_none(), &mut view)?;
+            let (mut diff, tail) = checkout.compose(
+                &latest_frontiers,
+                post_transform_base.is_none(),
+                &mut view,
+                || {
+                    for text in &mut marked {
+                        if may_have_copies || text.has_skipped_marks(post_transform_base) {
+                            text.capture(self, &step);
+                        }
+                    }
+                },
+            )?;
             let last_event_a = Some(diff.clone());
-            let followed_copies = view.rebase(
-                self,
-                &mut diff,
-                post_transform_base.or(tail.as_ref()),
-                crate::undo::StepMode::Full,
-            );
+            let later = post_transform_base.or(tail.as_ref());
+            let followed_copies = view.rebase(self, &mut diff, later, crate::undo::StepMode::Full);
+            if let Some(later) = later {
+                for text in &mut marked {
+                    text.rebase(self, later, &view, &mut diff, may_have_copies);
+                }
+            }
             movable_list::cover_remaps(self, &mut view, &checkout.lists, &checkout.revivals);
             (
                 diff,
@@ -1980,7 +1994,7 @@ impl LoroDoc {
                 checkout.revivals,
                 checkout.all_scopes,
                 checkout.placed_at_deps,
-                false,
+                marked,
             )
         };
         crate::undo::movable_list::complete_anchors(
@@ -2002,7 +2016,7 @@ impl LoroDoc {
                     rule,
                     span: id_span,
                     deps: &spans[0].1,
-                    has_style_ops: !recorded_used,
+                    marked_texts: &marked_texts,
                     tree_placed_by: &tree_placed_by,
                 },
                 &mut diff,
@@ -2319,6 +2333,17 @@ impl LoroDoc {
         b: &Frontiers,
         recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
+        self.diff_events_at_target(a, b, recording, |_| {})
+    }
+
+    /// Read metadata tied to positions at `b` before returning to the live state.
+    pub(crate) fn diff_events_at_target(
+        &self,
+        a: &Frontiers,
+        b: &Frontiers,
+        recording: Recording,
+        at_target: impl FnOnce(&mut [DocDiff]),
+    ) -> LoroResult<Vec<DocDiff>> {
         // Check whether a and b are valid before checkout so this returns a normal error
         // instead of panicking on shallow docs.
         validate_frontiers_in_retained_history(&self.oplog.lock(), &[a, b], true)?;
@@ -2332,7 +2357,10 @@ impl LoroDoc {
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
-        let result = self.checkout_diff_events(a, b, true, recording);
+        let mut result = self.checkout_diff_events(a, b, true, recording);
+        if let Ok(events) = &mut result {
+            at_target(events);
+        }
 
         // Always restore state regardless of whether diff calculation succeeded
         self._checkout_without_emitting(&old_frontiers, false, false)
@@ -8463,6 +8491,7 @@ impl<'a> UndoCheckout<'a> {
         latest: &Frontiers,
         include_tail: bool,
         view: &mut ContainerView,
+        mut at_step_end: impl FnMut(),
     ) -> LoroResult<(DiffBatch, Option<DiffBatch>)> {
         let mut pending = Vec::new();
         let (mut inverse, tail) = self.doc.with_undo_history(latest, || {
@@ -8470,7 +8499,12 @@ impl<'a> UndoCheckout<'a> {
             let mut tail = None;
             for (i, (span, _)) in self.spans.iter().enumerate() {
                 let _scope = debug_span!("Undo", ?i, ?span).entered();
-                let events = self.inverse(i, || {})?;
+                let last = i + 1 == self.spans.len();
+                let events = self.inverse(i, || {
+                    if last {
+                        at_step_end();
+                    }
+                })?;
                 let from = Frontiers::from_id(span.id_last());
                 let next = self.spans.get(i + 1).map(|(_, deps)| deps);
                 let to = next.or(include_tail.then_some(latest));

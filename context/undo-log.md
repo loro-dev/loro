@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-12-18.
+Verified against code 2026-12-24.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -519,6 +519,14 @@ those two versions, but the state was never there in that move. The stretch
 from `XPab` to now holds B's deletion and has to be read; skipping it made the
 undo delete `P`
 (`undo_catches_up_when_the_state_returns_to_content_it_had_before`).
+
+**Where a local commit ends.** The state version passed to
+`DocState::commit_txn` is the commit's last op. `UndoManager` selects that
+peer's head from `DocDiff::to`. A detached editor may have other heads in
+the log that its state has not seen. A queued event may arrive after a
+subscriber has already checked out a preview. Taking that preview as the
+commit version would make catch-up count the intervening import twice.
+See `queued_local_commit_keeps_its_version_across_a_preview`.
 
 **Where an event starts.** A stretch that was missed before an event has to
 be noted when the event arrives, so the manager compares its version with the

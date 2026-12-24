@@ -126,7 +126,7 @@ pub struct DiffEvent<'a> {
 }
 
 impl DocDiff {
-    pub(crate) fn changes_for_undo(&self) -> impl Iterator<Item = &ContainerDiff> {
+    pub(crate) fn changes_for_undo(&self) -> impl Iterator<Item = &ContainerDiff> + Clone {
         self.diff.iter().chain(&self.hidden_changes)
     }
 }
