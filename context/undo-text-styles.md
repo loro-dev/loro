@@ -136,6 +136,41 @@ unrelated `q` step has no such claim on `p`. The anchors of a redone mark
 may also absorb a copy the redo never touched. In that case the copied
 portion is excluded from the mark even if the diff ends before it.
 
+A later local mark made while recording is paused or with an excluded
+origin is still a local write (rule 3). Mark `ab` red, delete and restore
+`b`, then mark both blue with an excluded origin. Undoing red clears both
+letters. Treating every different color on a copy as a remote edit left
+`b` blue. Looking up only the blue op's id also fails if a later deletion
+undo has re-inserted that letter and its color with fresh ids.
+
+`DiffBatch::record_changes` already composes these edits with imports on
+the undo and redo stacks. On the first skipped local mark in a row,
+`track_local_marks` switches retained text attributes to per-key ownership
+flags. It clears any previous imported attributes, including those in
+prefixes for hidden children. New rows above it use the same representation,
+so an overwrite in a later row survives folding back into the earlier one.
+These flags stay inside the stack. They follow the existing row's lifetime,
+memory budget and rollback handling. Public event payloads are unchanged.
+
+A local `EventHint::Mark` names precisely the written key, including a
+clear. An import can repeat unrelated keys. For each marked run,
+`stack_marks` checks the winning op at the event's target version. A
+collaborator's winner clears the local flag even if their edit has the
+same color. A local winner on an unrelated key leaves the flag alone.
+For example, if B changes A's skipped blue to yellow and back to blue in
+a single update, a later undo must still leave B's blue on that character.
+
+On detached catch-up, `diff_events_at_target` captures those flags at
+the end of each missed stretch, before checkout returns to the live state.
+The same offset may now refer to a different letter. All stretches are
+read successfully before the manager updates any row. No extra checkout
+is needed.
+
+`MarkedText::rebase` carries the flags on retained ranges. A skipped
+local mark on a re-inserted character follows the same positional inverse
+as on the original. A collaborator's current winning op still takes
+precedence (rule 1).
+
 ## Why not the positional transform
 
 The step's inverse is transformed against the composed remote diff
@@ -150,9 +185,10 @@ question:
   from the undone style or from the inserting peer's own style is only known
   from the ops.
 
-`DeltaRope::transform` (`crates/delta`) still ignores retain attributes
-(`FIXME: transform the attributes`). Undo does not rely on it; changing it is a
-separate, public `loro-delta` change.
+`DeltaRope::transform` (`crates/delta`) preserves each side's own retained
+attributes as it shifts positions. The undo stack uses this to carry skipped
+local writes. Deciding conflicts between the attributes on the two sides
+remains the responsibility of the ownership checks.
 
 ## Limits
 
@@ -176,12 +212,26 @@ tree query per decided range. The full walk (O(style ranges)) only runs when
 a step op lies outside the windows. A step served by a recorded inverse
 (typing) skips all of it.
 
-For potential copies, the existing checkout also visits the text runs of
-the step's winning ranges. The latest state is checked over styled retains
-and planned marks. `MarkedText::copies` and `originals_in` each locate the
-first overlapping range by binary search and walk just the overlaps. The
-manager keeps one counter between calls and releases the captured ranges
-after the step.
+For potential copies, the existing checkout reads winning style runs
+(`RichtextState::visit_style_runs`) without visiting every text chunk.
+The latest state drops keys already decided by ownership before checking
+for copies in the remaining retains. A planned mark with unchanged
+positions and a single matching original restore also skips the chunk walk.
+`MarkedText::copies` and `originals_in` each locate the first overlapping
+range by binary search and walk just the overlaps. The manager releases
+the captured ranges after the step.
+
+Measured 2026-12-24 on one shared machine in release mode. Prepend
+ten-character blocks, mark the whole text, delete the middle character
+and undo the deletion. Time only the undo of the mark. Redo both edits
+and repeat. Each result is the median of 42 timings across six runs,
+discarding the first cycle of each run and alternating the build order.
+
+| Blocks | main `b56acd9b` | `d66f397f` | Updated |
+| --- | ---: | ---: | ---: |
+| 2,000 | 0.30 ms | 0.39 ms | 0.28 ms |
+| 20,000 | 2.78 ms | 3.72 ms | 2.75 ms |
+| 100,000 | 13.72 ms | 18.69 ms | 12.94 ms |
 
 Measured 2026-11-30 (release, one undo+redo pair of a 1000-char mark with a
 concurrent remote insert, averaged over 40 steps, four runs, same binary with

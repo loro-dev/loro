@@ -2331,6 +2331,17 @@ impl LoroDoc {
         b: &Frontiers,
         recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
+        self.diff_events_at_target(a, b, recording, |_| {})
+    }
+
+    /// Read metadata tied to positions at `b` before returning to the live state.
+    pub(crate) fn diff_events_at_target(
+        &self,
+        a: &Frontiers,
+        b: &Frontiers,
+        recording: Recording,
+        at_target: impl FnOnce(&mut [DocDiff]),
+    ) -> LoroResult<Vec<DocDiff>> {
         // Check whether a and b are valid before checkout so this returns a normal error
         // instead of panicking on shallow docs.
         validate_frontiers_in_retained_history(&self.oplog.lock(), &[a, b], true)?;
@@ -2344,7 +2355,10 @@ impl LoroDoc {
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
-        let result = self.checkout_diff_events(a, b, true, recording);
+        let mut result = self.checkout_diff_events(a, b, true, recording);
+        if let Ok(events) = &mut result {
+            at_target(events);
+        }
 
         // Always restore state regardless of whether diff calculation succeeded
         self._checkout_without_emitting(&old_frontiers, false, false)

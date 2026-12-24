@@ -784,3 +784,175 @@ fn check_two_cycles(doc: &LoroDoc, mut undo: loro::UndoManager, states: &[serde_
         }
     }
 }
+
+/// Pausing or excluding an origin skips recording a step. It does not turn
+/// the local style into another peer's write on the restored character.
+#[test]
+fn undo_of_a_mark_treats_a_later_local_style_the_same_on_restored_chars() {
+    for paused in [false, true] {
+        for deleted in [1, 2] {
+            let doc = pq_doc(1);
+            let text = doc.get_text("text");
+            text.insert(0, "#ab#").unwrap();
+            doc.commit();
+            let plain = delta(&doc);
+            let mut undo = undo_mgr(&doc);
+            undo.add_exclude_origin_prefix("sys");
+            text.mark(1..3, "p", "red").unwrap();
+            doc.commit();
+            let red = delta(&doc);
+            text.delete(deleted, 1).unwrap();
+            doc.commit();
+            assert!(undo.undo().unwrap());
+            assert_eq!(delta(&doc), red);
+
+            if paused {
+                undo.pause();
+            }
+            text.mark(1..3, "p", "blue").unwrap();
+            if !paused {
+                doc.set_next_commit_origin("sys:style");
+            }
+            doc.commit();
+            if paused {
+                undo.resume();
+            }
+            let blue = delta(&doc);
+            for _ in 0..2 {
+                assert!(undo.undo().unwrap());
+                assert_eq!(delta(&doc), plain, "paused={paused} deleted={deleted}");
+                assert!(undo.redo().unwrap());
+                assert_eq!(delta(&doc), blue);
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_of_a_mark_keeps_a_later_remote_style_on_original_and_restored_chars() {
+    let (a, b) = styled_text_pair(1, 2, "p", ExpandType::None, "#ab#");
+    let text = a.get_text("text");
+    let mut undo = undo_mgr(&a);
+    text.mark(1..3, "p", "red").unwrap();
+    a.commit();
+    text.delete(2, 1).unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    send(&a, &b);
+    b.get_text("text").mark(1..3, "p", "blue").unwrap();
+    b.commit();
+    send(&b, &a);
+    let blue = delta(&b);
+    undo.undo().unwrap();
+    assert_eq!(delta(&a), blue);
+    send(&a, &b);
+    assert_eq!(delta(&b), blue);
+}
+
+/// The unrecorded unmark follows both characters across a deletion undo.
+/// B's later color on one character still wins after a positional shift.
+#[test]
+fn undo_after_an_excluded_unmark_and_reinsertion_keeps_a_remote_overwrite() {
+    let (a, b) = (pq_doc(1), pq_doc(2));
+    let text = a.get_text("text");
+    text.insert(0, "ab").unwrap();
+    text.mark(0..2, "p", "green").unwrap();
+    a.commit();
+    let mut undo = undo_mgr(&a);
+    undo.add_exclude_origin_prefix("sys");
+    undo.group_start().unwrap();
+    text.mark(0..2, "q", true).unwrap();
+    a.commit();
+    text.mark(0..2, "p", "red").unwrap();
+    a.commit();
+    undo.group_end();
+
+    text.unmark(0..2, "p").unwrap();
+    a.set_next_commit_origin("sys:style");
+    a.commit();
+    send(&a, &b);
+    b.get_text("text").mark(1..2, "p", "blue").unwrap();
+    b.commit();
+    send(&b, &a);
+
+    let before = delta(&a);
+    text.delete(0, 2).unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    assert_eq!(delta(&a), before);
+    send(&a, &b);
+    b.get_text("text").insert(0, "🐈").unwrap();
+    b.commit();
+    send(&b, &a);
+
+    let shifted = delta(&a);
+    for _ in 0..2 {
+        assert!(undo.undo().unwrap());
+        assert_eq!(
+            delta(&a),
+            json!([
+                { "insert": "🐈" },
+                { "insert": "a", "attributes": { "p": "green" } },
+                { "insert": "b", "attributes": { "p": "blue" } },
+            ])
+        );
+        assert!(undo.redo().unwrap());
+        assert_eq!(delta(&a), shifted);
+    }
+    send(&a, &b);
+    assert_eq!(delta(&b), shifted);
+}
+
+/// B's two marks arrive together, so the color never visibly changes on
+/// A. In the delayed case the old position already holds the next letter
+/// when the manager catches up with the imported marks.
+#[test]
+fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
+    for delayed in [false, true] {
+        let (a, b) = (pq_doc(1), pq_doc(2));
+        let text = a.get_text("text");
+        text.insert(0, "abc").unwrap();
+        text.mark(0..3, "p", "green").unwrap();
+        a.commit();
+        let mut undo = undo_mgr(&a);
+        text.mark(0..3, "p", "red").unwrap();
+        a.commit();
+        undo.pause();
+        text.mark(0..3, "p", "blue").unwrap();
+        a.commit();
+        undo.resume();
+        send(&a, &b);
+        b.get_text("text").mark(1..2, "p", "yellow").unwrap();
+        b.commit();
+        b.get_text("text").mark(1..2, "p", "blue").unwrap();
+        b.commit();
+
+        if delayed {
+            undo.pause();
+            a.detach();
+        }
+        send(&b, &a);
+        if delayed {
+            a.try_attach().unwrap();
+        }
+        let blue = delta(&a);
+        text.delete(1, 1).unwrap();
+        if delayed {
+            undo.resume();
+        }
+        a.commit();
+        assert!(undo.undo().unwrap());
+        assert_eq!(delta(&a), blue);
+        assert!(undo.undo().unwrap());
+        assert_eq!(
+            delta(&a),
+            json!([
+                { "insert": "a", "attributes": { "p": "green" } },
+                { "insert": "b", "attributes": { "p": "blue" } },
+                { "insert": "c", "attributes": { "p": "green" } },
+            ])
+        );
+        assert!(undo.redo().unwrap());
+        assert_eq!(delta(&a), blue);
+    }
+}

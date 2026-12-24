@@ -70,6 +70,10 @@ pub struct DiffBatch {
     /// The original sees all edits. A copy starts with the edits up to
     /// removal, which may be none. Keep that prefix until the row folds.
     before_hidden: Option<Box<FxHashMap<ContainerID, Option<Diff>>>>,
+    /// On stack rows with skipped local marks, and the rows above them,
+    /// retained text keys track local ownership. Other batches keep their
+    /// usual attributes.
+    tracks_local_marks: bool,
 }
 
 /// How `LoroDoc::apply_diff` reads a batch's entries for containers that keep an id which
@@ -87,6 +91,15 @@ pub(crate) enum DiffBatchMode {
     Changes,
 }
 
+#[derive(Clone, Copy)]
+enum ChangeSource<'a> {
+    /// A paused or excluded local commit.
+    Skipped,
+    Import(&'a std::sync::Weak<crate::LoroDocInner>, &'a Frontiers),
+    /// The checkout captured the writers at the end of the stretch.
+    History,
+}
+
 impl DiffBatch {
     /// A batch as events report it, or as [`crate::LoroDoc::diff`] does with `full_state`.
     pub fn from_parts(
@@ -100,6 +113,7 @@ impl DiffBatch {
             full_state,
             changes_only: false,
             before_hidden: None,
+            tracks_local_marks: false,
         }
     }
 
@@ -169,18 +183,69 @@ impl DiffBatch {
 
     /// Both live events and catch-up after detachment include hidden edits.
     /// A revival with no text edit still ends the hidden interval.
-    fn record_changes<'a>(&mut self, changes: impl Iterator<Item = &'a ContainerDiff>) {
+    fn record_changes<'a>(
+        &mut self,
+        changes: impl Iterator<Item = &'a ContainerDiff>,
+        source: ChangeSource<'_>,
+    ) {
         for item in changes {
             self.record_visibility(&item.id, item.original_only);
             let Some(change) = item.change() else {
                 continue;
             };
+            if !self.tracks_local_marks
+                && matches!(source, ChangeSource::Skipped)
+                && text_styles::has_mark(change)
+            {
+                self.track_local_marks();
+            }
+            let marked = if self.tracks_local_marks {
+                text_styles::stack_marks(change, source, item.idx)
+            } else {
+                None
+            };
+            let change = marked.as_ref().unwrap_or(change);
             if let Some(diff) = self.cid_to_events.get_mut(&item.id) {
                 diff.compose_ref(change);
             } else {
                 self.upsert(item.id.clone(), change.clone());
             }
         }
+    }
+
+    /// A local mark event names exactly the keys written. Imports can
+    /// repeat every style on the run. Once this row sees a skipped mark,
+    /// use the existing text retains to track local ownership per key.
+    /// All earlier retain attributes on this row came from imports.
+    fn track_local_marks(&mut self) {
+        if self.tracks_local_marks {
+            return;
+        }
+        self.tracks_local_marks = true;
+        let prefixes = self
+            .before_hidden
+            .iter_mut()
+            .flat_map(|map| map.values_mut().flatten());
+        for diff in self.cid_to_events.values_mut().chain(prefixes) {
+            if let Some(marked) = text_styles::prior_marks(diff) {
+                *diff = marked;
+            }
+        }
+    }
+
+    fn next_stack_row(&self) -> Self {
+        Self {
+            tracks_local_marks: self.tracks_local_marks,
+            ..Self::default()
+        }
+    }
+
+    fn compose_stack_changes(&mut self, other: &mut Self) {
+        if self.tracks_local_marks || other.tracks_local_marks {
+            self.track_local_marks();
+            other.track_local_marks();
+        }
+        self.compose(other);
     }
 
     /// Look up the actual target lazily: only rows containing hidden edits
@@ -367,6 +432,7 @@ impl DiffBatch {
         self.full_state = false;
         self.changes_only = false;
         self.before_hidden = None;
+        self.tracks_local_marks = false;
     }
 
     pub(crate) fn has_mixed_text_edits(&self) -> bool {
@@ -1979,9 +2045,14 @@ impl Stack {
         self.cached_bytes = None;
         while self.stack.back().unwrap().0.is_empty() && self.stack.len() > 1 {
             let (_, diff) = self.stack.pop_back().unwrap();
-            let diff = diff.lock();
+            let mut diff = diff.lock();
             if !diff.cid_to_events.is_empty() {
-                self.stack.back_mut().unwrap().1.lock().compose(&diff);
+                self.stack
+                    .back_mut()
+                    .unwrap()
+                    .1
+                    .lock()
+                    .compose_stack_changes(&mut diff);
             }
         }
 
@@ -2135,8 +2206,8 @@ impl Stack {
             let mut v = VecDeque::new();
             v.push_back(item);
             let row_items_cap_bytes = v.capacity() * std::mem::size_of::<StackItem>();
-            self.stack
-                .push_back((v, Arc::new(Mutex::new(DiffBatch::default()))));
+            let next = self.stack.back().unwrap().1.lock().next_stack_row();
+            self.stack.push_back((v, Arc::new(Mutex::new(next))));
             ((self.stack.capacity() - old_rows_cap) * std::mem::size_of::<StackRow>())
                 .saturating_add(row_items_cap_bytes)
         } else {
@@ -2152,13 +2223,22 @@ impl Stack {
         }
     }
 
-    fn compose_remote_event<'a>(&mut self, diff: impl Iterator<Item = &'a ContainerDiff>) {
+    fn compose_remote_event<'a>(
+        &mut self,
+        diff: impl Iterator<Item = &'a ContainerDiff>,
+        source: ChangeSource<'_>,
+    ) {
         if self.is_empty() {
             return;
         }
         self.cached_bytes = None;
 
-        self.stack.back().unwrap().1.lock().record_changes(diff);
+        self.stack
+            .back()
+            .unwrap()
+            .1
+            .lock()
+            .record_changes(diff, source);
     }
 
     /// The state moved from `from` to `to` without an event (see
@@ -2171,9 +2251,10 @@ impl Stack {
         }
         self.cached_bytes = None;
         let row = self.stack.back().unwrap().1.clone();
+        let next = row.lock().next_stack_row();
         self.missed.push((row, from.clone(), to.clone()));
         self.stack
-            .push_back((VecDeque::new(), Arc::new(Mutex::new(Default::default()))));
+            .push_back((VecDeque::new(), Arc::new(Mutex::new(next))));
     }
 
     /// The performing row ends at the deletion: its copy omits hidden edits.
@@ -2852,7 +2933,7 @@ impl UndoManagerInner {
         }
     }
 
-    fn compose_remote_event(&mut self, diff: &DocDiff) {
+    fn compose_remote_event(&mut self, diff: &DocDiff, source: ChangeSource<'_>) {
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             return;
         }
@@ -2861,9 +2942,9 @@ impl UndoManagerInner {
             || self.redo_stack.has_unknown_affected_cids()
         {
             self.undo_stack
-                .compose_remote_event(diff.changes_for_undo());
+                .compose_remote_event(diff.changes_for_undo(), source);
             self.redo_stack
-                .compose_remote_event(diff.changes_for_undo());
+                .compose_remote_event(diff.changes_for_undo(), source);
             return;
         }
 
@@ -2894,9 +2975,9 @@ impl UndoManagerInner {
         }
 
         self.undo_stack
-            .compose_remote_event(filtered.iter().copied());
+            .compose_remote_event(filtered.iter().copied(), source);
         self.redo_stack
-            .compose_remote_event(filtered.iter().copied());
+            .compose_remote_event(filtered.iter().copied(), source);
     }
 
     fn trim_undo_stack(&mut self) {
@@ -2966,8 +3047,24 @@ impl UndoManager {
         let txn_open = open_txn_from.is_some();
         let now = open_txn_from.unwrap_or_else(|| self.doc.state_frontiers());
         let read = |from: &Frontiers, to: &Frontiers| {
+            let tracked = {
+                let lock = self.lock_inner();
+                let inner = lock.borrow();
+                [&inner.undo_stack, &inner.redo_stack].iter().any(|stack| {
+                    stack
+                        .stack
+                        .back()
+                        .is_some_and(|row| row.1.lock().tracks_local_marks)
+                })
+            };
             self.doc
-                .diff_events(from, to, crate::state::Recording::History)
+                .diff_events_at_target(from, to, crate::state::Recording::History, |events| {
+                    // A later local edit can already have moved or deleted this
+                    // text. Capture its writers while still at the old positions.
+                    if tracked {
+                        text_styles::capture_imported_marks(&self.doc, events);
+                    }
+                })
         };
         let seen = self.lock_inner().borrow().in_sync_with.clone();
         // Nothing is noted before its stretch could be read, so an error
@@ -3018,8 +3115,10 @@ impl UndoManager {
                 .iter()
                 .find(|(f, t, _)| *f == from && *t == to)
                 .unwrap();
-            row.lock()
-                .record_changes(changes.iter().flat_map(DocDiff::changes_for_undo));
+            row.lock().record_changes(
+                changes.iter().flat_map(DocDiff::changes_for_undo),
+                ChangeSource::History,
+            );
         }
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
@@ -3032,13 +3131,10 @@ impl UndoManager {
             // recorded after it yet.
             if let Some((_, _, changes)) = &newly_missed {
                 if stack.size > 0 {
-                    stack
-                        .stack
-                        .back()
-                        .unwrap()
-                        .1
-                        .lock()
-                        .record_changes(changes.iter().flat_map(DocDiff::changes_for_undo));
+                    stack.stack.back().unwrap().1.lock().record_changes(
+                        changes.iter().flat_map(DocDiff::changes_for_undo),
+                        ChangeSource::History,
+                    );
                 }
             }
         }
@@ -3181,7 +3277,7 @@ impl UndoManager {
                         // next_counter must advance so the next recorded item
                         // does not fold these edits into its span.
                         let mut inner = lock.borrow_mut();
-                        inner.compose_remote_event(event.event_meta);
+                        inner.compose_remote_event(event.event_meta, ChangeSource::Skipped);
                         inner.shrink_to_fit();
                         inner.next_counter = id.counter + 1;
                     } else {
@@ -3203,7 +3299,10 @@ impl UndoManager {
                     });
 
                     let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
-                    inner.compose_remote_event(event.event_meta);
+                    inner.compose_remote_event(
+                        event.event_meta,
+                        ChangeSource::Import(&doc_weak, &event.event_meta.to),
+                    );
                     inner.supersede_provenance_from_remote_diff(event.event_meta);
 
                     // If the import is not disjoint, we end the active group
@@ -3530,7 +3629,7 @@ impl UndoManager {
                         // it over them, like over remote changes
                         if let Some(mut changes) = rejected_step {
                             let mut remote = remote_diff.lock();
-                            changes.compose(&remote);
+                            changes.compose_stack_changes(&mut remote);
                             *remote = changes;
                         }
                         self.lock_inner()

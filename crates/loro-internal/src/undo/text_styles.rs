@@ -105,7 +105,15 @@ pub(crate) struct MarkedText {
     cid: ContainerID,
     originals: FxHashMap<InternalString, Vec<OriginalStyle>>,
     /// Current ranges and their starts at step end. Empty means no later edits.
-    retained: Vec<(Range<usize>, usize)>,
+    retained: Vec<RetainedText>,
+}
+
+struct RetainedText {
+    now: Range<usize>,
+    old: usize,
+    /// A paused or excluded local write follows the retained text across
+    /// imports and deletion undos, even when its character gets another id.
+    local: Option<Box<TextMeta>>,
 }
 
 struct OriginalStyle {
@@ -137,7 +145,7 @@ impl MarkedText {
             for mark in plan.marks {
                 let key = StyleKey::Key(mark.key.clone());
                 let entries = self.originals.entry(mark.key.clone()).or_default();
-                for (range, _, styles) in text_runs(text, mark.start..mark.end) {
+                text.visit_style_runs(mark.start..mark.end, |range, styles| {
                     let written = &styles.get(&key).expect("step winner").winner().value;
                     if let Some(last) = entries.last_mut() {
                         if last.restore.end == range.start
@@ -145,7 +153,7 @@ impl MarkedText {
                             && last.restore.restored == mark.restored
                         {
                             last.restore.end = range.end;
-                            continue;
+                            return;
                         }
                     }
                     entries.push(OriginalStyle {
@@ -156,7 +164,7 @@ impl MarkedText {
                             ..mark.clone()
                         },
                     });
-                }
+                });
             }
         });
     }
@@ -181,8 +189,13 @@ impl MarkedText {
         let (mut old, mut now) = (0, 0);
         for change in changes.iter() {
             match change {
-                DeltaItem::Retain { len, .. } => {
-                    self.retained.push((now..now + len, old));
+                DeltaItem::Retain { len, attr } => {
+                    self.retained.push(RetainedText {
+                        now: now..now + len,
+                        old,
+                        local: (later.tracks_local_marks && !attr.0.is_empty())
+                            .then(|| Box::new(attr.clone())),
+                    });
                     old += len;
                     now += len;
                 }
@@ -192,7 +205,11 @@ impl MarkedText {
                 }
             }
         }
-        self.retained.push((now..usize::MAX, old));
+        self.retained.push(RetainedText {
+            now: now..usize::MAX,
+            old,
+            local: None,
+        });
     }
 
     /// Local runs with new ids at positions that existed at the end of
@@ -202,22 +219,31 @@ impl MarkedText {
         text: &'a RichtextState,
         span: IdSpan,
         range: Range<usize>,
-    ) -> impl Iterator<Item = (Range<usize>, usize, &'a Styles)> {
+    ) -> impl Iterator<Item = (Range<usize>, usize, &'a Styles, Option<&'a TextMeta>)> {
         let retained = if self.retained.is_empty() {
-            &[(0..usize::MAX, 0)][..]
+            &[RetainedText {
+                now: 0..usize::MAX,
+                old: 0,
+                local: None,
+            }][..]
         } else {
             &self.retained
         };
         text_runs(text, range)
             .filter(move |(_, id, _)| id.peer == span.peer && id.counter >= span.counter.end)
             .flat_map(move |(r, _, styles)| {
-                let first = retained.partition_point(|(now, _)| now.end <= r.start);
+                let first = retained.partition_point(|t| t.now.end <= r.start);
                 retained[first..]
                     .iter()
-                    .take_while(move |(now, _)| now.start < r.end)
-                    .map(move |(now, old)| {
-                        let start = r.start.max(now.start);
-                        (start..r.end.min(now.end), old + (start - now.start), styles)
+                    .take_while(move |t| t.now.start < r.end)
+                    .map(move |t| {
+                        let start = r.start.max(t.now.start);
+                        (
+                            start..r.end.min(t.now.end),
+                            t.old + (start - t.now.start),
+                            styles,
+                            t.local.as_deref(),
+                        )
                     })
             })
     }
@@ -356,9 +382,15 @@ pub(crate) fn restyle_text_diffs(
                     let text = text.inner_mut();
                     let plan =
                         text.undo_style_overrides(in_step, may_revert, &styled, has_step_ops);
-                    let (Some(history), Some(Diff::Text(t))) =
-                        (history, diff.cid_to_events.get_mut(&cid))
-                    else {
+                    let Some(Diff::Text(t)) = diff.cid_to_events.get_mut(&cid) else {
+                        return plan;
+                    };
+                    // Apply the ownership decisions first. There is no need
+                    // to look for copies under keys already decided by them.
+                    if let Some(plan) = &plan {
+                        *t = without_kept_keys(t, &plan.keep);
+                    }
+                    let Some(history) = history else {
                         return plan;
                     };
                     let mut plan = plan.unwrap_or_default();
@@ -371,9 +403,6 @@ pub(crate) fn restyle_text_diffs(
         let Some(overrides) = overrides else {
             continue;
         };
-        if let Some(Diff::Text(text)) = diff.cid_to_events.get_mut(&cid) {
-            *text = without_kept_keys(text, &overrides.keep);
-        }
         if !overrides.marks.is_empty() {
             if recovery != crate::state::Recovery::Live {
                 // The step may restore a style even when its positional diff
@@ -441,6 +470,121 @@ fn styled_retains(diff: &TextDiff) -> impl Iterator<Item = (Range<usize>, &TextM
     })
 }
 
+pub(super) fn has_mark(diff: &Diff) -> bool {
+    matches!(diff, Diff::Text(text) if styled_retains(text).next().is_some())
+}
+
+pub(super) fn prior_marks(diff: &Diff) -> Option<Diff> {
+    let Diff::Text(text) = diff else { return None };
+    styled_retains(text).next()?;
+    Some(mark_sources(text, false, None))
+}
+
+/// A private stack delta stores a boolean per key. A local retain sets it,
+/// an imported winner clears it, and an unrelated key leaves it alone.
+/// Read the actual winner before a later deletion loses its identity.
+pub(super) fn stack_marks(
+    diff: &Diff,
+    source: super::ChangeSource,
+    idx: ContainerIdx,
+) -> Option<Diff> {
+    let Diff::Text(delta) = diff else { return None };
+    match source {
+        super::ChangeSource::History => None,
+        super::ChangeSource::Skipped => {
+            styled_retains(delta).next()?;
+            Some(mark_sources(delta, true, None))
+        }
+        super::ChangeSource::Import(doc, to) => {
+            styled_retains(delta).next()?;
+            let Some(doc) = doc.upgrade() else {
+                return prior_marks(diff);
+            };
+            let mut state = doc.state.lock();
+            // A subscriber can already have made another edit. Do not
+            // classify an old range using the writer at its new position.
+            if &state.frontiers != to {
+                return prior_marks(diff);
+            }
+            Some(imported_marks(delta, idx, &mut state))
+        }
+    }
+}
+
+pub(super) fn capture_imported_marks(doc: &LoroDoc, events: &mut [crate::DocDiff]) {
+    let mut state = doc.state.lock();
+    for event in events {
+        for item in event.diff.iter_mut().chain(&mut event.hidden_changes) {
+            let diff = match &mut item.kept {
+                None => &mut item.diff,
+                Some(super::KeptChange::Changed(diff)) => diff,
+                Some(super::KeptChange::Unchanged) => continue,
+            };
+            if let Diff::Text(delta) = diff {
+                if styled_retains(delta).next().is_some() {
+                    *diff = imported_marks(delta, item.idx, &mut state);
+                }
+            }
+        }
+    }
+}
+
+fn imported_marks(delta: &TextDiff, idx: ContainerIdx, state: &mut crate::state::DocState) -> Diff {
+    let peer = state.peer_id();
+    state.with_state_mut(idx, |state| {
+        let current = state
+            .as_richtext_state_mut()
+            .filter(|t| t.has_styles())
+            .map(|t| (&*t.inner_mut(), peer));
+        mark_sources(delta, false, current)
+    })
+}
+
+fn mark_sources(
+    delta: &TextDiff,
+    local: bool,
+    current: Option<(&RichtextState, loro_common::PeerID)>,
+) -> Diff {
+    let mut ans = TextDiff::new();
+    let mut pos = 0;
+    for item in delta.iter() {
+        match item {
+            DeltaItem::Retain { len, attr } => {
+                let end = pos + len;
+                let mut attr = attr.clone();
+                for value in attr.0.values_mut() {
+                    *value = LoroValue::Bool(local);
+                }
+                if let Some((text, peer)) =
+                    current.filter(|(t, _)| !attr.0.is_empty() && end <= t.len_event())
+                {
+                    text.visit_style_runs(pos..end, |range, styles| {
+                        let mut remote = attr.clone();
+                        remote.0.retain(|key, _| {
+                            styles
+                                .get(&StyleKey::Key(key.as_str().into()))
+                                .is_none_or(|s| s.winner().peer != peer)
+                        });
+                        ans.push_retain(range.len(), remote);
+                        pos = range.end;
+                    });
+                }
+                ans.push_retain(end - pos, attr);
+                pos = end;
+            }
+            DeltaItem::Replace {
+                value,
+                attr,
+                delete,
+            } => {
+                ans.push_replace(value.clone(), attr.clone(), *delete);
+                pos += value.rle_len();
+            }
+        }
+    }
+    Diff::Text(ans)
+}
+
 fn styled_ranges(diff: &TextDiff) -> Vec<Range<usize>> {
     let mut ans: Vec<Range<usize>> = Vec::new();
     for (range, _) in styled_retains(diff) {
@@ -476,7 +620,19 @@ fn restore_reinserted_styles(
         if m.restored.is_some_and(|id| !rule.owns_value(id)) {
             continue;
         }
-        for (r, old, _) in history.copies(text, span, m.start..m.end) {
+        // Without positional changes, an original decision covering the
+        // whole mark also covers every copy in it. Avoid a per-chunk walk.
+        if history.retained.is_empty() {
+            let first = original.partition_point(|s| s.restore.end <= m.start);
+            if original.get(first).is_some_and(|s| {
+                s.restore.start <= m.start
+                    && m.end <= s.restore.end
+                    && s.restore.restored == m.restored
+            }) {
+                continue;
+            }
+        }
+        for (r, old, _, _) in history.copies(text, span, m.start..m.end) {
             let mut sources = originals_in(original, r.clone(), old).peekable();
             if sources.peek().is_some_and(|(_, s)| {
                 s.start == r.start && s.end == r.end && s.restored == m.restored
@@ -498,7 +654,7 @@ fn restore_reinserted_styles(
     // Outside the step's anchors, the positional diff reaches the copy.
     // Restore only where the value written by the step is still in effect.
     for (range, attr) in styled_retains(diff) {
-        for (r, old, styles) in history.copies(text, span, range) {
+        for (r, old, styles, local) in history.copies(text, span, range) {
             let mut keys = KeptKeys::new();
             for (k, value) in &attr.0 {
                 let key = InternalString::from(k.as_str());
@@ -511,7 +667,16 @@ fn restore_reinserted_styles(
                 {
                     continue;
                 }
+                // Paused or excluded local marks follow the same positional
+                // rule on originals and copies. Other local marks may be
+                // restoring a collaborator's value with a fresh local id.
                 let current = winner.map_or(&LoroValue::Null, |s| &s.value);
+                if matches!(
+                    local.and_then(|attr| attr.0.get(k)),
+                    Some(LoroValue::Bool(true))
+                ) {
+                    continue;
+                }
                 keys.push((key, None));
                 if value != current {
                     for (written, mark) in originals_in(original, r.clone(), old) {

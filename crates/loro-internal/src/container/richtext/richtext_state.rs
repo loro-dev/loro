@@ -2488,6 +2488,31 @@ impl RichtextState {
             })
     }
 
+    /// Visit the winning style runs in an event range, independent of how
+    /// many text chunks they span. Style anchors have zero event width.
+    pub(crate) fn visit_style_runs(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(Range<usize>, &Styles),
+    ) {
+        let Some(styles) = self.style_ranges.as_deref() else {
+            return;
+        };
+        let mut pos = range.start;
+        let start = self.event_index_to_index(pos, PosType::Entity);
+        let len = self.len_entity();
+        styles.walk_forward_from(start, |entities, styles| {
+            let end = self
+                .entity_index_to_event_index(entities.end.min(len))
+                .min(range.end);
+            if pos < end {
+                visit(pos..end, styles);
+                pos = end;
+            }
+            pos < range.end
+        });
+    }
+
     pub(crate) fn undo_style_overrides(
         &self,
         in_step: impl Fn(&StyleOp) -> bool,
