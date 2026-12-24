@@ -533,6 +533,48 @@ fn undo_equal_extension_restores_a_late_concurrent_style() {
     }
 }
 
+/// Redoing the deletion of "a" must not also clear the color that "z"
+/// inherited on insertion. Its new id lies inside the restored mark on "a".
+#[test]
+fn redo_delete_keeps_the_inserted_neighbors_color() {
+    for grouped in [false, true] {
+        let doc = styled_doc(1, "color", ExpandType::After);
+        let text = doc.get_text("text");
+        text.insert(0, "abc").unwrap();
+        doc.commit();
+        let mut undo = undo_mgr(&doc);
+        let mut states = vec![delta(&doc)];
+        if grouped {
+            undo.group_start().unwrap();
+        }
+        text.mark(0..3, "color", "red").unwrap();
+        doc.commit();
+        if !grouped {
+            states.push(delta(&doc));
+        }
+        text.insert(1, "z").unwrap();
+        doc.commit();
+        if grouped {
+            undo.group_end();
+        }
+        states.push(delta(&doc));
+        text.delete(0, 1).unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+
+        for _ in 0..2 {
+            for expected in states.iter().rev().skip(1) {
+                assert!(undo.undo().unwrap());
+                assert_eq!(delta(&doc), *expected);
+            }
+            for expected in states.iter().skip(1) {
+                assert!(undo.redo().unwrap());
+                assert_eq!(delta(&doc), *expected);
+            }
+        }
+    }
+}
+
 /// Undoing green restores a mark on "a". Undoing the deletion then
 /// inserts a new "b" inside that restored mark's anchors.
 #[test]
