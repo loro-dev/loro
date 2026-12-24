@@ -1347,8 +1347,8 @@ impl RichtextState {
     }
 
     /// Validate and align a mark/unmark range without unpacking `Packed` storage
-    /// on a no-op unmark. Returns `None` when the mark is already applied or
-    /// the unmark targets an absent key.
+    /// on a no-op unmark. Skip redundant writes unless the undo transaction
+    /// needs the new mark to record a change of writer.
     pub(crate) fn prepare_mark(
         &mut self,
         key: &InternalString,
@@ -1356,9 +1356,9 @@ impl RichtextState {
         start: usize,
         end: usize,
         pos_type: PosType,
-        is_delete: bool,
+        restore_writer: bool,
     ) -> LoroResult<Option<crate::handler::MarkRange>> {
-        if is_delete && !self.has_styles() {
+        if matches!(value, LoroValue::Null) && !self.has_styles() {
             let len = self.len(pos_type);
             if end > len {
                 return Err(text_out_of_bound(end, len));
@@ -1372,7 +1372,7 @@ impl RichtextState {
             start,
             end,
             pos_type,
-            is_delete,
+            restore_writer,
         )
     }
 

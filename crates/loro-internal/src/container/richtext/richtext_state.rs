@@ -84,14 +84,18 @@ pub(crate) struct StyleMark {
 #[derive(Clone, Copy)]
 pub(crate) enum StyleStepMatch {
     Outside,
-    Direct,
+    /// A live mark known to be an ordinary local edit can skip a
+    /// same-author, same-value write. History-only queries keep the mark.
+    Direct {
+        plain_local: bool,
+    },
     Restored(IdLp),
 }
 
 impl From<bool> for StyleStepMatch {
     fn from(in_step: bool) -> Self {
         if in_step {
-            Self::Direct
+            Self::Direct { plain_local: false }
         } else {
             Self::Outside
         }
@@ -183,6 +187,18 @@ impl<'a> Decider<'a> {
                     &self.text.tree,
                 );
                 for (sub_range, restored) in patches {
+                    // Ordinary local marks can collapse to a no-op inside
+                    // a group. A restore may change authors even if the
+                    // two values match, e.g. redoing red over red.
+                    if matches!(source, StyleStepMatch::Direct { plain_local: true })
+                        && restored.as_ref().is_some_and(|op| {
+                            op.peer == winner.peer
+                                && op.value == winner.value
+                                && (self.may_revert)(op)
+                        })
+                    {
+                        continue;
+                    }
                     let (sub_start, sub_end) = if sub_range == range {
                         (ev.start, ev.end)
                     } else {

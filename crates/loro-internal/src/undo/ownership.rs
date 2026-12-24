@@ -95,8 +95,13 @@ impl<'a> Ownership<'a> {
 
     /// The step's mark, possibly restored by a subsequent undo or redo.
     pub(crate) fn effective_style_op(&self, winner: IdLp) -> StyleStepMatch {
+        if self.step.contains(winner) {
+            return StyleStepMatch::Direct {
+                plain_local: !self.values.has_live_restore(winner),
+            };
+        }
         if !self.step.is_before(winner) {
-            return self.step.contains(winner).into();
+            return StyleStepMatch::Outside;
         }
         let source = self.values.effective_op(&self.step, winner);
         if self.step.contains(source) {

@@ -801,6 +801,11 @@ impl ProvenanceCore {
         self.effective_op(step, winner).peer == step.peer
     }
 
+    /// A live step's own operations cannot be in compacted runs.
+    pub(super) fn has_live_restore(&self, op: IdLp) -> bool {
+        self.restored_from.contains_key(&op)
+    }
+
     /// Stop at the first write of this step, even when that write was
     /// itself a restore. Redo must recognize its undo's own write.
     pub(super) fn effective_op(&self, step: &StepOps, mut op: IdLp) -> IdLp {

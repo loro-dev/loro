@@ -3,4 +3,4 @@
 ---
 
 Preserve a collaborator's formatting or style removal when undoing several local formatting changes in succession.
-Reduce undo history memory use when undo and redo repeatedly restore the same formatting.
+Keep redo working when the same formatting passes between authors, and respect explicit marks made while undo tracking is paused or excluded.

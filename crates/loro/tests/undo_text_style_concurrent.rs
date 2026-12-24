@@ -399,6 +399,107 @@ fn successive_undos_keep_the_original_style_writer() {
     }
 }
 
+/// Undoing A's red on ab restores B's red on b. Redoing A's red
+/// changes the writer back, which lets A redo the yellow or the clear.
+#[test]
+fn redo_after_equal_colors_restores_the_writer() {
+    for clear in [false, true] {
+        let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "ab");
+        let mut undo = undo_mgr(&a);
+        let t = a.get_text("text");
+        b.get_text("text").mark(1..2, "color", "red").unwrap();
+        b.commit();
+        send(&b, &a);
+        let theirs = delta(&a);
+        t.mark(0..2, "color", "red").unwrap();
+        a.commit();
+        send(&a, &b);
+        let ours = delta(&a);
+        if clear {
+            t.unmark(1..2, "color").unwrap();
+        } else {
+            t.mark(1..2, "color", "yellow").unwrap();
+        }
+        a.commit();
+        send(&a, &b);
+        let end = delta(&a);
+
+        for _ in 0..2 {
+            for (redo, expected) in [
+                (false, &ours),
+                (false, &theirs),
+                (true, &ours),
+                (true, &end),
+            ] {
+                assert!(if redo { undo.redo() } else { undo.undo() }.unwrap());
+                assert_eq!(&delta(&a), expected);
+                send(&a, &b);
+                assert_eq!(&delta(&b), expected);
+            }
+        }
+    }
+}
+
+/// A later explicit local edit can have the same value and peer as the
+/// original step. Only a recorded restore links it back to that step.
+#[test]
+fn undo_keeps_an_untracked_same_color_on_a_remote_insert() {
+    for pause in [false, true] {
+        let (a, b) = styled_text_pair(1, 2, "color", ExpandType::None, "ac");
+        let mut undo = undo_mgr(&a);
+        undo.add_exclude_origin_prefix("sys:");
+        let text = a.get_text("text");
+        text.mark(0..2, "color", "red").unwrap();
+        a.commit();
+        send(&a, &b);
+        b.get_text("text").insert(1, "b").unwrap();
+        b.commit();
+        send(&b, &a);
+
+        if pause {
+            undo.pause();
+        }
+        for color in ["green", "red"] {
+            text.mark(1..2, "color", color).unwrap();
+            if pause {
+                a.commit();
+            } else {
+                a.commit_with(loro::CommitOptions::new().origin("sys:format"));
+            }
+        }
+        if pause {
+            undo.resume();
+        }
+
+        assert!(undo.undo().unwrap());
+        let expected = json!([
+            { "insert": "a" },
+            { "insert": "b", "attributes": { "color": "red" } },
+            { "insert": "c" }
+        ]);
+        assert_eq!(delta(&a), expected);
+        send(&a, &b);
+        assert_eq!(delta(&b), expected);
+    }
+}
+
+/// Resetting a local mark within one step has no new author to restore.
+#[test]
+fn undo_of_same_writer_and_value_skips_the_redundant_mark() {
+    let a = styled_doc(1, "color", ExpandType::None);
+    let t = a.get_text("text");
+    t.insert(0, "ab").unwrap();
+    t.mark(0..2, "color", "red").unwrap();
+    a.commit();
+    let mut undo = undo_mgr(&a);
+    t.mark(0..1, "color", "blue").unwrap();
+    t.mark(0..1, "color", "red").unwrap();
+    a.commit();
+    let vv = a.oplog_vv();
+    assert!(!undo.undo().unwrap());
+    assert_eq!(a.oplog_vv(), vv);
+}
+
 /// A restored unmark can span both a local and a remote mark. The next
 /// undo must split the range and keep the writers of the two marks apart.
 #[test]

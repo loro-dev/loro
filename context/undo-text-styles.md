@@ -64,6 +64,16 @@ then win. A plain edit that happens to write the same style has no such link.
 For instance, an explicit mark applied while tracking was paused can still
 protect text inserted inside an older mark of the same color.
 
+**Equal values can have different writers.** B marks the last character
+of `ab` red. A marks both red and then changes the last one to yellow.
+Undoing twice must restore B's red, and redoing the first mark must switch
+the writer back to A. Otherwise the next redo skips yellow because it sees
+B's winning mark. For these writes, `Transaction::restoring_style_writer`
+tells `prepare_mark_params` to preserve the operation even when its visible
+value matches. A plain local mark reverting to the same local value can
+still be elided by `Decider::range`. Normal editing and unrelated style
+keys keep the usual no-op check.
+
 The range search and the winner check use the same `StyleStepMatch`. Direct
 membership queries need only a boolean. See [undo-log.md](undo-log.md),
 "Covered text styles", for how repeated restores share entries and how long

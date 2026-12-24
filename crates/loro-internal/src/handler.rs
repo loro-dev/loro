@@ -933,8 +933,9 @@ pub(crate) fn prepare_mark_params(
     start: usize,
     end: usize,
     pos_type: PosType,
-    is_delete: bool,
+    restore_writer: bool,
 ) -> LoroResult<Option<MarkRange>> {
+    let is_delete = matches!(value, LoroValue::Null);
     let len = state.len(pos_type);
     if end > len {
         return Err(out_of_bound(end, len));
@@ -942,18 +943,20 @@ pub(crate) fn prepare_mark_params(
     let Range { start, end } = state.align_mark_range(start..end, pos_type);
     let (entity_range, styles) =
         state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
-    // `styles` is None when the range spans multiple style ranges; fall
-    // back to scanning them so redundant marks are still skipped instead
-    // of accumulating style anchors.
-    let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
-        Some(applied) => applied,
-        None => state.range_has_style_key_value(entity_range.clone(), key, value),
-    };
-    if already_applied
-        || (is_delete
-            && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
-    {
-        return Ok(None);
+    // A targeted undo can transfer a mark back to its previous writer
+    // without changing the visible value. Other writes stay idempotent.
+    if !restore_writer {
+        // One range is cheap. Scan multiple ranges before adding anchors.
+        let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
+            Some(applied) => applied,
+            None => state.range_has_style_key_value(entity_range.clone(), key, value),
+        };
+        if already_applied
+            || (is_delete
+                && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
+        {
+            return Ok(None);
+        }
     }
     Ok(Some(MarkRange {
         entity: entity_range,
@@ -2467,7 +2470,7 @@ impl TextHandler {
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
         let is_delete = Self::validate_mark_args(start, end, value)?;
-        let Some(range) = prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
+        let Some(range) = prepare_mark_params(state, &key, value, start, end, pos_type, false)?
         else {
             return Ok(());
         };
@@ -2516,10 +2519,14 @@ impl TextHandler {
 
         let mut doc_state = inner.doc.state.lock();
         let Some(range) = doc_state.with_state_mut(inner.container_idx, |state| {
-            state
-                .as_richtext_state_mut()
-                .unwrap()
-                .prepare_mark(&key, &value, start, end, pos_type, is_delete)
+            state.as_richtext_state_mut().unwrap().prepare_mark(
+                &key,
+                &value,
+                start,
+                end,
+                pos_type,
+                txn.restoring_style_writer(),
+            )
         })?
         else {
             return Ok(());
