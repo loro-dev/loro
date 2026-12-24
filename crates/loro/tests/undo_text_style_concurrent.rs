@@ -484,6 +484,55 @@ fn undo_equal_color_extension_preserves_the_underlying_writer() {
     }
 }
 
+/// A's extension still wins physically on "a" after the first undo. B's
+/// concurrent edit arrives later and should decide the color when A undoes
+/// the original red. The older gray step must then leave B's write alone.
+#[test]
+fn undo_equal_extension_restores_a_late_concurrent_style() {
+    for clear in [false, true] {
+        let (a, b) = styled_text_pair(3, 1, "color", ExpandType::After, "ab");
+        let mut undo = undo_mgr(&a);
+        let t = a.get_text("text");
+        for color in ["gray", "red"] {
+            t.mark(0..1, "color", color).unwrap();
+            a.commit();
+        }
+        let red = delta(&a);
+        send(&a, &b);
+        t.mark(0..2, "color", "red").unwrap();
+        a.commit();
+        let both_red = delta(&a);
+        let other = b.get_text("text");
+        if clear {
+            other.unmark(0..1, "color").unwrap();
+        } else {
+            other.mark(0..1, "color", "yellow").unwrap();
+        }
+        b.commit();
+        let remote = delta(&b);
+
+        assert!(undo.undo().unwrap());
+        send(&b, &a);
+        assert_eq!(delta(&a), red);
+        for _ in 0..2 {
+            assert!(undo.undo().unwrap());
+            assert_eq!(delta(&a), remote);
+            send(&a, &b);
+            assert_eq!(delta(&b), remote);
+            let before = a.oplog_vv();
+            assert!(!undo.undo().unwrap());
+            assert_eq!(a.oplog_vv(), before);
+
+            assert!(undo.redo().unwrap());
+            assert_eq!(delta(&a), red);
+            assert!(undo.redo().unwrap());
+            assert_eq!(delta(&a), both_red);
+            assert!(undo.undo().unwrap());
+            assert_eq!(delta(&a), red);
+        }
+    }
+}
+
 /// One mark covers all of "abc". Under the equal red on "bc", the
 /// earlier red belongs to A on "b" and to B on "c".
 #[test]

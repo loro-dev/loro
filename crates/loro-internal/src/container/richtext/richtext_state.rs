@@ -181,7 +181,18 @@ impl<'a> Decider<'a> {
                         .latest_covering_without(
                             key,
                             window,
-                            &|op| op.peer == physical.peer && op.lamport >= cutoff,
+                            // Identify the earlier writer of the unchanged value.
+                            // A different remote value may have arrived after
+                            // the handoff. It still competes below when the
+                            // earlier writer is actually undone. A later local
+                            // edit outside that step must still block the search.
+                            &|op| {
+                                if op.peer == physical.peer {
+                                    op.lamport >= cutoff
+                                } else {
+                                    op.value != physical.value
+                                }
+                            },
                             &self.text.tree,
                         );
                     for (part, prior) in patches {

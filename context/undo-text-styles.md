@@ -82,6 +82,17 @@ ignoring local writes from the relinquished step onwards. An equal predecessor
 can itself have been undone. Each lookup then moves strictly farther back.
 The records belong to this manager and expire once all older steps are gone.
 
+For example, A extends red from `a` to `ab` and undoes the extension before
+receiving B's concurrent yellow on `a`. The extension may still win physically
+on `a`. While finding who owned the unchanged red, `Decider::range` skips
+different remote values. A local edit of a different value still stops this
+lookup. When A undoes the original red, `Decider::decide` considers all
+remaining candidates again, so B's yellow or clear can win.
+
+One limitation remains for three writers. If B already owned the same red
+and C's different value arrives late, undoing an earlier A step leaves B's
+range untouched. The physical red can still hide C's value there.
+
 The range search and the winner check use the same `StyleStepMatch`. Direct
 membership queries need only a boolean. See [undo-log.md](undo-log.md),
 "Covered text styles", for how repeated restores share entries and how long
