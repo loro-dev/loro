@@ -1155,7 +1155,6 @@ impl ChangeStore {
                     ops.push(crate::op::Op { container, ..op });
                 }
                 change.ops = ops;
-                register_container_and_parent_link(&oplog.arena, &change);
                 change
             })
             .collect())
@@ -1192,13 +1191,9 @@ impl ChangeStore {
                 <= vv.get(&header.peer).copied().unwrap_or(0)
                 && self.contains_encoded_block(id, bytes)
         })?;
-        let Some(changes) = parsed else {
-            return Ok(Vec::new());
-        };
-        for change in &changes {
-            register_container_and_parent_link(&self.arena, change);
-        }
-        Ok(changes)
+        // The whole update must pass the known-history and parent checks first.
+        // Replacing a link between two existing indices survives arena rollback.
+        Ok(parsed.unwrap_or_default())
     }
 
     // -------------------------------------------------------------------------

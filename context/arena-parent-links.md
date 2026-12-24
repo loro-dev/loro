@@ -1,6 +1,6 @@
 # Arena Parent Links
 
-Verified against code 2026-12-18.
+Verified against code 2026-12-24.
 
 `SharedArena` (`crates/loro-internal/src/arena.rs`) stores each container's
 parent. Liveness (`DocState::is_deleted`), paths (`DocState::get_path`,
@@ -10,8 +10,9 @@ diff calculation and `ContainerWrapper::new`), and event routing
 
 ## Where a parent link comes from
 
-1. Parsing a change: `register_container_and_parent_link` (`parent.rs`) links
-   every container an op creates to the op's container. Local ops do the same
+1. When a change enters the op log or a stored block is parsed,
+   `register_container_and_parent_link` (`parent.rs`) links every container
+   an op creates to the op's container. Local ops do the same
    through `DocState::set_container_parent_by_raw_op`, and a tree `Create` diff
    through `DocState::register_meta_parents_of_created_tree_nodes`.
 2. Registering a mergeable root, whose ID encodes its parent.
@@ -282,15 +283,47 @@ A vv shortcut for IDs beyond the history would have to be exact for every path
 that writes the KV store, or a live container would read as deleted. Measured
 2026-09-28 (loro-dev/loro#1159).
 
+## Import preflight
+
+Binary updates, JSON updates and snapshot merges decode op targets into arena
+indices. The new parent links wait until `OpLog::insert_new_change_inner`.
+Registering them during decode could replace a live child's parent even when
+the [known-history check](import-peer-id-reuse.md) then rejected the update
+with `UsedOpID`. Both indices can predate the import.
+
+After that check, `OpLog::preflight_import_changes` calls
+`parent::validate_parent_links_no_cycle` on the whole remaining update
+(loro-dev/loro#1446). A child can be unknown to the arena until a parent is
+loaded from a snapshot or fork. Keep incoming links by child ID and start
+the iterative walk at each parent, which already has an index as an op
+target. An edge into a top-level root cannot complete a cycle. A mergeable
+root still has a parent and participates in the walk.
+
+`preflight_parent` checks the incoming links before the registered links.
+Preflight holds the op log lock and the DAG version covers the applied
+history, including trimmed operations. For an unapplied ID only
+`PendingChanges::parent_of` can supply a missing edge. For an applied ID
+`SharedArena::get_parent` consults the state KV and then the creator block
+outside the arena lock. The subsequent `check_history_parsable` propagates
+a failed read before any incoming links are published. Only previously
+applied edges can be cached by these lookups. A pending child stays
+invisible to `has_container` and `get_container` until its creation applies.
+
+On sequential imports a new child is often appended to a deep chain.
+A cached depth implies every ancestor also has a cached depth. If all
+incoming parents have one and none of the incoming children do, no new
+edge can lead back to a new child, so the walk can be skipped. A rollback
+that discards links clears depths, restoring the full walk on a retry.
+
 ## Snapshot overlap decoding
 
 `ChangeStore::decode_snapshot_for_updates` uses a temporary arena for unmatched
 incoming blocks, rather than allocating a second known prefix in the document
 arena. Known-history comparison resolves container IDs across the two arenas;
 only checked, trimmed new ops are converted into document indices/value slices.
-`register_container_and_parent_link` runs on those converted changes before they
-leave the decoder. Temporary indices and parent links never escape into the
-document. A rejected comparison follows the existing arena rollback path.
+The converted changes go through the same preflight as ordinary updates.
+Temporary indices and parent links never escape into the document.
+A rejected comparison follows the existing arena rollback path.
 
 Cold Text-insert-only local blocks can also be compared directly from bytes
 without registering anything in the document arena. Other blocks still use the
@@ -303,8 +336,9 @@ A failed import can parse old change blocks while it computes its diff
 (`OpLog::resolve_movable_list_elem`), which registers containers with their
 parent links and allocates their values. The arena rollback
 (`SharedArena::rollback`) keeps every container index, but drops the parent
-links of normal containers registered during the import and truncates the
-values and text allocated during it (see
+links of newly registered normal containers and of children whose creating
+operations were rolled back. It truncates the values and text allocated during
+the import (see
 [failed-import-arena-indices.md](failed-import-arena-indices.md) for why indices
 are kept). So `ChangeStore::rollback_import`, after
 truncating and evicting blocks (see
@@ -353,13 +387,18 @@ the link is gone at that moment.
 
 ## Testing pitfall
 
-Under `cfg(test)`, `ChangeStore::import_all` parses the last change of every
-peer at load. Unit tests in `loro-internal` therefore do not see lazily parsed
-blocks unless the change is not the peer's last; the `loro` crate's tests run
-the real path.
+`ChangeStore::validate_frontiers_and_head_summary` can read the last
+change's header without parsing its body. A state query can still warm
+the parent cache. In a cold-path test, check `get_registered_parent`
+before preflight, before querying depth, values or paths.
 
 ## Tests
 
+- `preflight_follows_cold_parents_before_creating_an_unindexed_leaf` in
+  `crates/loro-internal/src/tests/lazy_history.rs` isolates the state KV and
+  creator block lookups. `pending_children_under_a_cold_mergeable_parent_survive_a_retry`
+  in `crates/loro/tests/pending_updates.rs` checks shallow and full snapshots,
+  forks, quota rollback and retry.
 - `crates/loro/tests/unregistered_container_parent.rs`: repros for every entry
   point with snapshot, fork, and shallow sources, the dumped state from the
   review harness, the import rollbacks (including #1161's missing values), a

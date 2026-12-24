@@ -774,6 +774,7 @@ pub(crate) fn decode_snapshot_blob_meta_body(
 pub(crate) fn decode_updates_blob_meta_body(body: &[u8]) -> LoroResult<ImportBlobMetadata> {
     let mut oplog = new_metadata_oplog();
     let changes = decode_updates(&mut oplog, body)?;
+    crate::parent::validate_parent_links_no_cycle(&oplog, &changes)?;
     let mut start_vv = VersionVector::new();
     let mut end_vv = VersionVector::new();
     for c in changes.iter() {

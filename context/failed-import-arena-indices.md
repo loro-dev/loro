@@ -1,6 +1,6 @@
 # Failed Imports Keep Their Arena Indices
 
-Verified against code 2026-12-18.
+Verified against code 2026-12-24.
 
 A failed import rolls the op log back (`OpLog::rollback_import`, `rollback_arena`,
 `reset_to_empty_for_failed_snapshot_import`), including the arena
@@ -51,7 +51,16 @@ root that the failed import registered but that has no store entry:
   `ChangeStore::rollback_arena` dropped the parsed changes of blocks parsed since the
   checkpoint (`SharedArenaRollback::keeps`). Root links are kept, since a root's ID
   determines them (none for a top-level root, the encoded parent for a mergeable root).
-- **Depth cache.** When anything was registered since the checkpoint, every cached depth
+- **Links between existing indices** when the creating op was rolled back. For
+  example, an update waiting for a dependency can already name a child as an op
+  target. Applying the dependency links that child to its parent. If a memory
+  limit then rejects the import, the child must return to pending.
+  `ChangeStore::rollback_import` passes the original version vector to
+  `SharedArena::rollback`. `retire` passes an empty version for failed snapshot
+  initialization. An early decode or preflight failure leaves applied history
+  unchanged. The [parent check](arena-parent-links.md#import-preflight) runs
+  before any incoming link can overwrite an existing one.
+- **Depth cache.** When a container or parent link was added, every cached depth
   is reset: one could have been computed through a dropped link, including for the
   descendants of an older container. Kept links give the same depth again.
 - **Values and text** allocated since the checkpoint are truncated. Only parsed changes
@@ -71,20 +80,20 @@ Local transactions cannot register containers during an import: `import`,
 
 ## Costs and limits
 
-- Successful imports are unchanged; `checkpoint_for_rollback` reads two fewer lengths.
-  `crates/examples/examples/failed_import_rollback_perf.rs` measured the same times
-  before and after for 5k/20k small updates one by one, a large update into a loaded doc,
-  and a failed large import (2026-09-30).
+- `checkpoint_for_rollback` records the number of links under the existing arena
+  lock. A rollback with no new indices or links skips the parent table scan.
 - A failed import leaves its container IDs registered. Retrying the same update
   registers nothing new; different failing updates grow the arena by the containers
   they name, like handlers for IDs that do not exist.
-- A link the failed import set on a container registered *before* the checkpoint, to a
-  parent also registered before it, is kept (pre-existing; it needs a journal of
-  `set_parent` calls during the import). This takes a container that was registered
-  without a parent, for example a handler for an ID not received yet, whose creating op
-  is in the failed import.
 
 ## Tests
+
+`rejected_unlock_keeps_the_child_pending_and_unlinked` in
+`crates/loro-internal/src/tests/import_atomicity.rs` checks two existing indices,
+quota rejection, and retry. The public tests
+`rejected_import_preserves_the_original_child_parent` and
+`pending_child_is_visible_only_after_its_dependencies_arrive` check paths,
+handles and pending replay.
 
 `crates/loro/tests/failed_import_state_rollback.rs`: the issue's repro verbatim, new
 roots and children after two failures (plus snapshot and update round trips), retrying

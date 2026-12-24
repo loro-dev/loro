@@ -4,13 +4,13 @@
 //!
 //!
 
-use loro_common::{ContainerID, LoroValue};
+use loro_common::{ContainerID, FxHashMap, LoroError, LoroValue, ID};
 use smallvec::SmallVec;
 
 use crate::{
     arena::SharedArena,
     change::Change,
-    container::{list::list_op::ListOp, map::MapSet},
+    container::{idx::ContainerIdx, list::list_op::ListOp, map::MapSet},
     op::{ListSlice, Op, RawOp, RawOpContent},
     DocState, OpLog,
 };
@@ -33,6 +33,111 @@ pub(super) fn register_container_and_parent_link(arena: &SharedArena, change: &C
             arena.set_parent(idx, Some(op.container));
         });
     }
+}
+
+/// Walk incoming, applied and pending links. Only applied links may be cached.
+/// Only `insert_new_change_inner` links incoming children in the live arena.
+pub(super) fn validate_parent_links_no_cycle(
+    oplog: &OpLog,
+    changes: &[Change],
+) -> Result<(), LoroError> {
+    let arena = &oplog.arena;
+    // The op targets have indices, but a child may only acquire one later,
+    // when a cold ancestor is resolved. Match by id without registering leaves.
+    let mut new_edges: FxHashMap<ContainerID, ContainerIdx> = FxHashMap::default();
+    for change in changes {
+        for op in change.ops.iter() {
+            let parent = op.container;
+            op.content.visit_created_children(&mut |c| {
+                // A top-level root has no outgoing edge. A mergeable root does.
+                if !arena.is_top_level_root(parent) {
+                    new_edges.insert(c.clone(), parent);
+                }
+            });
+        }
+    }
+    if new_edges.is_empty() {
+        return Ok(());
+    }
+
+    // Appending to a deep, fully linked chain should not walk the whole
+    // chain again. Every ancestor of a node with cached depth has a depth
+    // too. Only skip the walk if no incoming edge can change such a path.
+    if new_edges.values().all(|&p| arena.cached_depth(p).is_some())
+        && new_edges.keys().all(|id| {
+            arena
+                .id_to_idx(id)
+                .and_then(|c| arena.cached_depth(c))
+                .is_none()
+        })
+    {
+        return Ok(());
+    }
+
+    // 1 = on current path, 2 = verified acyclic. Every new cycle passes
+    // through the parent of an incoming edge, even for a cold child.
+    let mut state: FxHashMap<ContainerIdx, u8> = FxHashMap::default();
+    let mut path: Vec<ContainerIdx> = Vec::new();
+    for &start in new_edges.values() {
+        if state.get(&start) == Some(&2) {
+            continue;
+        }
+        path.clear();
+        let mut cur = start;
+        loop {
+            match state.get(&cur) {
+                Some(&2) => break,
+                Some(&1) => {
+                    let msg = match arena.idx_to_id(cur) {
+                        Some(id) => format!("container parent links of {id} form a cycle"),
+                        None => "container parent links form a cycle".to_string(),
+                    };
+                    return Err(LoroError::DecodeError(msg.into_boxed_str()));
+                }
+                _ => {
+                    state.insert(cur, 1);
+                    path.push(cur);
+                    match preflight_parent(oplog, &new_edges, cur)? {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+            }
+        }
+        for node in path.drain(..) {
+            state.insert(node, 2);
+        }
+    }
+    Ok(())
+}
+
+fn preflight_parent(
+    oplog: &OpLog,
+    incoming: &FxHashMap<ContainerID, ContainerIdx>,
+    child: ContainerIdx,
+) -> Result<Option<ContainerIdx>, LoroError> {
+    let arena = &oplog.arena;
+    let id = arena.idx_to_id(child).unwrap();
+    if let Some(&parent) = incoming.get(&id) {
+        return Ok(Some(parent));
+    }
+    if let Some(parent) = arena.get_registered_parent(child) {
+        return Ok(parent);
+    }
+
+    if let ContainerID::Normal { peer, counter, .. } = id {
+        if !oplog.vv().includes_id(ID::new(peer, counter)) {
+            // Do not look up unapplied creations in the stores or publish them.
+            return Ok(oplog.pending_changes.parent_of(&id));
+        }
+    }
+
+    // Snapshot and fork history can be cold. get_parent consults the state
+    // KV and then the creator's block, with no arena lock held. A failed
+    // block read looks like a missing parent to infallible callers.
+    let parent = arena.get_parent(child);
+    oplog.check_history_parsable()?;
+    Ok(parent)
 }
 
 /// A transaction registers the parent of every container its ops create when it applies them

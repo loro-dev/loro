@@ -397,6 +397,54 @@ fn failed_dependency_import_rolls_back_single_pending_change() {
 }
 
 #[test]
+fn rejected_unlock_keeps_the_child_pending_and_unlinked() {
+    use crate::{HandlerTrait, MapHandler, MemoryBudget};
+
+    let src = peer(1);
+    let list = src.get_list("tasks");
+    list.insert(0, "first").unwrap();
+    let dep = src.export(ExportMode::all_updates()).unwrap();
+    let snapshot = src.export(ExportMode::Snapshot).unwrap();
+    let base = src.oplog_vv();
+    list.insert(1, "second").unwrap();
+    let child = list
+        .insert_container(2, MapHandler::new_detached())
+        .unwrap();
+    child.insert("title", "third").unwrap();
+    let tail = src.export(ExportMode::updates(&base)).unwrap();
+
+    for input in [&dep, &snapshot] {
+        let dst = peer(2);
+        dst.import(&tail).unwrap();
+        let before = doc_shape(&dst);
+        let idx = dst.arena.id_to_idx(&child.id()).unwrap();
+        let parent = dst.arena.id_to_idx(&list.id()).unwrap();
+        assert_eq!(
+            dst.oplog().lock().pending_changes.parent_of(&child.id()),
+            Some(parent)
+        );
+        assert_eq!(dst.arena.get_registered_parent(idx), None);
+
+        // Both indices predate the import. Only their link must be rolled back.
+        dst.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(1));
+        let err = dst.import(input).unwrap_err();
+        assert!(err.memory_limit_info().is_some());
+        assert_eq!(doc_shape(&dst), before);
+        assert_eq!(dst.arena.get_registered_parent(idx), None);
+        assert!(!dst.has_container(&child.id()));
+        let err = dst.import_batch(&[input.clone(), dep.clone()]).unwrap_err();
+        assert!(err.memory_limit_info().is_some());
+        assert_eq!(doc_shape(&dst), before);
+        assert_eq!(dst.arena.get_registered_parent(idx), None);
+        assert!(!dst.has_container(&child.id()));
+        dst.set_memory_budget(MemoryBudget::default());
+        dst.import(input).unwrap();
+        assert_eq!(dst.arena.get_registered_parent(idx), Some(Some(parent)));
+        assert_converged(&dst, &src);
+    }
+}
+
+#[test]
 fn failed_dependency_import_rolls_back_multiple_pending_changes() {
     let base = peer(1);
     let map = base.get_map("map");

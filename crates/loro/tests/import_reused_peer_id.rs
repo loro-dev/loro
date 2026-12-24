@@ -67,6 +67,53 @@ fn assert_still_usable(doc: &LoroDoc) {
     assert_eq!(deep_json(&from_snapshot(doc)), deep_json(doc));
 }
 
+#[test]
+fn rejected_import_preserves_the_original_child_parent() -> LoroResult<()> {
+    use loro::{ContainerTrait, ImportBlobOutcome, LoroMap};
+
+    let doc = doc_with_peer(7);
+    let child = doc
+        .get_map("work")
+        .insert_container("task", LoroMap::new())?;
+    // Both candidate parents already have arena indices before the import.
+    doc.get_map("archive").insert("year", 2026)?;
+    doc.commit();
+    let path = doc.get_path_to_container(&child.id());
+    assert!(path.is_some());
+    let before = DocSnapshot::of(&doc);
+
+    let other = doc_with_peer(7);
+    other
+        .get_map("archive")
+        .insert_container("task", LoroMap::new())?;
+    other.commit();
+    let json = other.export_json_updates(&Default::default(), &other.oplog_vv())?;
+    let updates = other.export(ExportMode::all_updates())?;
+    let id = ID::new(7, 0);
+    assert_rejected_used_op_id(&doc, doc.import_json_updates(json), id, &before);
+    assert_eq!(doc.get_path_to_container(&child.id()), path);
+    assert_rejected_used_op_id(&doc, doc.import(&updates), id, &before);
+    assert_eq!(doc.get_path_to_container(&child.id()), path);
+
+    let concurrent = doc_with_peer(8);
+    concurrent.get_map("work").insert("other", true)?;
+    let detail =
+        doc.import_batch_detailed(&[updates, concurrent.export(ExportMode::all_updates())?])?;
+    assert_eq!(
+        detail.blobs[0],
+        ImportBlobOutcome::Failed(LoroError::UsedOpID { id })
+    );
+    assert!(matches!(detail.blobs[1], ImportBlobOutcome::Imported(_)));
+    assert!(detail.rollback_error.is_none());
+    assert_eq!(doc.get_path_to_container(&child.id()), path);
+    assert!(!child.is_deleted());
+    child.insert("title", "draft")?;
+    doc.commit();
+    assert_eq!(deep_json(&doc)["work"]["task"]["title"], "draft");
+    assert_eq!(deep_json(&doc)["work"]["other"], true);
+    Ok(())
+}
+
 /// The reproduction from loro-dev/loro#1118: `history` and `other` both wrote
 /// 7@0..=1, and `other` went on to 7@2. The import used to trim the known part of
 /// `other`'s change and apply its tail (an insert at position 2) on top of
