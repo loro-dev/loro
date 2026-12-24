@@ -577,6 +577,101 @@ fn undo_inside_an_import_callback_uses_the_receipt_just_committed() -> loro::Lor
 }
 
 #[test]
+fn recording_a_commit_precedes_even_earlier_public_subscriptions() -> loro::LoroResult<()> {
+    let doc = peer(1);
+    let text = doc.get_text("text");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    let _root = doc.subscribe_root(Arc::new(move |_| seen.lock().unwrap().push("root")));
+    let seen = log.clone();
+    let _container = doc.subscribe(
+        &text.id(),
+        Arc::new(move |_| seen.lock().unwrap().push("text")),
+    );
+
+    let mut undo = loro::UndoManager::new(&doc);
+    let seen = log.clone();
+    undo.set_on_push(Some(Box::new(move |_, _, event| {
+        assert!(event.is_some());
+        seen.lock().unwrap().push("push");
+        loro::UndoItemMeta::new()
+    })));
+    text.insert(0, "a")?;
+    doc.commit();
+    assert_eq!(log.lock().unwrap().as_slice(), ["push", "text", "root"]);
+    Ok(())
+}
+
+#[test]
+fn commits_from_pop_and_opposite_push_follow_the_undo() -> loro::LoroResult<()> {
+    for (nested, excluded) in [(true, false), (true, true), (false, false)] {
+        let doc = peer(1);
+        let map = doc.get_map("sync");
+        let mut undo = loro::UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        if excluded {
+            undo.add_exclude_origin_prefix("hook");
+        }
+        let pop = doc.clone();
+        undo.set_on_pop(Some(Box::new(move |_, _, _| {
+            record_receipt(&pop, "hook-pop");
+        })));
+        let push = doc.clone();
+        undo.set_on_push(Some(Box::new(move |kind, _, _| {
+            if kind == loro::UndoOrRedo::Redo {
+                record_receipt(&push, "hook-push");
+            }
+            loro::UndoItemMeta::new()
+        })));
+        record_receipt(&doc, "before");
+
+        let undo = Arc::new(Mutex::new(undo));
+        let manager = undo.clone();
+        let (_log, events) = record_root_origins(&doc);
+        let trigger = doc.subscribe_root(Arc::new(move |event| {
+            if nested && event.origin == "start" {
+                assert!(manager.lock().unwrap().undo().unwrap());
+            }
+        }));
+        record_receipt(&doc, "start");
+        drop(trigger);
+        let mut undo = undo.lock().unwrap();
+        if !nested {
+            assert!(undo.undo()?);
+        }
+        undo.set_on_pop(None);
+        undo.set_on_push(None);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["start", "undo", "hook-pop", "hook-push"]
+        );
+        assert!(map.get("start").is_none());
+        assert!(map.get("hook-pop").is_some());
+        assert!(map.get("hook-push").is_some());
+
+        if excluded {
+            assert_eq!((undo.undo_count(), undo.redo_count()), (1, 1));
+            assert!(undo.redo()?);
+            assert!(map.get("start").is_some());
+            assert_eq!(map.len(), 4);
+        } else {
+            assert_eq!((undo.undo_count(), undo.redo_count()), (3, 0));
+            for key in ["hook-push", "hook-pop", "before"] {
+                assert!(undo.undo()?);
+                assert!(map.get(key).is_none());
+            }
+            assert!(!undo.undo()?);
+            for key in ["before", "hook-pop", "hook-push"] {
+                assert!(undo.redo()?);
+                assert!(map.get(key).is_some());
+            }
+            assert!(!undo.redo()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn commits_from_on_push_reach_both_managers_in_order() -> loro::LoroResult<()> {
     let doc = peer(1);
     let mut a = loro::UndoManager::new(&doc);

@@ -45,6 +45,12 @@ on the emitting thread.
    If an undo manager's `on_push` hook commits another edit, `from_hooks`
    holds it until every manager has seen the current event. This avoids
    calling back into the manager while it is still recording its checkpoint.
+   `UndoManager::perform` also defers edits from `on_pop` and the opposite
+   stack's `on_push` with `UndoHookEvents`. The inverse ends at the counter
+   sampled before either hook. The guard drains their edits after
+   the manager releases its borrows and resets `processing_undo`, even on
+   unwind. Otherwise a commit can borrow the manager recursively or
+   become part of the inverse.
 2. Public subscribers receive the event in order, containers before the root.
    A callback can enqueue another event on this document, even for a
    different container. Only the outer call drains `pending`. Previously a
@@ -52,12 +58,23 @@ on the emitting thread.
    counters at `UndoManagerInner::record_checkpoint_at`. It could also keep
    retrying an earlier text event while its subscriber was still running.
 
+This order applies even to public callbacks registered before a manager.
+They used to run before `on_push` in some cases. Capture the editor selection
+before committing if `on_push` saves it. A cache maintained by a public
+subscriber still has the previous selection. Pause recording or configure
+excluded origins before committing to skip an edit. Doing either in the
+callback affects later commits. Calling `clear()` there also removes the
+current step.
+
 Public subscribers are selected at delivery. For example, if a text
 callback subscribes to the map, commits to it and drops the subscription
 before returning, the temporary subscriber misses the queued map event.
 A subscriber added after that commit but before delivery can receive it.
-The WASM wrapper already queues JS callbacks separately
-(`crates/loro-wasm/src/lib.rs`, `put_js_value_in_pending_queue`).
+Avoid double-applying an edit by letting the outer call return before reading
+the current value and subscribing to future changes. The WASM wrapper queues
+JS callbacks separately (`crates/loro-wasm/src/lib.rs`,
+`put_js_value_in_pending_queue`). It also queues `onPush` before public
+subscriptions for a local edit.
 
 The queue lock is released before calling subscribers. Each emitting thread
 drains its own queue in order and removes its entry before `DeferredPanic`
@@ -103,4 +120,6 @@ lost events and hung the other thread.
 checks that delivery completes and the root sees a continuous version sequence.
 `crates/loro/tests/contracts/events_subscriptions.rs` covers undo and redo
 after nested commits and inside a queued import callback, including excluded
-origins, pause, grouping and two managers observing an edit from `on_push`.
+origins, pause, grouping, two managers observing an edit from `on_push`,
+and edits from both hooks during undo. The panic tests also check that
+a panicking `on_pop` still delivers its commit and preserves the original panic.

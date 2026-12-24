@@ -3468,6 +3468,9 @@ impl UndoManager {
             inner.processing_inverses = Some(Vec::new());
             inner.stack_mut(kind).pop()
         };
+        // Drop after the manager borrows and the processing flag are
+        // released, including when a user hook unwinds.
+        let _hook_events;
         let guard = ProcessingUndoGuard::new(self.inner.clone());
 
         let mut executed = false;
@@ -3546,7 +3549,9 @@ impl UndoManager {
             }
             drop(outcome.commit);
             self.finish_text_style_coverage_rechecks(doc, &outcome.touched_text_styles);
-            let committed_counter = get_counter_end(doc, self.peer());
+            // A commit made by on_pop is a separate edit. Capture the end
+            // of this inverse before either hook can advance the counter.
+            let new_counter = get_counter_end(doc, self.peer());
             {
                 let inner = self.lock_inner();
                 {
@@ -3556,10 +3561,13 @@ impl UndoManager {
                     // callbacks (`on_pop`/`on_push`), so a callback panic cannot
                     // cause a later checkpoint to swallow these committed ops or
                     // leave stale `remap_bytes == 0` blocking cleanup.
-                    inner.next_counter = committed_counter;
+                    inner.next_counter = new_counter;
                     let remap_bytes = inner.tables.lock().estimated_bytes();
                     inner.remap_bytes = remap_bytes;
                     inner.record_removed_span(span.span);
+                    if inner.on_pop.is_some() || inner.on_push.is_some() {
+                        _hook_events = doc.observer.defer_undo_hooks();
+                    }
                     // The containers the step recreated start with what the
                     // stacks recorded for their originals.
                     if !outcome.new_copies.is_empty() {
@@ -3599,7 +3607,6 @@ impl UndoManager {
                     inner.borrow_mut().last_popped_selection = Some(span.meta.cursors);
                 }
             }
-            let new_counter = get_counter_end(doc, self.peer());
             if end_counter != new_counter {
                 let inner = self.lock_inner();
                 let opposite = kind.opposite();

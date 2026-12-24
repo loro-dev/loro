@@ -2,4 +2,6 @@
 "loro-crdt": patch
 ---
 
-Fix undo and redo after nested commits from synchronous Rust and native subscription callbacks. Undo managers record commits before public callbacks run. Nested notifications now reach public subscribers in order, including across containers. Subscribers are selected when each queued event is delivered.
+Fix undo and redo after nested commits in synchronous Rust and native callbacks. Public subscribers receive nested events in order. Subscriptions are checked when each event is delivered.
+
+For local edits, the undo listener (`onPush` in JavaScript, registered with `set_on_push` in Rust) now runs before container and document subscriptions, even if you subscribed first. If you save a selection in undo metadata, capture it in the editor before committing. A cache updated by a subscription still holds the previous selection. Pause recording or set up excluded origins before committing to skip an edit.

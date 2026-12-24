@@ -64,11 +64,73 @@ struct ObserverInner {
 
 struct Emission {
     thread: usize,
-    // While an undo manager is calling its on_push hook, nested commits
-    // wait until every manager has seen the current event.
+    // A commit from an undo hook waits for the current stack change
+    // and any notifications to other managers to finish.
     notifying_undo: bool,
     from_hooks: VecDeque<DocDiff>,
     pending: VecDeque<DocDiff>,
+}
+
+impl Emission {
+    /// Start notifying managers, or provide the active hook queue if a
+    /// manager is already handling a push or pop on this thread.
+    fn begin(
+        emitting: &mut SmallVec<[Emission; 1]>,
+        thread: usize,
+    ) -> Result<bool, &mut VecDeque<DocDiff>> {
+        if let Some(i) = emitting.iter().position(|e| e.thread == thread) {
+            let active = &mut emitting[i];
+            if active.notifying_undo {
+                return Err(&mut active.from_hooks);
+            }
+            active.notifying_undo = true;
+            return Ok(false);
+        }
+        emitting.push(Emission {
+            thread,
+            notifying_undo: true,
+            from_hooks: VecDeque::new(),
+            pending: VecDeque::new(),
+        });
+        Ok(true)
+    }
+}
+
+/// While undo/redo invokes its hooks outside an event, hold any commits
+/// they make until the manager has finished updating the opposite stack.
+pub(crate) struct UndoHookEvents<'a> {
+    observer: &'a Observer,
+    thread: usize,
+    outer: bool,
+}
+
+impl Drop for UndoHookEvents<'_> {
+    fn drop(&mut self) {
+        let event = {
+            let mut emitting = self.observer.inner.emitting.lock();
+            let i = emitting
+                .iter()
+                .position(|e| e.thread == self.thread)
+                .unwrap();
+            let Some(event) = emitting[i].from_hooks.pop_front() else {
+                if self.outer {
+                    emitting.swap_remove(i);
+                } else {
+                    emitting[i].notifying_undo = false;
+                }
+                return;
+            };
+            event
+        };
+
+        // Even if a hook panicked after committing, deliver the edit
+        // without replacing the original panic.
+        let mut panic = DeferredPanic::default();
+        panic.run(|| self.observer.dispatch(self.thread, self.outer, event));
+        if !std::thread::panicking() {
+            panic.resume();
+        }
+    }
 }
 
 pub struct Observer {
@@ -123,28 +185,29 @@ impl Observer {
         self.inner.root_subs.is_empty_fast() && self.inner.container_subs.is_empty_fast()
     }
 
-    pub(crate) fn emit(&self, mut event: DocDiff) {
+    pub(crate) fn defer_undo_hooks(&self) -> Option<UndoHookEvents<'_>> {
         let thread = crate::sync::thread_mark();
-        let outer = {
-            let mut emitting = self.inner.emitting.lock();
-            if let Some(active) = emitting.iter_mut().find(|e| e.thread == thread) {
-                if active.notifying_undo {
-                    active.from_hooks.push_back(event);
-                    return;
-                }
-                active.notifying_undo = true;
-                false
-            } else {
-                emitting.push(Emission {
-                    thread,
-                    notifying_undo: true,
-                    from_hooks: VecDeque::new(),
-                    pending: VecDeque::new(),
-                });
-                true
+        let outer = Emission::begin(&mut self.inner.emitting.lock(), thread).ok()?;
+        Some(UndoHookEvents {
+            observer: self,
+            thread,
+            outer,
+        })
+    }
+
+    pub(crate) fn emit(&self, event: DocDiff) {
+        let thread = crate::sync::thread_mark();
+        let outer = match Emission::begin(&mut self.inner.emitting.lock(), thread) {
+            Ok(outer) => outer,
+            Err(queue) => {
+                queue.push_back(event);
+                return;
             }
         };
+        self.dispatch(thread, outer, event);
+    }
 
+    fn dispatch(&self, thread: usize, outer: bool, mut event: DocDiff) {
         // A public callback can commit and immediately undo, resume or end
         // a group. Give every manager the commit before returning to it.
         // Keep the outer event on the stack in the non-recursive case.
