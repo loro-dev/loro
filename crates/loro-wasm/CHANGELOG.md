@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.21.3
+
+### Patch Changes
+
+- 416b334: `forkAt` accepts frontiers where one id is an ancestor of another again (#1426). Since 1.21.0 it failed with `DecodeDataCorruptionError` when the ancestor was not the last op of its peer. Rust `snapshot_at` and state-only exports at such frontiers can be imported again. Shallow exports accept a retained root id alongside its descendant.
+- db2c2fd: Importing an update that creates a cycle in container parent links now returns a decode error and leaves the document usable, including after reopening a snapshot or forking a document (#1446). Rejected updates preserve existing container paths. Children created by pending updates become accessible once their dependencies arrive.
+- 60b4ea7: Fix snapshots that failed to reopen after importing unknown container types
+  16–127. Updates with type codes 128–255 now return an error on import because
+  the snapshot format reserves the high bit for root IDs (#1445).
+- 19f73f1: Fix undo and redo after nested commits in synchronous Rust and native callbacks. Public subscribers receive nested events in order. Subscriptions are checked when each event is delivered.
+
+  For local edits, the undo listener (`onPush` in JavaScript, registered with `set_on_push` in Rust) now runs before container and document subscriptions, even if you subscribed first. If you save a selection in undo metadata, capture it in the editor before committing. A cache updated by a subscription still holds the previous selection. Pause recording or set up excluded origins before committing to skip an edit.
+
+  In Rust and native bindings, writes inside undo hooks count as new edits even when the hook leaves them uncommitted. To keep redo history, set an excluded origin and commit these writes inside the hook. Otherwise the next user edit can join the same transaction and be excluded too. After writing, let the hook return before operating any undo manager on the document.
+
+- 7a7f0c9: Fix a panic in `checkout`, `diff` and `revert_to` on a tree history where a move comes before the create of its target. `import` accepts such history, but retreating the create hit an assertion with the doc locks held.
+- b2f26c4: Preserve a collaborator's formatting or style removal when undoing several local formatting changes in succession.
+  Avoid redundant marks that could override a concurrent edit when both peers choose the same formatting. Keep redo working across equal styles and respect marks made while tracking is paused or excluded.
+- fe78710: Undoing a text style leaves other style keys and ranges alone. This prevents formatting from spreading to a collaborator's text. Undo also preserves a collaborator's later changes on characters restored after a deletion, including when recording was paused or an edit's origin was excluded.
+
+  Undo now targets the right characters when a subscriber edits the document or previews an older version while processing an import.
+
+- 1a57f29: Reject invalid, freed or foreign `VersionVector` objects in update exports and `exportJsonUpdates` before committing pending edits. Subclasses and transparent proxies, including Vue reactive references, remain supported. Use the original vector if a proxy hides its own properties or wraps a frozen object. To transfer a vector between WASM instances, call `vector.encode()` and `VersionVector.decode(bytes)`.
+
 ## 1.21.2
 
 ### Patch Changes
