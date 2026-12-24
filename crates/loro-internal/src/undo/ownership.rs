@@ -58,7 +58,9 @@ use super::{
     text_styles, tree_revive, DiffBatch,
 };
 use crate::{
-    container::{idx::ContainerIdx, list::list_op::InnerListOp},
+    container::{
+        idx::ContainerIdx, list::list_op::InnerListOp, richtext::richtext_state::StyleStepMatch,
+    },
     delta::{ResolvedMapValue, TreeExternalDiff},
     event::Diff,
     handler::ValueOrHandler,
@@ -89,6 +91,19 @@ impl<'a> Ownership<'a> {
     /// map key, a movable-list element's value, a text style key.
     pub(crate) fn owns_value(&self, winner: IdLp) -> bool {
         self.values.is_own_effective_op(&self.step, winner)
+    }
+
+    /// The step's mark, possibly restored by a subsequent undo or redo.
+    pub(crate) fn effective_style_op(&self, winner: IdLp) -> StyleStepMatch {
+        if !self.step.is_before(winner) {
+            return self.step.contains(winner).into();
+        }
+        let source = self.values.effective_op(&self.step, winner);
+        if self.step.contains(source) {
+            StyleStepMatch::Restored(source)
+        } else {
+            StyleStepMatch::Outside
+        }
     }
 
     /// Whether the step may revert `winner`, the op that places a

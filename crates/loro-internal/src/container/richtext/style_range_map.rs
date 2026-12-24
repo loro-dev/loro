@@ -1204,34 +1204,25 @@ impl StyleRangeMap {
         patches
     }
 
-    /// Visit the step's active marks and their entity ranges. If this
-    /// peer wrote the key again after the step, the new winner may be a
-    /// restore. Otherwise the visible winners suffice on this key.
-    pub(super) fn active_ranges_matching<'a>(
-        &'a self,
-        in_step: &dyn Fn(&StyleOp) -> bool,
+    /// Entity ranges `[start, end + 1)` of all active styles matching `pred`.
+    pub(super) fn active_ranges_matching(
+        &self,
+        pred: &dyn Fn(&StyleOp) -> bool,
         tree: &impl EntityTree,
-        mut visit: impl FnMut(Range<usize>, Option<&'a StyleOp>),
-    ) {
+    ) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
         for map in self.active_by_key.values() {
-            let mut has_later_local = None;
-            for active in map.values().rev() {
-                if !in_step(&active.op) {
-                    continue;
-                }
-                // First match is the last mark of the step for this key.
-                let check_restores = *has_later_local.get_or_insert_with(|| {
-                    map.values()
-                        .rev()
-                        .take_while(|other| other.op.lamport > active.op.lamport)
-                        .any(|other| other.op.peer == active.op.peer)
-                });
-                let range = self.active_span(active, tree);
-                if !range.is_empty() {
-                    visit(range, check_restores.then_some(active.op.as_ref()));
+            for active in map.values() {
+                if pred(&active.op) {
+                    let start = self.active_start_pos(active, tree);
+                    let end = tree.entity_index_of_leaf(active.end_leaf) + 1;
+                    if start < end {
+                        out.push(start..end);
+                    }
                 }
             }
         }
+        out
     }
 
     fn active_span(&self, active: &ActiveStyle, tree: &impl EntityTree) -> Range<usize> {
@@ -1380,33 +1371,6 @@ mod test {
             info: TextStyleInfoFlag::default(),
             value: loro_common::LoroValue::Bool(value),
         })
-    }
-
-    #[test]
-    fn restored_style_only_matches_the_hidden_step_range() {
-        let mut state = RichtextState::default();
-        state.insert_at_entity_index(0, BytesSlice::from_bytes(b"abc"), IdFull::new(1, 0, 0));
-        let base = new_style(4, "bold", false);
-        let step = new_style(6, "bold", true);
-        let mut later = new_style(8, "bold", true);
-        Arc::make_mut(&mut later).peer = step.peer;
-        // The later op covers the whole text. The step only covered b.
-        state.mark_with_entity_index(0..3, base.clone());
-        state.mark_with_entity_index(2..3, step.clone());
-        state.mark_with_entity_index(0..7, later);
-
-        let in_step = |op: &StyleOp| op.idlp() == step.idlp();
-        let plan = state
-            .undo_style_overrides(in_step, |_| true, &[], true)
-            .unwrap();
-        assert_eq!(plan.marks.len(), 1);
-        let mark = &plan.marks[0];
-        assert_eq!(mark.start..mark.end, 1..2);
-        assert_eq!(mark.restored, Some(base.idlp()));
-        // Even a matching value cannot override a collaborator's claim.
-        assert!(state
-            .undo_style_overrides(in_step, |_| false, &[], true)
-            .is_none());
     }
 
     #[test]

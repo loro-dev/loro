@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-12-18.
+Verified against code 2026-12-24.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -234,7 +234,8 @@ The pieces:
 - `provenance::ProvenanceCore::is_own_effective_op(&self, &StepOps, winner: IdLp)
   -> bool`: the rule. True when `winner`, or an op in its restore chain, is in
   the step, or the chain ends at an op of the step's peer; false when it ends
-  at another peer's op. One hash probe per restore in the chain.
+  at another peer's op. Each hop probes the restore table. A miss also checks
+  the compacted text-style runs, if any, with a binary search.
 - `ownership::Ownership { step, values, positions }`: the rule for one step.
   `owns_value(winner)` for map keys, list values and text styles;
   `owns_position(winner)` for list elements and tree nodes. Two `ProvenanceCore`
@@ -271,13 +272,38 @@ The pieces:
   `UndoManager::tables` (`UndoTables`), is counted in `undo_bytes`
   (`UndoManager::used_bytes()`), and is bounded/pruned via `PruneState` /
   `LinkState` during `UndoManagerInner::reconcile_tables` (and cleared when both
-  stacks empty, on checkout while not paused, or on peer-id change). Plain
-  local restores are omitted unless chained; single-winner targets supersede
-  prior entries in O(1); covered text-style ops are pinned only by older live
-  steps with overlapping CRDT anchors (`TextStyleCoverageIndex`). Undoing and
+  stacks empty, on checkout while not paused, or on peer-id change). A text
+  style records even a plain local source so later steps can distinguish
+  an actual restore from another write of the same value. Other targets omit
+  plain local restores unless chained. Single-winner targets supersede prior
+  entries in O(1). Undoing and
   redoing a large recreated container still logs entries for the live restore
   chain while those steps remain on the stacks, subject to `max_undo_bytes`
   eviction.
+
+**Covered text styles.** A restore can stop winning on every character and
+still decide the style of a future insertion between its anchors. Repeated
+undo/redo can leave many such restores of the same remote mark pinned by one
+older undo step. Discarding all but the newest would lose the writer when a
+late insertion lands inside an older pair of anchors.
+
+`ProvenancePair::recheck_text_style_coverage` checks which older steps still
+need that link. For a local winner a step needs it only if that step wrote
+one of the ops in the restore chain. A remote winner must stay protected
+from all older steps with overlapping anchors. Unknown steps and remapped
+containers retain the conservative check.
+
+After chain compression, `ProvenanceCore::compact_pinned_styles` shares a link
+only for restores whose own counter windows have expired, which point directly
+to the same original op and depend on identical still-live pins. These pins
+can only expire. A `PinnedStyleRun` records the first and last Lamport and the exact
+spacing between writes by one peer. Only ids actually added to the run match.
+Gaps of a different size start a new run. Unpaired and out-of-order writes keep
+ordinary links. The first link owns the pins and expires with the run. A new
+restore referencing a compacted op copies its source directly so it survives
+the old pins' eviction. Run capacity counts toward `max_undo_bytes`. Interleaved
+sources or changing gaps can still cost space proportional to the number of
+pinned restores.
 
 **Tree positions.** A tree diff item says where a node goes, not which op put
 it there before. So the op that placed a node is noted when the inverse is

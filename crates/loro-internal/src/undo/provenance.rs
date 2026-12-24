@@ -330,10 +330,25 @@ fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
     }
 }
 
+/// Consecutive equal gaps in the ids of fully covered style restores.
+/// `first` keeps the ordinary link and owns the pins for this run. Both
+/// endpoints are inclusive. Intervening ids off the exact stride are holes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinnedStyleRun {
+    first: IdLp,
+    last: Lamport,
+    stride: Lamport,
+}
+
 /// Core restore provenance table shared by values and positions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProvenanceCore {
     restored_from: FxHashMap<IdLp, RestoreLink>,
+    /// Sorted, disjoint, append-only until the representative's pins expire.
+    pinned_styles: Vec<PinnedStyleRun>,
+    /// Reconsider the last unpaired id with the next batch. Older links
+    /// that expire out of order keep their ordinary hash entries.
+    last_candidate: Lamport,
     /// Latest non-superseded restore op per single-winner target.
     latest_single: FxHashMap<SingleTargetKey, IdLp>,
     prune_state: PruneState,
@@ -364,7 +379,10 @@ impl ProvenanceCore {
         }
         let singles =
             self.latest_single.capacity() * std::mem::size_of::<(SingleTargetKey, IdLp)>();
-        links + pinned + singles
+        links
+            + pinned
+            + singles
+            + self.pinned_styles.capacity() * std::mem::size_of::<PinnedStyleRun>()
     }
 
     #[cfg(test)]
@@ -480,6 +498,82 @@ impl ProvenanceCore {
         }
     }
 
+    fn pinned_style(&self, op: IdLp) -> Option<&RestoreLink> {
+        let i = self.pinned_styles.partition_point(|r| r.last < op.lamport);
+        let run = self.pinned_styles.get(i)?;
+        (op.peer == run.first.peer
+            && op.lamport > run.first.lamport
+            && (op.lamport - run.first.lamport).is_multiple_of(run.stride))
+        .then(|| &self.restored_from[&run.first])
+    }
+
+    /// Once a restore's own lifetime has ended, only older steps can need
+    /// its original writer, e.g. for a concurrent insert between two anchors.
+    /// Links to the same writer kept by the same live steps may share one
+    /// entry. Pruned stack items never return under their original ids.
+    fn compact_pinned_styles(&mut self, ready: &mut [IdLp], live: &[NonEmptySpan]) -> usize {
+        fn pins<'a>(
+            link: &'a RestoreLink,
+            live: &'a [NonEmptySpan],
+        ) -> impl Iterator<Item = &'a NonEmptySpan> {
+            let LinkState::Superseded {
+                pinned_by: Some(pins),
+                ..
+            } = &link.state
+            else {
+                unreachable!("only covered styles have pinned links")
+            };
+            pins.iter().filter(|&&pin| overlaps_any(live, pin))
+        }
+
+        let count = self.pinned_styles.len();
+        self.pinned_styles
+            .retain(|run| self.restored_from.contains_key(&run.first));
+        if self.pinned_styles.len() < count
+            && self.pinned_styles.len() * 2 < self.pinned_styles.capacity()
+        {
+            self.pinned_styles.shrink_to_fit();
+        }
+
+        ready.sort_unstable();
+        let Some(last) = ready.last() else { return 0 };
+        self.last_candidate = last.lamport;
+        let mut head = self.pinned_styles.last().map(|run| run.first);
+        let mut removed = 0;
+        for &id in ready.iter() {
+            debug_assert!(self
+                .pinned_styles
+                .last()
+                .is_none_or(|r| r.last < id.lamport));
+            let Some(first) = head else {
+                head = Some(id);
+                continue;
+            };
+            let a = &self.restored_from[&first];
+            let b = &self.restored_from[&id];
+            if first.peer != id.peer || a.source != b.source || !pins(a, live).eq(pins(b, live)) {
+                head = Some(id);
+                continue;
+            }
+            if let Some(run) = self.pinned_styles.last_mut().filter(|r| r.first == first) {
+                if id.lamport - run.last != run.stride {
+                    head = Some(id);
+                    continue;
+                }
+                run.last = id.lamport;
+            } else {
+                self.pinned_styles.push(PinnedStyleRun {
+                    first,
+                    last: id.lamport,
+                    stride: id.lamport - first.lamport,
+                });
+            }
+            self.restored_from.remove(&id);
+            removed += 1;
+        }
+        removed
+    }
+
     /// Compress restore chains past intermediate hops that no live or future
     /// step can contain, and drop superseded entries whose lifetime no live
     /// step overlaps (and whose overlapping older style steps have left the
@@ -528,7 +622,8 @@ impl ProvenanceCore {
 
         let mut removed = false;
         if superseded_count > 0 {
-            self.restored_from.retain(|_, link| {
+            let mut ready = SmallVec::<[IdLp; 4]>::new();
+            self.restored_from.retain(|&id, link| {
                 let LinkState::Superseded {
                     valid_until,
                     pinned_by,
@@ -536,11 +631,11 @@ impl ProvenanceCore {
                 else {
                     return true;
                 };
-                let mut kept = false;
                 let window = NonEmptySpan::from_clamped(link.written.start, *valid_until);
-                if overlaps_any(live_spans, window) {
+                let in_window = overlaps_any(live_spans, window);
+                let mut kept = in_window;
+                if in_window {
                     extend_hull(&mut next_watch, window);
-                    kept = true;
                 }
                 if let Some(pins) = pinned_by.as_deref() {
                     for &pin in pins {
@@ -551,16 +646,31 @@ impl ProvenanceCore {
                     }
                 }
                 if kept {
+                    // Preserve live chain hops and all writes that any
+                    // current or future step could still contain.
+                    if !in_window && id.lamport >= self.last_candidate {
+                        ready.push(id);
+                    }
                     return true;
                 }
                 superseded_count -= 1;
                 removed = true;
                 false
             });
+            // An intermediate restore may still be a live step. Only
+            // share links that point all the way to their original op.
+            ready.retain(|id| {
+                let source = self.restored_from[id].source;
+                !self.restored_from.contains_key(&source)
+            });
+            let packed = self.compact_pinned_styles(&mut ready, live_spans);
+            superseded_count -= packed;
+            removed |= packed > 0;
         }
 
         if self.restored_from.is_empty() {
             self.restored_from = FxHashMap::default();
+            self.last_candidate = 0;
             self.latest_single = FxHashMap::default();
             self.prune_state = PruneState::Idle;
         } else {
@@ -588,6 +698,7 @@ impl ProvenanceCore {
         written_span: NonEmptySpan,
         single_key: Option<SingleTargetKey>,
         restored_op: Option<IdLp>,
+        keep_local_style: bool,
     ) -> bool {
         let Some(restored_op) = restored_op else {
             // Reverted to unset / no-style: supersedes any previous restore on
@@ -605,11 +716,14 @@ impl ProvenanceCore {
             "undo provenance: {written:?} cannot restore the later {restored_op:?}"
         );
 
+        // A compacted hop has expired and points directly to a terminal op.
+        // Copy the source so a new link survives expiry of the old pins.
+        let restored_op = self
+            .pinned_style(restored_op)
+            .map_or(restored_op, |link| link.source);
         let is_chain = self.restored_from.contains_key(&restored_op);
-        if !is_chain && restored_op.peer == written.peer {
-            // A restore of a plain local op always ends at this peer, so we
-            // don't store it, while still superseding any prior remote restore
-            // on the same single-winner target.
+        if !is_chain && restored_op.peer == written.peer && !keep_local_style {
+            // Only text styles need the exact local restore source.
             if let Some(key) = single_key {
                 self.supersede_single(&key, written_span.end);
             }
@@ -681,23 +795,31 @@ impl ProvenanceCore {
     /// - `false` if it ends at another peer's op, also when this peer's undo
     ///   or redo wrote that value back.
     ///
-    /// Cost: one hash probe per restore in the chain (usually zero or one).
+    /// One hash probe per restore, then a binary search of covered style
+    /// runs (if any) on a miss. A run always points to a terminal op.
     pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
-        let mut op = winner;
-        loop {
-            if step.contains(op) {
-                return true;
-            }
-            match self.restored_from.get(&op) {
-                Some(link) => op = link.source,
-                None => return op.peer == step.peer,
-            }
+        self.effective_op(step, winner).peer == step.peer
+    }
+
+    /// Stop at the first write of this step, even when that write was
+    /// itself a restore. Redo must recognize its undo's own write.
+    pub(super) fn effective_op(&self, step: &StepOps, mut op: IdLp) -> IdLp {
+        while !step.contains(op) {
+            let Some(link) = self
+                .restored_from
+                .get(&op)
+                .or_else(|| self.pinned_style(op))
+            else {
+                break;
+            };
+            op = link.source;
         }
+        op
     }
 }
 
 /// Text-style-only coverage index paired with [`ProvenancePair::values`].
-/// Positions never carry text styles, so they don't carry these fields.
+/// Positions never need coverage queries or a pin interning pool.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TextStyleCoverageIndex {
     /// Non-superseded restore ops per `(text_container, style_key)`.
@@ -775,9 +897,10 @@ impl ProvenancePair {
 
     /// Re-check active text style restore ops on the `(text_container, style_key)`
     /// pairs touched by the undo/redo step that just applied. Any prior restore
-    /// op that now wins on zero text characters is marked superseded, pinned
-    /// only by older live steps whose CRDT style anchor span overlaps it (or
-    /// conservatively when a step's style span is unknown / remapped).
+    /// op that now wins on zero text characters is marked superseded.
+    /// Expandable marks can still win on late inserts. Pin local sources
+    /// for the steps they restore and remote sources for steps with
+    /// overlapping anchors. Unknown and remapped steps stay conservative.
     pub(super) fn recheck_text_style_coverage(
         &mut self,
         state: &mut DocState,
@@ -830,31 +953,42 @@ impl ProvenancePair {
                                         continue;
                                     }
                                     let overlaps = match step {
-                                        OlderStyleStep::Unknown { .. } => true,
+                                        OlderStyleStep::Known { style_key: k, .. }
+                                            if k != style_key =>
+                                        {
+                                            false
+                                        }
+                                        OlderStyleStep::Known { container: c, .. }
+                                            if c != container =>
+                                        {
+                                            match_any_container
+                                        }
                                         OlderStyleStep::Known {
-                                            container: step_c,
-                                            style_key: step_k,
-                                            lamports,
+                                            lamports: Some((first, last)),
                                             ..
                                         } => {
-                                            if step_k != style_key {
-                                                false
-                                            } else if *step_c != *container {
-                                                match_any_container
+                                            let step = StepOps {
+                                                peer,
+                                                first: *first,
+                                                last: *last,
+                                            };
+                                            let source = self.values.effective_op(&step, op_id);
+                                            // A local restore matters only to the step it
+                                            // restores. A remote value still protects any
+                                            // older step with overlapping style anchors.
+                                            if source.peer == peer {
+                                                step.contains(source)
                                             } else {
-                                                match lamports {
-                                                    Some((first_lp, last_lp)) => inner
-                                                        .has_active_style_overlapping(
-                                                            &key,
-                                                            peer,
-                                                            *first_lp,
-                                                            *last_lp,
-                                                            span.clone(),
-                                                        ),
-                                                    None => true,
-                                                }
+                                                inner.has_active_style_overlapping(
+                                                    &key,
+                                                    peer,
+                                                    *first,
+                                                    *last,
+                                                    span.clone(),
+                                                )
                                             }
                                         }
+                                        _ => true,
                                     };
                                     if overlaps {
                                         pins.push(step_span);
@@ -919,10 +1053,13 @@ impl ProvenancePair {
             ValueRestoreTarget::TextStyle { op, key } => (None, op, container.map(|c| (c, key))),
             ValueRestoreTarget::Copied(op) => (None, Some(op), None),
         };
-        if self
-            .values
-            .record_restore_inner(written, written_span, single_key, restored_op)
-        {
+        if self.values.record_restore_inner(
+            written,
+            written_span,
+            single_key,
+            restored_op,
+            text_style_key.is_some(),
+        ) {
             if let Some((c, style_key)) = text_style_key {
                 let entry = self
                     .text_styles
@@ -973,7 +1110,7 @@ impl ProvenancePair {
             PositionRestoreTarget::Copied(op) => (None, Some(op)),
         };
         self.positions
-            .record_restore_inner(written, written_span, single_key, restored_op);
+            .record_restore_inner(written, written_span, single_key, restored_op, false);
     }
 
     /// Record what a finished step's transaction logged
@@ -1062,6 +1199,102 @@ mod tests {
         pool.prune_dead();
         assert!(pool.entries.is_empty());
         assert_eq!(pool.estimated_extra_bytes(), 0);
+    }
+
+    #[test]
+    fn pinned_style_runs_preserve_exact_ops_and_references_after_eviction() {
+        let mut p = ProvenanceCore::default();
+        let local = |lp| IdLp::new(1, lp);
+        let (a, b, c) = (IdLp::new(2, 1), IdLp::new(2, 2), IdLp::new(3, 1));
+        let (x, y) = (span(0, 1), span(2, 3));
+        let links = [
+            (10, a, x),
+            (14, a, x),
+            (15, b, y),
+            (18, a, x),
+            (23, a, x),
+            (27, a, x), // gap changed
+            (31, b, x),
+            (35, b, x), // same author, different op
+            (39, c, x),
+            (43, c, x), // different author
+            (47, c, y),
+            (51, c, y), // different pin
+            (55, b, x),
+            (59, c, x),
+            (63, b, x), // interleaved origins
+        ];
+        for (lp, source, pin) in links {
+            let counter = lp as Counter;
+            p.record_restore_inner(
+                local(lp),
+                span(counter, counter + 1),
+                None,
+                Some(source),
+                true,
+            );
+            p.mark_superseded(local(lp), counter + 1, Some(Arc::from([pin])));
+        }
+
+        // 15 remains live inside the first run, then expires out of order.
+        assert!(p.prune(&[x, y, span(15, 16)]));
+        assert_eq!(p.pinned_styles.len(), 5);
+        p.prune(&[x, y]);
+        for lp in 0..65 {
+            let id = local(lp);
+            let found = p.restored_from.get(&id).or_else(|| p.pinned_style(id));
+            let expected = links.iter().find(|l| l.0 == lp).map(|l| l.1);
+            assert_eq!(found.map(|link| link.source), expected, "op {id:?}");
+            assert_eq!(
+                p.is_own_effective_op(&step(1, 0, 0), id),
+                expected.is_none()
+            );
+            assert!(p.pinned_style(IdLp::new(4, lp)).is_none());
+        }
+
+        // Restore both a representative and a compacted op. Neither new
+        // restore may depend on x after the step pinning the run leaves.
+        p.record_restore_inner(local(65), span(65, 66), None, Some(local(10)), true);
+        p.record_restore_inner(local(67), span(67, 68), None, Some(local(14)), true);
+        assert!(p.prune(&[y, span(65, 68)]));
+        assert_eq!(p.restored_from[&local(65)].source, a);
+        assert_eq!(p.restored_from[&local(67)].source, a);
+        assert!(!p.restored_from.contains_key(&local(10)));
+        assert!(p.pinned_style(local(14)).is_none());
+        assert_eq!(p.restored_from[&local(15)].source, b);
+        assert_eq!(p.pinned_style(local(51)).unwrap().source, c);
+        assert!(p.prune(&[span(65, 68)]));
+        assert_eq!(p.pinned_styles.capacity(), 0);
+        assert_eq!(p.restored_from.len(), 2);
+    }
+
+    #[test]
+    fn compacted_local_style_keeps_its_step_across_another_restore() {
+        let mut p = ProvenanceCore::default();
+        let local = |lp| IdLp::new(1, lp);
+        let initial = step(1, 1, 1);
+        let pin = span(0, 1);
+        for lp in [6, 10, 14] {
+            let counter = lp as Counter;
+            p.record_restore_inner(
+                local(lp),
+                span(counter, counter + 1),
+                None,
+                Some(local(1)),
+                true,
+            );
+            p.mark_superseded(local(lp), counter + 1, Some(Arc::from([pin])));
+            p.prune(&[pin]);
+        }
+        assert_eq!(p.pinned_styles.len(), 1);
+        assert_eq!(p.effective_op(&initial, local(10)), local(1));
+        assert_eq!(p.effective_op(&initial, local(12)), local(12));
+        p.record_restore_inner(local(20), span(20, 21), None, Some(local(10)), true);
+        assert_eq!(p.effective_op(&step(1, 20, 20), local(20)), local(20));
+        assert_eq!(p.effective_op(&initial, local(20)), local(1));
+        p.prune(&[span(20, 21)]);
+        assert!(p.pinned_styles.is_empty());
+        assert_eq!(p.restored_from[&local(20)].source, local(1));
     }
 
     #[test]

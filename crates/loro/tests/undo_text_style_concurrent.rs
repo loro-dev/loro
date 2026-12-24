@@ -511,6 +511,53 @@ fn repeated_undo_redo_keeps_a_collaborators_partial_clear() {
     }
 }
 
+/// Repeatedly restoring B's expandable mark should not evict A's oldest
+/// step. A late insertion can still land inside one of the covered marks.
+#[test]
+fn repeated_style_restores_keep_a_late_insert_under_a_small_undo_budget() {
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::Both, "ab");
+    let mut undo = undo_mgr(&a);
+    undo.set_max_undo_bytes(8 * 1024);
+    let text = a.get_text("text");
+    text.mark(0..2, "color", "red").unwrap();
+    a.commit();
+    send(&a, &b);
+    b.get_text("text").mark(0..1, "color", "yellow").unwrap();
+    b.commit();
+    send(&b, &a);
+    for color in ["green", "blue"] {
+        text.mark(0..1, "color", color).unwrap();
+        a.commit();
+    }
+
+    for round in 0..64 {
+        assert!(undo.undo().unwrap());
+        assert!(undo.undo().unwrap());
+        if round == 3 {
+            send(&a, &b);
+            b.get_text("text").insert(1, "x").unwrap();
+            b.commit();
+        }
+        assert!(undo.redo().unwrap());
+        assert!(undo.redo().unwrap());
+        assert_eq!(undo.undo_count(), 3, "lost the red step in round {round}");
+    }
+
+    assert!(undo.undo().unwrap());
+    assert!(undo.undo().unwrap());
+    send(&b, &a);
+    assert!(undo.undo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([
+            { "insert": "ax", "attributes": { "color": "yellow" } },
+            { "insert": "b" },
+        ])
+    );
+    send(&a, &b);
+    assert_eq!(delta(&a), delta(&b));
+}
+
 /// Adjacent ranges that an undo writes back to the same value from different
 /// peers' ops stay separate writes, each with its own writer: A marks `x`
 /// blue, B marks `y` blue, A marks `xy` red. The first undo brings both blues

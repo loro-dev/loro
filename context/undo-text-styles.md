@@ -54,18 +54,20 @@ the next undo to the positional diff would show yellow but lose B's identity.
 Undoing red could then erase yellow. The diff can also miss a concurrent
 style that lost to green.
 
-Plain local restores have no entry in the provenance table. On a key with a
-later local write, `StyleRangeMap::active_ranges_matching` supplies the step's
-anchor boundaries. `Decider::range` follows these during its forward walk.
-Where a later local winner has the same value as the last mark of this step
-covering the character, `Decider::restored` applies rule 2. The ownership check
-still protects a collaborator's restored value even when its color matches.
-A step can contain overlapping marks and a single visible run can hide several
-earlier ranges. Compare each key on each of those ranges separately. The
-temporary boundaries and active sets live only for this walk. For K step
-marks on keys the local peer wrote again, sorting and tracking the
-boundaries costs O(K log K) time and O(K) temporary space. This leaves the
-undo manager's storage for local restores unchanged.
+`Ownership::effective_style_op` first tests whether the step wrote the winner
+directly. For a later winner by this peer it follows only the links recorded
+by successful undo and redo transactions (`ProvenanceCore::effective_op`).
+It stops at the first op in the step, so redo still recognizes its own undo.
+If a later winner restored the step, `Decider::range` excludes the step and
+the intervening local writes that were undone. Another peer's candidate may
+then win. A plain edit that happens to write the same style has no such link.
+For instance, an explicit mark applied while tracking was paused can still
+protect text inserted inside an older mark of the same color.
+
+The range search and the winner check use the same `StyleStepMatch`. Direct
+membership queries need only a boolean. See [undo-log.md](undo-log.md),
+"Covered text styles", for how repeated restores share entries and how long
+the links stay live.
 
 Why the copy is checked: a text an earlier undo recreated is a new container.
 The step's style ops are in the old one, so rule 2 never applies there, but the

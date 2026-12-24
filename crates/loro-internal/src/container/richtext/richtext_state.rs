@@ -6,7 +6,7 @@ use generic_btree::{
 use loro_common::{
     Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
 };
-use loro_common::{FxHashMap, FxHashSet, OrderedSet};
+use loro_common::{FxHashMap, FxHashSet};
 use query::{ByteQuery, ByteQueryT};
 use serde::{ser::SerializeStruct, Serialize};
 use smallvec::SmallVec;
@@ -79,16 +79,45 @@ pub(crate) struct StyleMark {
     pub(crate) restored: Option<IdLp>,
 }
 
+/// A checkout can test direct membership. Undo and redo can also encounter
+/// a later mark that restores a mark of the step being reverted.
+#[derive(Clone, Copy)]
+pub(crate) enum StyleStepMatch {
+    Outside,
+    Direct,
+    Restored(IdLp),
+}
+
+impl From<bool> for StyleStepMatch {
+    fn from(in_step: bool) -> Self {
+        if in_step {
+            Self::Direct
+        } else {
+            Self::Outside
+        }
+    }
+}
+
+/// History queries supply a plain membership predicate. Undo also needs
+/// the original mark when it is a previous undo that wrote the winner.
+pub(crate) trait StyleStepMatcher: Fn(&StyleOp) -> Self::Match {
+    type Match: Into<StyleStepMatch>;
+}
+
+impl<F, T> StyleStepMatcher for F
+where
+    F: Fn(&StyleOp) -> T,
+    T: Into<StyleStepMatch>,
+{
+    type Match = T;
+}
+
 /// Accumulates [`UndoStyleOverrides`] style range by style range, in entity
 /// order.
 struct Decider<'a> {
     text: &'a RichtextState,
-    in_step: &'a dyn Fn(&StyleOp) -> bool,
+    in_step: &'a dyn Fn(&StyleOp) -> StyleStepMatch,
     may_revert: &'a dyn Fn(&StyleOp) -> bool,
-    // Undo may have replaced a step's visible winner with a new local
-    // op. Follow the step's own anchors alongside the current winners.
-    boundaries: &'a [(usize, AnchorType, &'a StyleOp)],
-    active: FxHashMap<&'a InternalString, OrderedSet<&'a StyleOp>>,
     ans: UndoStyleOverrides,
     /// The mark being extended for each key.
     open: FxHashMap<InternalString, StyleMark>,
@@ -97,57 +126,19 @@ struct Decider<'a> {
 impl<'a> Decider<'a> {
     fn new(
         text: &'a RichtextState,
-        in_step: &'a dyn Fn(&StyleOp) -> bool,
+        in_step: &'a dyn Fn(&StyleOp) -> StyleStepMatch,
         may_revert: &'a dyn Fn(&StyleOp) -> bool,
-        boundaries: &'a [(usize, AnchorType, &'a StyleOp)],
     ) -> Self {
         Self {
             text,
             in_step,
             may_revert,
-            boundaries,
-            active: FxHashMap::default(),
             ans: UndoStyleOverrides::default(),
             open: FxHashMap::default(),
         }
     }
 
     fn range(&mut self, range: Range<usize>, styles: &Styles, check_others: bool) {
-        // The winning styles may hide boundaries between marks of the
-        // step. The walk is forward, so each boundary is visited once.
-        let mut start = range.start;
-        while let Some(&(pos, anchor, op)) = self.boundaries.first() {
-            if pos >= range.end {
-                break;
-            }
-            if start < pos {
-                self.decide(start..pos, styles, check_others);
-                start = pos;
-            }
-            let active = self.active.entry(&op.key).or_default();
-            if anchor == AnchorType::Start {
-                active.insert(op);
-            } else {
-                active.remove(op);
-            }
-            self.boundaries = &self.boundaries[1..];
-        }
-        self.decide(start..range.end, styles, check_others);
-    }
-
-    /// Plain local restores carry no provenance. A later local winner
-    /// still represents the step where its last covering mark has the same
-    /// value. An undo that restored someone else's value remains theirs.
-    fn restored(&self, winner: &StyleOp) -> Option<IdLp> {
-        let op = self.active.get(&winner.key)?.last()?;
-        (op.peer == winner.peer
-            && op.lamport < winner.lamport
-            && op.value == winner.value
-            && (self.may_revert)(winner))
-        .then(|| op.idlp())
-    }
-
-    fn decide(&mut self, range: Range<usize>, styles: &Styles, check_others: bool) {
         if range.is_empty() {
             return;
         }
@@ -157,8 +148,8 @@ impl<'a> Decider<'a> {
         for (style_key, value) in styles.iter() {
             let winner = value.winner();
             let StyleKey::Key(key) = style_key;
-            let restored = self.restored(winner);
-            let writes = (self.in_step)(winner) || restored.is_some();
+            let source = (self.in_step)(winner);
+            let writes = !matches!(source, StyleStepMatch::Outside);
             // Another peer's op in effect, where the diff styles the text.
             let others = !writes && check_others && !(self.may_revert)(winner);
             if !writes && !others {
@@ -179,13 +170,15 @@ impl<'a> Decider<'a> {
                 let patches = style_ranges.latest_covering_without(
                     style_key,
                     range.clone(),
-                    // Exclude the later local writes already undone along
-                    // with the whole step. A concurrent mark may now win.
+                    // A later undo may have written this step's value back.
+                    // Neither that write nor the intervening writes it undid
+                    // should win again. Keep every other peer's candidates.
                     &|op| {
-                        (self.in_step)(op)
-                            || restored.is_some_and(|source| {
-                                op.peer == source.peer && op.lamport > source.lamport
-                            })
+                        if op.peer != winner.peer {
+                            return false;
+                        }
+                        matches!(source, StyleStepMatch::Restored(id) if op.lamport > id.lamport)
+                            || !matches!((self.in_step)(op), StyleStepMatch::Outside)
                     },
                     &self.text.tree,
                 );
@@ -2531,7 +2524,7 @@ impl RichtextState {
 
     pub(crate) fn undo_style_overrides(
         &self,
-        in_step: impl Fn(&StyleOp) -> bool,
+        in_step: impl StyleStepMatcher,
         may_revert: impl Fn(&StyleOp) -> bool,
         diff_styled: &[Range<usize>],
         has_step_ops: bool,
@@ -2541,7 +2534,7 @@ impl RichtextState {
             return None;
         }
         let len = self.len_entity();
-        let in_step: &dyn Fn(&StyleOp) -> bool = &in_step;
+        let in_step: &dyn Fn(&StyleOp) -> StyleStepMatch = &|op| in_step(op).into();
 
         let merge_ranges = |mut ranges: Vec<Range<usize>>| -> Vec<Range<usize>> {
             ranges.retain(|r| r.start < r.end);
@@ -2567,20 +2560,18 @@ impl RichtextState {
         let diff_merged = merge_ranges(diff_windows);
 
         let mut visit_windows = diff_merged.clone();
-        let mut boundaries = SmallVec::<[(usize, AnchorType, &StyleOp); 4]>::new();
         if has_step_ops {
-            style_ranges.active_ranges_matching(in_step, &self.tree, |r, shadowed| {
+            let step_ranges = style_ranges.active_ranges_matching(
+                &|op| !matches!(in_step(op), StyleStepMatch::Outside),
+                &self.tree,
+            );
+            for r in step_ranges {
                 visit_windows.push(r.start.min(len)..r.end.min(len));
-                if let Some(op) = shadowed {
-                    boundaries.push((r.start, AnchorType::Start, op));
-                    boundaries.push((r.end, AnchorType::End, op));
-                }
-            });
-            loro_common::compact_sort::sort_unstable_by_key(&mut boundaries, |b| b.0);
+            }
         }
         let visit_merged = merge_ranges(visit_windows);
 
-        let mut decide = Decider::new(self, in_step, &may_revert, &boundaries);
+        let mut decide = Decider::new(self, in_step, &may_revert);
         let mut done = 0usize;
         for w in &visit_merged {
             if w.end <= done {
@@ -2606,7 +2597,7 @@ impl RichtextState {
         }
         let ans = decide.finish();
         if cfg!(debug_assertions) {
-            let mut full_decide = Decider::new(self, in_step, &may_revert, &boundaries);
+            let mut full_decide = Decider::new(self, in_step, &may_revert);
             for (range, styles) in style_ranges.iter() {
                 let r = range.start.min(len)..range.end.min(len);
                 let check_others = diff_merged

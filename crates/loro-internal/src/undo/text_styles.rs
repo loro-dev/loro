@@ -154,7 +154,7 @@ pub(crate) fn restyle_text_diffs(
     if texts.is_empty() {
         return writes;
     }
-    let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
+    let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     for (cid, styled, has_step_ops) in texts {
         // The step's style ops may mark a text its diff does not name.
