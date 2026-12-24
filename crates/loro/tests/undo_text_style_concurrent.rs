@@ -399,6 +399,133 @@ fn successive_undos_keep_the_original_style_writer() {
     }
 }
 
+/// A and B concurrently chose the same red for "a". A's undo cannot
+/// broadcast another red: it would compete with B's next edit.
+#[test]
+fn undo_equal_concurrent_marks_does_not_override_a_later_clear() {
+    for expand in [
+        ExpandType::None,
+        ExpandType::After,
+        ExpandType::Before,
+        ExpandType::Both,
+    ] {
+        let (a, b) = styled_text_pair(3, 1, "color", expand, "ab");
+        let mut undo = undo_mgr(&a);
+        for doc in [&a, &b] {
+            doc.get_text("text").mark(0..1, "color", "red").unwrap();
+            doc.commit();
+        }
+        send(&a, &b);
+        send(&b, &a);
+        let before = a.oplog_vv();
+        let changed = undo.undo().unwrap();
+        // B hasn't received A's undo.
+        b.get_text("text").unmark(0..1, "color").unwrap();
+        b.commit();
+        let after = a.oplog_vv();
+        send(&b, &a);
+        send(&a, &b);
+        assert_eq!(delta(&a), json!([{ "insert": "ab" }]));
+        assert_eq!(delta(&b), delta(&a));
+        assert!(!changed);
+        assert_eq!(after, before);
+    }
+}
+
+/// In undoing the extension to "ab", "a" stays red. It still needs to
+/// refer back to the preceding local step so the next undo restores B's
+/// yellow with B's authorship, even after another undo/redo cycle.
+#[test]
+fn undo_equal_color_extension_preserves_the_underlying_writer() {
+    for group in [false, true] {
+        let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "ab");
+        let t = a.get_text("text");
+        let mut undo = undo_mgr(&a);
+        for (writer, other, color) in [(&a, &b, "red"), (&b, &a, "yellow"), (&a, &b, "red")] {
+            writer.get_text("text").mark(0..1, "color", color).unwrap();
+            writer.commit();
+            send(writer, other);
+        }
+        let first = delta(&a);
+        if group {
+            undo.group_start().unwrap();
+            t.mark(0..1, "color", "green").unwrap();
+            a.commit();
+        }
+        t.mark(0..2, "color", "red").unwrap();
+        a.commit();
+        if group {
+            undo.group_end();
+        }
+        send(&a, &b);
+        let end = delta(&a);
+        let yellow = json!([
+            { "insert": "a", "attributes": { "color": "yellow" } },
+            { "insert": "b" },
+        ]);
+        for _ in 0..2 {
+            for (redo, expected) in [
+                (false, &first),
+                (false, &yellow),
+                (true, &first),
+                (true, &end),
+            ] {
+                assert!(if redo { undo.redo() } else { undo.undo() }.unwrap());
+                assert_eq!(delta(&a), *expected);
+                if !redo && expected == &yellow {
+                    let before = a.oplog_vv();
+                    assert!(!undo.undo().unwrap());
+                    assert_eq!(a.oplog_vv(), before);
+                }
+                send(&a, &b);
+                assert_eq!(delta(&b), *expected);
+            }
+        }
+    }
+}
+
+/// One mark covers all of "abc". Under the equal red on "bc", the
+/// earlier red belongs to A on "b" and to B on "c".
+#[test]
+fn undo_equal_mark_resolves_each_characters_previous_writer() {
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::Both, "abc");
+    let mut undo = undo_mgr(&a);
+    for (writer, other, range, value) in [
+        (&a, &b, 0..3, "gray"),
+        (&b, &a, 1..3, "yellow"),
+        (&a, &b, 1..2, "red"),
+        (&b, &a, 2..3, "red"),
+        (&a, &b, 0..3, "red"),
+        (&a, &b, 1..3, "blue"),
+    ] {
+        writer.get_text("text").mark(range, "color", value).unwrap();
+        writer.commit();
+        send(writer, other);
+    }
+    let end = delta(&a);
+    for _ in 0..2 {
+        for _ in 0..4 {
+            assert!(undo.undo().unwrap());
+            send(&a, &b);
+        }
+        assert_eq!(
+            delta(&a),
+            json!([
+                { "insert": "a" },
+                { "insert": "b", "attributes": { "color": "yellow" } },
+                { "insert": "c", "attributes": { "color": "red" } },
+            ])
+        );
+        assert_eq!(delta(&a), delta(&b));
+        for _ in 0..4 {
+            assert!(undo.redo().unwrap());
+            send(&a, &b);
+        }
+        assert_eq!(delta(&a), end);
+        assert_eq!(delta(&a), delta(&b));
+    }
+}
+
 /// Undoing A's red on ab restores B's red on b. Redoing A's red
 /// changes the writer back, which lets A redo the yellow or the clear.
 #[test]

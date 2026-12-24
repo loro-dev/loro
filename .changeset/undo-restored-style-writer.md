@@ -3,4 +3,4 @@
 ---
 
 Preserve a collaborator's formatting or style removal when undoing several local formatting changes in succession.
-Keep redo working when the same formatting passes between authors, and respect explicit marks made while undo tracking is paused or excluded.
+Avoid redundant marks that could override a concurrent edit when both peers choose the same formatting. Keep redo working across equal styles and respect marks made while tracking is paused or excluded.
