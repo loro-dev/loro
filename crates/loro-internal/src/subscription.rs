@@ -47,9 +47,15 @@ impl ObserverActivity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RootGroup {
+    Undo,
+    Public,
+}
+
 #[derive(Default)]
 struct ObserverInner {
-    root_subs: SubscriberSet<(), Subscriber>,
+    root_subs: SubscriberSet<RootGroup, Subscriber>,
     container_subs: SubscriberSet<ContainerIdx, Subscriber>,
     // Each thread drains its own recursive emits and receives its own
     // callback panics. Most documents have just one emitter at a time.
@@ -58,6 +64,10 @@ struct ObserverInner {
 
 struct Emission {
     thread: usize,
+    // While an undo manager is calling its on_push hook, nested commits
+    // wait until every manager has seen the current event.
+    notifying_undo: bool,
+    from_hooks: VecDeque<DocDiff>,
     pending: VecDeque<DocDiff>,
 }
 
@@ -95,7 +105,15 @@ impl Observer {
     }
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
-        let (sub, enable) = self.inner.root_subs.insert((), callback);
+        self.subscribe_group(RootGroup::Public, callback)
+    }
+
+    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+        self.subscribe_group(RootGroup::Undo, callback)
+    }
+
+    fn subscribe_group(&self, group: RootGroup, callback: Subscriber) -> Subscription {
+        let (sub, enable) = self.inner.root_subs.insert(group, callback);
         enable();
         sub
     }
@@ -106,35 +124,61 @@ impl Observer {
     }
 
     pub(crate) fn emit(&self, mut event: DocDiff) {
-        // A container callback may commit to a different container before
-        // the root subscribers (including UndoManager) see the current diff.
-        // Queue for the entire delivery, even when the two targets are disjoint.
         let thread = crate::sync::thread_mark();
-        {
+        let outer = {
             let mut emitting = self.inner.emitting.lock();
             if let Some(active) = emitting.iter_mut().find(|e| e.thread == thread) {
-                active.pending.push_back(event);
-                return;
+                if active.notifying_undo {
+                    active.from_hooks.push_back(event);
+                    return;
+                }
+                active.notifying_undo = true;
+                false
+            } else {
+                emitting.push(Emission {
+                    thread,
+                    notifying_undo: true,
+                    from_hooks: VecDeque::new(),
+                    pending: VecDeque::new(),
+                });
+                true
             }
-            emitting.push(Emission {
-                thread,
-                pending: VecDeque::new(),
-            });
+        };
+
+        // A public callback can commit and immediately undo, resume or end
+        // a group. Give every manager the commit before returning to it.
+        // Keep the outer event on the stack in the non-recursive case.
+        let mut panic = DeferredPanic::default();
+        let mut next_public = None;
+        loop {
+            self.emit_root(RootGroup::Undo, &event, &mut panic);
+            let mut emitting = self.inner.emitting.lock();
+            let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
+            if outer && next_public.is_none() {
+                next_public = Some(event);
+            } else {
+                active.pending.push_back(event);
+            }
+            let Some(next) = active.from_hooks.pop_front() else {
+                active.notifying_undo = false;
+                break;
+            };
+            event = next;
         }
 
-        let mut panic = DeferredPanic::default();
-        loop {
+        // Public callbacks always finish the current event, including its
+        // root subscribers, before starting another one on this thread.
+        while let Some(event) = next_public {
             self.emit_inner(event, &mut panic);
             let mut emitting = self.inner.emitting.lock();
             let i = emitting
                 .iter()
                 .position(|e| e.thread == thread)
                 .expect("the outer emit owns this thread's queue");
-            let Some(next) = emitting[i].pending.pop_front() else {
+            next_public = emitting[i].pending.pop_front();
+            if next_public.is_none() {
                 emitting.swap_remove(i);
-                break;
-            };
-            event = next;
+            }
         }
         panic.resume();
     }
@@ -189,22 +233,27 @@ impl Observer {
             });
         }
 
-        if !inner.root_subs.is_empty_fast() {
-            let events: SmallVec<[&ContainerDiff; 4]> = doc_diff.diff.iter().collect();
-            panic.run(|| {
-                inner
-                    .root_subs
-                    .retain(&(), &mut |callback| {
-                        (callback)(DiffEvent {
-                            current_target: None,
-                            events: &events,
-                            event_meta: &doc_diff,
-                        });
-                        true
-                    })
-                    .unwrap()
-            });
+        self.emit_root(RootGroup::Public, &doc_diff, panic);
+    }
+
+    fn emit_root(&self, group: RootGroup, diff: &DocDiff, panic: &mut DeferredPanic) {
+        if self.inner.root_subs.is_empty_fast() {
+            return;
         }
+        let mut events: Option<SmallVec<[&ContainerDiff; 4]>> = None;
+        panic.run(|| {
+            self.inner
+                .root_subs
+                .retain(&group, &mut |callback| {
+                    callback(DiffEvent {
+                        current_target: None,
+                        events: events.get_or_insert_with(|| diff.diff.iter().collect()),
+                        event_meta: diff,
+                    });
+                    true
+                })
+                .unwrap()
+        });
     }
 }
 

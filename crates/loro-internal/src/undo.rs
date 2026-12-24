@@ -3135,7 +3135,7 @@ impl UndoManager {
         let inner_clone2 = inner.clone();
         let dirty = doc.stats_dirty.clone();
         let dirty2 = doc.stats_dirty.clone();
-        let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
+        let undo_sub = doc.subscribe_undo(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);

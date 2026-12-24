@@ -424,17 +424,17 @@ fn subscription_callbacks_can_queue_recursive_document_changes() -> loro::LoroRe
     Ok(())
 }
 
+fn record_receipt(doc: &LoroDoc, key: &str) {
+    doc.get_map("sync").insert(key, true).unwrap();
+    doc.set_next_commit_origin(key);
+    doc.commit();
+}
+
 /// A text subscription commits a receipt for an import. The import and the
 /// first receipt were queued together by the root callback. Both must reach
 /// the undo manager before the text subscription's second receipt.
 #[test]
 fn queued_receipts_keep_their_undo_boundaries() -> loro::LoroResult<()> {
-    fn record(doc: &LoroDoc, key: &str) {
-        doc.get_map("sync").insert(key, true).unwrap();
-        doc.set_next_commit_origin(key);
-        doc.commit();
-    }
-
     for (excluded, paused) in [
         (&[][..], false),
         (&["first"], false),
@@ -464,7 +464,7 @@ fn queued_receipts_keep_their_undo_boundaries() -> loro::LoroResult<()> {
         let fetch = doc.subscribe_root(Arc::new(move |event| {
             if event.origin == "fetch" {
                 root.import(&update).unwrap();
-                record(&root, "first");
+                record_receipt(&root, "first");
             }
         }));
         let recipient = doc.clone();
@@ -472,11 +472,11 @@ fn queued_receipts_keep_their_undo_boundaries() -> loro::LoroResult<()> {
             &text.id(),
             Arc::new(move |event| {
                 if event.triggered_by == EventTriggerKind::Import {
-                    record(&recipient, "second");
+                    record_receipt(&recipient, "second");
                 }
             }),
         );
-        record(&doc, "fetch");
+        record_receipt(&doc, "fetch");
         drop((fetch, receipt));
         if paused {
             undo.resume();
@@ -505,6 +505,111 @@ fn queued_receipts_keep_their_undo_boundaries() -> loro::LoroResult<()> {
         assert!(!undo.can_redo());
         assert_eq!(map.len(), 3);
     }
+    Ok(())
+}
+
+/// The receipt is committed while the import notification is still being
+/// delivered. Its history must be available before the callback returns.
+#[test]
+fn undo_inside_an_import_callback_uses_the_receipt_just_committed() -> loro::LoroResult<()> {
+    for mode in ["undo", "pause", "exclude", "group"] {
+        let (doc, other) = (peer(1), peer(2));
+        other.get_text("text").insert(0, "R")?;
+        let update = other.export(ExportMode::all_updates())?;
+        let root = doc.clone();
+        let fetch = doc.subscribe_root(Arc::new(move |event| {
+            if event.origin == "fetch" {
+                root.import(&update).unwrap();
+            }
+        }));
+
+        let mut undo = loro::UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        if mode == "exclude" {
+            undo.add_exclude_origin_prefix("receipt");
+        }
+        let undo = Arc::new(Mutex::new(undo));
+        let manager = undo.clone();
+        let recipient = doc.clone();
+        let receipt = doc.subscribe(
+            &doc.get_text("text").id(),
+            Arc::new(move |event| {
+                assert_eq!(event.triggered_by, EventTriggerKind::Import);
+                let mut undo = manager.lock().unwrap();
+                match mode {
+                    "pause" => undo.pause(),
+                    "group" => undo.group_start().unwrap(),
+                    _ => {}
+                }
+                record_receipt(&recipient, "receipt");
+                if mode == "pause" {
+                    undo.resume();
+                } else if mode == "group" {
+                    record_receipt(&recipient, "receipt2");
+                    undo.group_end();
+                }
+
+                let sync = recipient.get_map("sync");
+                let skip = matches!(mode, "pause" | "exclude");
+                assert!(undo.undo().unwrap(), "{mode}");
+                assert_eq!(sync.get("fetch").is_none(), skip);
+                assert_eq!(sync.get("receipt").is_some(), skip);
+                assert!(sync.get("receipt2").is_none());
+                assert!(undo.redo().unwrap(), "{mode}");
+                assert!(sync.get("fetch").is_some());
+                assert!(sync.get("receipt").is_some());
+                assert_eq!(sync.get("receipt2").is_some(), mode == "group");
+            }),
+        );
+
+        record_receipt(&doc, "fetch");
+        drop((fetch, receipt));
+        let mut undo = undo.lock().unwrap();
+        if matches!(mode, "undo" | "group") {
+            assert!(undo.undo()?);
+        }
+        assert!(undo.undo()?);
+        assert!(!undo.can_undo());
+        assert!(doc.get_map("sync").get("fetch").is_none());
+        assert_eq!(doc.get_text("text").to_string(), "R");
+    }
+    Ok(())
+}
+
+#[test]
+fn commits_from_on_push_reach_both_managers_in_order() -> loro::LoroResult<()> {
+    let doc = peer(1);
+    let mut a = loro::UndoManager::new(&doc);
+    let mut b = loro::UndoManager::new(&doc);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    for (name, manager) in [("a", &mut a), ("b", &mut b)] {
+        manager.set_merge_interval(0);
+        let nested = doc.clone();
+        let seen = log.clone();
+        manager.set_on_push(Some(Box::new(move |_, _, event| {
+            if let Some(e) = event {
+                seen.lock().unwrap().push(format!("{name}/{}", e.origin));
+                if name == "a" && e.origin == "first" {
+                    record_receipt(&nested, "second");
+                }
+            }
+            loro::UndoItemMeta::new()
+        })));
+    }
+    let seen = log.clone();
+    let _root = doc.subscribe_root(Arc::new(move |event| {
+        seen.lock().unwrap().push(event.origin.to_owned());
+    }));
+    record_receipt(&doc, "first");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        ["a/first", "b/first", "a/second", "b/second", "first", "second"]
+    );
+    assert_eq!((a.undo_count(), b.undo_count()), (2, 2));
+    assert!(b.undo()?);
+    assert!(doc.get_map("sync").get("second").is_none());
+    assert!(b.undo()?);
+    assert_eq!(doc.get_map("sync").len(), 0);
     Ok(())
 }
 

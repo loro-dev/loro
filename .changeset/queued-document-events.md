@@ -2,4 +2,4 @@
 "loro-crdt": patch
 ---
 
-Deliver nested document events in order when a subscriber edits a different container. This keeps undo and redo steps usable after nested commits and prevents a callback from stalling while it waits for its own queued change.
+Fix undo and redo after nested commits from synchronous Rust and native subscription callbacks. Undo managers record commits before public callbacks run. Nested notifications now reach public subscribers in order, including across containers. Subscribers are selected when each queued event is delivered.

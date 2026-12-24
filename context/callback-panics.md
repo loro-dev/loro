@@ -35,25 +35,35 @@ applies where panics unwind. Under `panic = "abort"` (WASM) nothing is caught.
 
 ## Nested document events
 
-`Observer::emit` in `src/subscription.rs` finishes delivery to containers and
-then to the root before starting the next event on this document and thread.
-If a text callback writes a receipt to a map, that receipt goes behind any
-events already queued. Checking just the subscribers targeted by the receipt
-let it reach the root first. That reversed the counters seen by
-`UndoManagerInner::record_checkpoint_at` and could leave older undo steps
-unreachable. A nested emit could also keep retrying a queued text event
-while the callback that would unblock it was still on the stack.
+A Rust or native subscriber can call back into the document synchronously.
+In `src/subscription.rs`, `Observer::emit` handles each event in two stages
+on the emitting thread.
+
+1. `RootGroup::Undo` receives it at commit or import time, before any public
+   subscribers. A public callback that writes and commits a receipt can then
+   undo it immediately. A pause or group around that commit also works.
+   If an undo manager's `on_push` hook commits another edit, `from_hooks`
+   holds it until every manager has seen the current event. This avoids
+   calling back into the manager while it is still recording its checkpoint.
+2. Public subscribers receive the event in order, containers before the root.
+   A callback can enqueue another event on this document, even for a
+   different container. Only the outer call drains `pending`. Previously a
+   map receipt could overtake a text event at the root, reversing the
+   counters at `UndoManagerInner::record_checkpoint_at`. It could also keep
+   retrying an earlier text event while its subscriber was still running.
+
+Public subscribers are selected at delivery. For example, if a text
+callback subscribes to the map, commits to it and drops the subscription
+before returning, the temporary subscriber misses the queued map event.
+A subscriber added after that commit but before delivery can receive it.
+The WASM wrapper already queues JS callbacks separately
+(`crates/loro-wasm/src/lib.rs`, `put_js_value_in_pending_queue`).
 
 The queue lock is released before calling subscribers. Each emitting thread
 drains its own queue in order and removes its entry before `DeferredPanic`
 raises the first panic. Another document on the same thread and disjoint
-callbacks on other threads can still run synchronously.
-
-`UndoManager` is a root subscriber. Wait for the outer call to return before
-using the new history. A `pause()` / `resume()` pair or a group opened
-and closed entirely inside a callback ends before queued events reach the
-manager. Keep the pause or group active through their delivery. To omit just
-a receipt from the undo stack, give it an excluded origin.
+callbacks on other threads can still run synchronously. This introduces
+no global ordering between threads.
 
 ## Why pre-commit callbacks stay under the txn lock
 
@@ -91,6 +101,6 @@ lost events and hung the other thread.
 
 `subscription::test::nested_commits_to_same_and_different_containers_keep_event_order`
 checks that delivery completes and the root sees a continuous version sequence.
-`queued_receipts_keep_their_undo_boundaries` in
-`crates/loro/tests/contracts/events_subscriptions.rs` covers nested imports,
-excluded origins, a paused manager and the remote prefix after undo and redo.
+`crates/loro/tests/contracts/events_subscriptions.rs` covers undo and redo
+after nested commits and inside a queued import callback, including excluded
+origins, pause, grouping and two managers observing an edit from `on_push`.
