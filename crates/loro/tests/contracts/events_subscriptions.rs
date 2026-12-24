@@ -424,6 +424,90 @@ fn subscription_callbacks_can_queue_recursive_document_changes() -> loro::LoroRe
     Ok(())
 }
 
+/// A text subscription commits a receipt for an import. The import and the
+/// first receipt were queued together by the root callback. Both must reach
+/// the undo manager before the text subscription's second receipt.
+#[test]
+fn queued_receipts_keep_their_undo_boundaries() -> loro::LoroResult<()> {
+    fn record(doc: &LoroDoc, key: &str) {
+        doc.get_map("sync").insert(key, true).unwrap();
+        doc.set_next_commit_origin(key);
+        doc.commit();
+    }
+
+    for (excluded, paused) in [
+        (&[][..], false),
+        (&["first"], false),
+        (&["second"], false),
+        (&["first", "second"], false),
+        (&[], true),
+    ] {
+        let (doc, peer2) = (peer(1), peer(2));
+        let text = doc.get_text("text");
+        text.insert(0, "ab")?;
+        doc.commit();
+        let mut undo = loro::UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        text.insert(1, "X")?;
+        doc.commit();
+        crate::common::send(&doc, &peer2);
+        peer2.get_text("text").insert(0, "P")?;
+        let update = peer2.export(ExportMode::updates(&doc.oplog_vv()))?;
+
+        for key in excluded {
+            undo.add_exclude_origin_prefix(key);
+        }
+        if paused {
+            undo.pause();
+        }
+        let root = doc.clone();
+        let fetch = doc.subscribe_root(Arc::new(move |event| {
+            if event.origin == "fetch" {
+                root.import(&update).unwrap();
+                record(&root, "first");
+            }
+        }));
+        let recipient = doc.clone();
+        let receipt = doc.subscribe(
+            &text.id(),
+            Arc::new(move |event| {
+                if event.triggered_by == EventTriggerKind::Import {
+                    record(&recipient, "second");
+                }
+            }),
+        );
+        record(&doc, "fetch");
+        drop((fetch, receipt));
+        if paused {
+            undo.resume();
+        }
+        let map = doc.get_map("sync");
+        let keys: Vec<_> = ["fetch", "first", "second"]
+            .into_iter()
+            .filter(|key| !paused && !excluded.contains(key))
+            .collect();
+        assert_eq!(text.to_string(), "PaXb");
+        assert_eq!(map.len(), 3);
+        for key in keys.iter().rev() {
+            assert!(undo.undo()?);
+            assert!(map.get(key).is_none());
+        }
+        assert_eq!(map.len(), 3 - keys.len());
+        assert!(undo.undo()?);
+        assert_eq!(text.to_string(), "Pab");
+        assert!(!undo.can_undo());
+        assert!(undo.redo()?);
+        assert_eq!(text.to_string(), "PaXb");
+        for key in keys {
+            assert!(undo.redo()?);
+            assert!(map.get(key).is_some());
+        }
+        assert!(!undo.can_redo());
+        assert_eq!(map.len(), 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn detached_subscription_handle_keeps_callback_registered_for_document_lifetime(
 ) -> loro::LoroResult<()> {

@@ -1,6 +1,6 @@
 # User Callbacks That Panic
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-24.
 
 Subscribers, pre-commit callbacks, and local-update callbacks are user code. A
 panic in one of them reaches the caller of the Loro method that ran it. It must
@@ -32,6 +32,28 @@ applies where panics unwind. Under `panic = "abort"` (WASM) nothing is caught.
   guard, renews the txn, and raises the panic again. Import events are emitted
   inside the barrier, so a subscriber that panicked during `import` used to
   poison the txn lock.
+
+## Nested document events
+
+`Observer::emit` in `src/subscription.rs` finishes delivery to containers and
+then to the root before starting the next event on this document and thread.
+If a text callback writes a receipt to a map, that receipt goes behind any
+events already queued. Checking just the subscribers targeted by the receipt
+let it reach the root first. That reversed the counters seen by
+`UndoManagerInner::record_checkpoint_at` and could leave older undo steps
+unreachable. A nested emit could also keep retrying a queued text event
+while the callback that would unblock it was still on the stack.
+
+The queue lock is released before calling subscribers. Each emitting thread
+drains its own queue in order and removes its entry before `DeferredPanic`
+raises the first panic. Another document on the same thread and disjoint
+callbacks on other threads can still run synchronously.
+
+`UndoManager` is a root subscriber. Wait for the outer call to return before
+using the new history. A `pause()` / `resume()` pair or a group opened
+and closed entirely inside a callback ends before queued events reach the
+manager. Keep the pause or group active through their delivery. To omit just
+a receipt from the undo stack, give it an excluded origin.
 
 ## Why pre-commit callbacks stay under the txn lock
 
@@ -66,3 +88,9 @@ subscriber, and local-update subscriber, and a subscriber that panics during
 `import`. On the previous code the pre-commit and import cases poisoned the txn
 lock and aborted the test process when the doc was dropped. The subscriber case
 lost events and hung the other thread.
+
+`subscription::test::nested_commits_to_same_and_different_containers_keep_event_order`
+checks that delivery completes and the root sees a continuous version sequence.
+`queued_receipts_keep_their_undo_boundaries` in
+`crates/loro/tests/contracts/events_subscriptions.rs` covers nested imports,
+excluded origins, a paused manager and the remote prefix after undo and redo.

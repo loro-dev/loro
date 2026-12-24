@@ -47,20 +47,18 @@ impl ObserverActivity {
     }
 }
 
+#[derive(Default)]
 struct ObserverInner {
     root_subs: SubscriberSet<(), Subscriber>,
     container_subs: SubscriberSet<ContainerIdx, Subscriber>,
-    queue: Arc<Mutex<VecDeque<DocDiff>>>,
+    // Each thread drains its own recursive emits and receives its own
+    // callback panics. Most documents have just one emitter at a time.
+    emitting: Mutex<SmallVec<[Emission; 1]>>,
 }
 
-impl Default for ObserverInner {
-    fn default() -> Self {
-        Self {
-            root_subs: SubscriberSet::new(),
-            container_subs: SubscriberSet::new(),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
+struct Emission {
+    thread: usize,
+    pending: VecDeque<DocDiff>,
 }
 
 pub struct Observer {
@@ -107,25 +105,45 @@ impl Observer {
         self.inner.root_subs.is_empty_fast() && self.inner.container_subs.is_empty_fast()
     }
 
-    pub(crate) fn emit(&self, doc_diff: DocDiff) {
-        let mut panic = DeferredPanic::default();
-        let success = self.emit_inner(doc_diff, &mut panic);
-        if success {
-            let mut e = self.inner.queue.lock().pop_front();
-            while let Some(event) = e {
-                self.emit_inner(event, &mut panic);
-                e = self.inner.queue.lock().pop_front();
+    pub(crate) fn emit(&self, mut event: DocDiff) {
+        // A container callback may commit to a different container before
+        // the root subscribers (including UndoManager) see the current diff.
+        // Queue for the entire delivery, even when the two targets are disjoint.
+        let thread = crate::sync::thread_mark();
+        {
+            let mut emitting = self.inner.emitting.lock();
+            if let Some(active) = emitting.iter_mut().find(|e| e.thread == thread) {
+                active.pending.push_back(event);
+                return;
             }
+            emitting.push(Emission {
+                thread,
+                pending: VecDeque::new(),
+            });
+        }
+
+        let mut panic = DeferredPanic::default();
+        loop {
+            self.emit_inner(event, &mut panic);
+            let mut emitting = self.inner.emitting.lock();
+            let i = emitting
+                .iter()
+                .position(|e| e.thread == thread)
+                .expect("the outer emit owns this thread's queue");
+            let Some(next) = emitting[i].pending.pop_front() else {
+                emitting.swap_remove(i);
+                break;
+            };
+            event = next;
         }
         panic.resume();
     }
 
-    // When emitting changes, we need to make sure that the observer is not locked.
-    /// A subscriber that panics does not stop the others; its panic is put in `panic`.
-    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) -> bool {
+    /// Run without the queue lock. A subscriber panic is raised after draining.
+    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) {
         let inner = &self.inner;
         if self.is_empty_fast() {
-            return true;
+            return;
         }
         let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
             Default::default();
@@ -150,20 +168,6 @@ impl Observer {
                         }
                     }
                 });
-            }
-        }
-
-        {
-            // Check whether we are calling events recursively.
-            // If so, push the event to the queue
-            if inner.root_subs.is_recursive_calling(&())
-                || container_events_map
-                    .keys()
-                    .any(|x| inner.container_subs.is_recursive_calling(x))
-            {
-                drop(container_events_map);
-                inner.queue.lock().push_back(doc_diff);
-                return false;
             }
         }
 
@@ -201,8 +205,6 @@ impl Observer {
                     .unwrap()
             });
         }
-
-        true
     }
 }
 
@@ -239,6 +241,56 @@ mod test {
         txn.commit().unwrap();
         let count = count.load(Ordering::SeqCst);
         assert!(count > 2, "{}", count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nested_commits_to_same_and_different_containers_keep_event_order() {
+        let doc = LoroDoc::new_auto_commit();
+        let text = doc.get_text("t");
+        let nested = doc.clone();
+        let _text = doc.subscribe(
+            &text.id(),
+            Arc::new(move |event| {
+                if event.event_meta.origin.as_str() == "start" {
+                    nested
+                        .get_text("t")
+                        .insert(1, "b", PosType::Unicode)
+                        .unwrap();
+                    nested.commit_then_renew();
+                    nested.get_map("sync").insert("received", true).unwrap();
+                    nested.commit_then_renew();
+                }
+            }),
+        );
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let observed = transitions.clone();
+        let _root = doc.subscribe_root(Arc::new(move |event| {
+            let diff = event.event_meta;
+            observed.lock().push((diff.from.clone(), diff.to.clone()));
+        }));
+
+        // The map commit used to try to drain the queued text event while
+        // its subscriber was still running, requeuing it forever.
+        let start = doc.state_frontiers();
+        let writer = doc.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            text.insert(0, "a", PosType::Unicode).unwrap();
+            writer.set_next_commit_origin("start");
+            writer.commit_then_renew();
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("nested commits stalled");
+        worker.join().unwrap();
+
+        let events = transitions.lock();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, start);
+        assert_eq!(events[0].1, events[1].0);
+        assert_eq!(events[1].1, events[2].0);
+        assert_eq!(events[2].1, doc.state_frontiers());
     }
 
     #[test]
