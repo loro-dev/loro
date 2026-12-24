@@ -227,9 +227,9 @@ impl<'a> Decider<'a> {
         let first = diff.partition_point(|d| d.end <= range.start);
         let diff = &diff[first..];
         let check_others = diff.first().is_some_and(|d| d.start < range.end);
-        if check_others {
-            self.defer_copies(&range, &choices, &mut changes);
-        }
+        // The inverse may intentionally leave a copy unchanged. An unrelated
+        // key can split it into its own range, outside every styled retain.
+        self.defer_copies(&range, &choices, &mut changes);
         let mut start = range.start;
         // Adjacent copied runs can end and begin at the same entity.
         changes.sort_unstable_by_key(|(start, _, prior)| (*start, prior.is_none()));

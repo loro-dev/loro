@@ -100,6 +100,9 @@ turns `a` green. Undoing green and the deletion puts the new `b` under
 the restored red. Undoing the extension must clear just `b`.
 `Decider::defer_copies` leaves newer local characters under a restored
 mark to the positional inverse, including when redo wrote the mark.
+The inverse can intentionally leave the copy unchanged. A separate
+style key can split such a character into a range with no styled
+retains. Check for copies there too.
 A character typed while tracking was paused can inherit the restored red
 and must lose it with the original mark. Exclude just the positions
 inserted by later edits outside this history. For example, appending to

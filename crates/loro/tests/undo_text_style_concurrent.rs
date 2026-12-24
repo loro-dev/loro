@@ -573,17 +573,55 @@ fn undo_restored_style_keeps_the_reinserted_suffix_as_a_separate_step() {
         doc.commit();
         states.push(delta(&doc));
 
-        for _ in 0..2 {
-            for expected in states.iter().rev().skip(1) {
-                assert!(undo.undo().unwrap());
-                assert_eq!(delta(&doc), *expected);
-            }
-            for expected in states.iter().skip(1) {
-                assert!(undo.redo().unwrap());
-                assert_eq!(delta(&doc), *expected);
-            }
+        check_two_style_cycles(&doc, &mut undo, &states);
+    }
+}
+
+fn check_two_style_cycles(
+    doc: &LoroDoc,
+    undo: &mut loro::UndoManager,
+    states: &[serde_json::Value],
+) {
+    for _ in 0..2 {
+        for expected in states.iter().rev().skip(1) {
+            assert!(undo.undo().unwrap());
+            assert_eq!(delta(doc), *expected);
+        }
+        for expected in states.iter().skip(1) {
+            assert!(undo.redo().unwrap());
+            assert_eq!(delta(doc), *expected);
         }
     }
+}
+
+/// Bold splits the two characters into separate runs. In the second
+/// cycle the inverse changes only "a", leaving "b" red.
+#[test]
+fn undo_restored_style_preserves_copies_across_an_unrelated_key() {
+    let doc = peer(1);
+    let mut styles = StyleConfigMap::new();
+    styles.insert("color".into(), StyleConfig::new().expand(ExpandType::After));
+    styles.insert("bold".into(), StyleConfig::new().expand(ExpandType::None));
+    doc.config_text_style(styles);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    text.mark(0..1, "bold", true).unwrap();
+    doc.commit();
+
+    let mut undo = undo_mgr(&doc);
+    let mut states = vec![delta(&doc)];
+    for range in [1..2, 0..2] {
+        text.mark(range, "color", "red").unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+    }
+    text.delete(1, 1).unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    text.mark(0..1, "color", "green").unwrap();
+    doc.commit();
+    states.push(delta(&doc));
+    check_two_style_cycles(&doc, &mut undo, &states);
 }
 
 /// A local character typed while paused can inherit the restored mark.
