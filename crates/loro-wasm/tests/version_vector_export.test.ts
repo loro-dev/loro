@@ -1,5 +1,5 @@
 import { runInNewContext } from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as bundler from "../bundler/index";
 import * as nodejs from "../nodejs/index";
 
@@ -26,13 +26,27 @@ for (const [name, makeDoc, api, other] of [
       };
       const revoked = Proxy.revocable(live, {});
       revoked.revoke();
+      let descriptors = 0;
+      const interrupted = new Proxy(live, {
+        getOwnPropertyDescriptor(target, key) {
+          if (++descriptors % 2 === 0) throw new Error("unavailable");
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
       text.insert(0, "abc");
       const pending = doc.getPendingTxnLength();
       expect(pending).toBeGreaterThan(0);
       for (const value of [
         plain,
         Object.create(VersionVector.prototype),
-        new Proxy(live, {}),
+        Object.create(live),
+        Object.create(
+          VersionVector.prototype,
+          Object.getOwnPropertyDescriptors(live),
+        ),
+        new Proxy(freed, {}),
+        new Proxy(foreign, {}),
+        interrupted,
         revoked.proxy,
         text,
         freed,
@@ -53,11 +67,93 @@ for (const [name, makeDoc, api, other] of [
       const transferred = VersionVector.decode(foreign.encode());
       copy.import(doc.export({ mode: "update", from: transferred }));
       expect(copy.toJSON()).toEqual({ text: "abc" });
-      expect(doc.exportJsonUpdates(live).changes).toHaveLength(1);
+      // Even when the forwarding check throws, a later alias remains usable.
+      expect(doc.exportJsonUpdates(new Proxy(live, {})).changes).toHaveLength(
+        1,
+      );
       transferred.free();
       foreign.free();
       live.free();
       copy.free();
+      doc.free();
+    });
+
+    it("accepts live vectors through transparent and reactive proxies", () => {
+      const doc = makeDoc();
+      doc.setPeerId(1);
+      const text = doc.getText("text");
+      text.insert(0, "abc");
+      doc.commit();
+      const start = doc.version();
+      text.insert(3, "d");
+      doc.commit();
+      const end = doc.oplogVersion();
+
+      // A reactive proxy can wrap object-valued property reads again.
+      const reactive = <T extends object>(value: T): T =>
+        new Proxy(value, {
+          get(target, key, receiver) {
+            const result = Reflect.get(target, key, receiver);
+            return result !== null && typeof result === "object"
+              ? reactive(result)
+              : result;
+          },
+        });
+      for (const from of [
+        new Proxy(start, {}),
+        reactive(new Proxy(start, {})),
+      ]) {
+        const to = reactive(end);
+        expect(doc.export({ mode: "update", from })).toEqual(
+          doc.export({ mode: "update", from: start }),
+        );
+        expect(doc.exportJsonUpdates(from, to)).toEqual(
+          doc.exportJsonUpdates(start, end),
+        );
+        expect(doc.exportJsonUpdates(from, from).changes).toHaveLength(0);
+        const copy = new VersionVector(from);
+        expect(copy.compare(start)).toBe(0);
+        copy.free();
+      }
+      const proxied = reactive(start);
+      Object.seal(start);
+      start.setEnd({ peer: "1", counter: 1 });
+      expect(
+        doc.exportJsonUpdates(proxied, end).changes[0].ops[0].counter,
+      ).toBe(1);
+      const finalizers = Reflect.get(globalThis, "FinalizationRegistry")
+        .prototype as { unregister(token: object): boolean };
+      const unregister = vi.spyOn(finalizers, "unregister");
+      try {
+        proxied.free();
+        expect(unregister.mock.calls.some(([token]) => token === start)).toBe(
+          true,
+        );
+      } finally {
+        unregister.mockRestore();
+      }
+      expect(() => doc.exportJsonUpdates(proxied)).toThrow(
+        /live VersionVector/,
+      );
+      end.free();
+      doc.free();
+    });
+
+    it("keeps the subclass prototype on the registered wrapper", () => {
+      const Base: typeof bundler.VersionVector = VersionVector;
+      class Bookmark extends Base {
+        label() {
+          return this.get("1");
+        }
+      }
+      const doc = makeDoc();
+      const bookmark = new Bookmark(new Map([["1", 1]]));
+      expect(bookmark).toBeInstanceOf(Bookmark);
+      expect(bookmark).toBeInstanceOf(VersionVector);
+      expect(bookmark.label()).toBe(1);
+      const proxy = new Proxy(bookmark, {});
+      expect(doc.exportJsonUpdates(bookmark, proxy).changes).toHaveLength(0);
+      bookmark.free();
       doc.free();
     });
 

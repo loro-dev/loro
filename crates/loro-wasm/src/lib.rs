@@ -4010,9 +4010,62 @@ pub struct VersionVector {
 // Export options contain arbitrary JS values. Only a wrapper we created in this
 // WASM instance can name a vector, and neither table keeps that wrapper alive.
 thread_local! {
-    static VECTOR_IDS: js_sys::WeakMap = js_sys::WeakMap::new();
+    static VECTOR_IDS: VectorRegistry = new_vector_registry();
     static NEXT_VECTOR_ID: Cell<u64> = const { Cell::new(0) };
     static LIVE_VECTORS: RefCell<FxHashMap<u64, std::rc::Weak<InternalVersionVector>>> = RefCell::default();
+}
+
+#[wasm_bindgen(inline_js = "
+const ownDescriptor = Object.getOwnPropertyDescriptor;
+const define = Object.defineProperty;
+export function newVectorRegistry() {
+    const ids = new WeakMap();
+    const ownerKey = Symbol();
+    let destroy;
+
+    function proxyOwner(value) {
+        // Vue wraps object-valued reads. An own descriptor still points
+        // directly at the original wrapper, even through nested proxies.
+        const owner = ownDescriptor(value, ownerKey)?.value;
+        if (!ids.has(owner)) return;
+
+        // A copied descriptor must not be enough. A forwarding proxy sees
+        // a fresh value on the same object. Reuse the slot on sealed objects.
+        const probe = Symbol();
+        define(owner, ownerKey, { value: probe });
+        try {
+            if (ownDescriptor(value, ownerKey)?.value === probe) return owner;
+        } finally {
+            define(owner, ownerKey, { value: owner });
+        }
+    }
+    function destroyAsOwner() {
+        // wasm-bindgen must unregister the exact same finalization token.
+        const owner = ids.has(this) ? this : proxyOwner(this);
+        if (!owner) throw new TypeError('Expected a VersionVector');
+        return destroy.call(owner);
+    }
+    return {
+        register(wrapper, id) {
+            destroy ??= wrapper.__destroy_into_raw;
+            define(wrapper, ownerKey, { value: wrapper, writable: true });
+            define(wrapper, '__destroy_into_raw', { value: destroyAsOwner });
+            ids.set(wrapper, id);
+        },
+        lookup(value) {
+            return ids.get(value) ?? ids.get(proxyOwner(value));
+        }
+    };
+}
+")]
+extern "C" {
+    type VectorRegistry;
+    #[wasm_bindgen(js_name = newVectorRegistry)]
+    fn new_vector_registry() -> VectorRegistry;
+    #[wasm_bindgen(method)]
+    fn register(this: &VectorRegistry, wrapper: &JsValue, id: u64);
+    #[wasm_bindgen(method, catch)]
+    fn lookup(this: &VectorRegistry, value: &JsValue) -> JsResult<JsValue>;
 }
 
 impl VersionVector {
@@ -4028,18 +4081,30 @@ impl VersionVector {
         // Wrap here so we can register the actual JS object, including when
         // called by the JS constructor or a factory such as decode().
         let wrapper = JsValue::from(Self { id, inner });
-        VECTOR_IDS.with(|ids| ids.set(wrapper.unchecked_ref(), &id.into()));
+        VECTOR_IDS.with(|ids| ids.register(&wrapper, id));
         wrapper.unchecked_into()
     }
 
     fn resolve(js: &JsValue) -> JsResult<Rc<InternalVersionVector>> {
-        let id = VECTOR_IDS.with(|ids| ids.get(js.unchecked_ref()));
-        u64::try_from(id)
-            .ok()
-            .and_then(|id| LIVE_VECTORS.with_borrow(|live| live.get(&id)?.upgrade()))
-            .ok_or_else(|| {
-                JsValue::from_str("Expected a live VersionVector from this WASM instance")
-            })
+        Self::lookup(js)?.ok_or_else(Self::invalid)
+    }
+
+    fn invalid() -> JsValue {
+        JsValue::from_str("Expected a live VersionVector from this WASM instance")
+    }
+
+    fn lookup(js: &JsValue) -> JsResult<Option<Rc<InternalVersionVector>>> {
+        let result = VECTOR_IDS
+            .with(|ids| ids.lookup(js))
+            .map_err(|_| Self::invalid())?;
+        if result.is_undefined() {
+            return Ok(None);
+        }
+        let id = u64::try_from(result).map_err(|_| Self::invalid())?;
+        LIVE_VECTORS
+            .with_borrow(|live| live.get(&id)?.upgrade())
+            .map(Some)
+            .ok_or_else(Self::invalid)
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut InternalVersionVector)) {
@@ -4075,8 +4140,8 @@ impl VersionVector {
             return Self::decode(&convert::read_uint8_array_checked(&value)?);
         }
 
-        if VECTOR_IDS.with(|ids| ids.has(value.unchecked_ref())) {
-            return Ok(Self::wrap((*Self::resolve(&value)?).clone()));
+        if let Some(vector) = Self::lookup(&value)? {
+            return Ok(Self::wrap((*vector).clone()));
         }
 
         // Keep accepting Maps from other JS realms, where instanceof Map is false.
