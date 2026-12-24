@@ -59,7 +59,9 @@ use super::{
 };
 use crate::{
     container::{
-        idx::ContainerIdx, list::list_op::InnerListOp, richtext::richtext_state::StyleStepMatch,
+        idx::ContainerIdx,
+        list::list_op::InnerListOp,
+        richtext::richtext_state::{LaterInsertions, StyleStepMatch},
     },
     delta::{ResolvedMapValue, TreeExternalDiff},
     event::Diff,
@@ -106,7 +108,7 @@ impl<'a> Ownership<'a> {
     pub(crate) fn effective_style_op(
         &self,
         winner: IdLp,
-        has_later_inserts: bool,
+        inserted: &LaterInsertions,
     ) -> StyleStepMatch {
         if !self.step.is_before(winner) {
             // A redo can itself have written the restored mark.
@@ -114,7 +116,7 @@ impl<'a> Ownership<'a> {
             if direct && self.values.has_live_restore(winner) {
                 return StyleStepMatch::Restored {
                     original: winner,
-                    has_later_inserts,
+                    inserted: inserted.clone(),
                 };
             }
             return direct.into();
@@ -123,7 +125,7 @@ impl<'a> Ownership<'a> {
         if self.step.contains(source) {
             StyleStepMatch::Restored {
                 original: source,
-                has_later_inserts,
+                inserted: inserted.clone(),
             }
         } else if let Some(&(first, _)) = self.relinquished.get(&source) {
             StyleStepMatch::Relinquished(first)

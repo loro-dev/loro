@@ -166,10 +166,8 @@ pub(crate) fn restyle_text_diffs(
         let later = rule.later.and_then(|later| {
             later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
         });
-        let has_later_inserts = matches!(later, Some(Diff::Text(t)) if t.iter().any(|item| {
-            matches!(item, DeltaItem::Replace { value, .. } if !value.is_empty())
-        }));
-        let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp(), has_later_inserts);
+        let inserted = later_insertions(later);
+        let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp(), &inserted);
         let (recovery, overrides) = {
             let mut state = doc.state.lock();
             let recovery = state.recovery(idx);
@@ -228,6 +226,32 @@ pub(crate) fn restyle_text_diffs(
         }
     }
     writes
+}
+
+/// Insertions outside the undo history, in today's event positions.
+/// Replacements advance by the inserted length, including UTF-16 on WASM.
+fn later_insertions(
+    later: Option<&Diff>,
+) -> crate::container::richtext::richtext_state::LaterInsertions {
+    use generic_btree::rle::HasLength;
+
+    let mut inserted = Vec::new();
+    if let Some(Diff::Text(diff)) = later {
+        let mut pos = 0;
+        for item in diff.iter() {
+            match item {
+                DeltaItem::Retain { len, .. } => pos += len,
+                DeltaItem::Replace { value, .. } => {
+                    let end = pos + value.rle_len();
+                    if end > pos {
+                        inserted.push(pos..end);
+                    }
+                    pos = end;
+                }
+            }
+        }
+    }
+    (!inserted.is_empty()).then(|| inserted.into())
 }
 
 /// Keep one write per restored op so each style keeps its original writer.

@@ -83,16 +83,18 @@ pub(crate) struct StyleMark {
     pub(crate) relinquished: Option<IdLp>,
 }
 
+/// Event positions inserted outside the undo history. The ranges are
+/// shared by all restored keys in a text, only for the duration of the lookup.
+pub(crate) type LaterInsertions = Option<std::rc::Rc<[Range<usize>]>>;
+
 /// A checkout can test direct membership. Undo and redo can also encounter
 /// a later mark that restores a mark of the step being reverted.
-#[derive(Clone, Copy)]
 pub(crate) enum StyleStepMatch {
     Outside,
     Direct,
     Restored {
         original: IdLp,
-        /// The same text contains insertions outside this manager's history.
-        has_later_inserts: bool,
+        inserted: LaterInsertions,
     },
     /// First lamport of an already reverted step. Its mark is physically
     /// present because a predecessor had the same value.
@@ -100,7 +102,7 @@ pub(crate) enum StyleStepMatch {
 }
 
 impl StyleStepMatch {
-    fn writes(self) -> bool {
+    fn writes(&self) -> bool {
         matches!(self, Self::Direct | Self::Restored { .. })
     }
 }
@@ -226,7 +228,7 @@ impl<'a> Decider<'a> {
         let diff = &diff[first..];
         let check_others = diff.first().is_some_and(|d| d.start < range.end);
         if check_others {
-            self.defer_copies(&range, diff, &choices, &mut changes);
+            self.defer_copies(&range, &choices, &mut changes);
         }
         let mut start = range.start;
         // Adjacent copied runs can end and begin at the same entity.
@@ -243,7 +245,7 @@ impl<'a> Decider<'a> {
                     .map_or(StyleStepMatch::Outside, |op| match (self.in_step)(op) {
                         StyleStepMatch::Direct => StyleStepMatch::Restored {
                             original: op.idlp(),
-                            has_later_inserts: false,
+                            inserted: None,
                         },
                         source => source,
                     });
@@ -258,29 +260,22 @@ impl<'a> Decider<'a> {
     fn defer_copies(
         &self,
         range: &Range<usize>,
-        diff: &[Range<usize>],
         choices: &[StyleChoice],
         changes: &mut Vec<StyleBoundary>,
     ) {
-        let Some(has_later_inserts) = choices.iter().find_map(|c| match c.source {
-            StyleStepMatch::Restored {
-                has_later_inserts, ..
-            } => Some(has_later_inserts),
+        let Some(inserted) = choices.iter().find_map(|c| match &c.source {
+            StyleStepMatch::Restored { inserted, .. } => {
+                Some(inserted.as_deref().unwrap_or_default())
+            }
             _ => None,
         }) else {
             return;
         };
-        // A local insertion during pause or an excluded commit also has
-        // a newer id. The rebased inverse skips such insertions. With no
-        // intervening inserts, preserve even an unchanged part of a copy
-        // (e.g. redo extended an existing red mark to its neighbor).
-        let windows = if has_later_inserts {
-            diff
-        } else {
-            std::slice::from_ref(range)
-        };
-        for window in windows.iter().take_while(|d| d.start < range.end) {
-            let part = range.start.max(window.start)..range.end.min(window.end);
+
+        // Ignore only characters inserted outside this manager's history.
+        // They also have newer ids, but inherit the covering mark. Edits
+        // elsewhere in the text must not affect how we undo this range.
+        let mut visit = |part: Range<usize>| {
             let (start, end) = self
                 .text
                 .query_range_cursors(part.start, part.end, PosType::Entity);
@@ -305,6 +300,27 @@ impl<'a> Decider<'a> {
                     }
                 }
             }
+        };
+        let mut cursor = range.start;
+        if !inserted.is_empty() {
+            let start = self.text.entity_index_to_event_index(range.start);
+            let end = self.text.entity_index_to_event_index(range.end);
+            let first = inserted.partition_point(|r| r.end <= start);
+            for r in inserted[first..].iter().take_while(|r| r.start < end) {
+                if r.start > start {
+                    let to = self.text.event_index_to_index(r.start, PosType::Entity);
+                    if cursor < to {
+                        visit(cursor..to);
+                    }
+                }
+                if r.end >= end {
+                    return;
+                }
+                cursor = self.text.event_index_to_index(r.end, PosType::Entity);
+            }
+        }
+        if cursor < range.end {
+            visit(cursor..range.end);
         }
     }
 
@@ -319,7 +335,7 @@ impl<'a> Decider<'a> {
             let winner = choice.preceding.as_ref().unwrap_or(choice.physical);
             let style_key = choice.key;
             let StyleKey::Key(key) = style_key;
-            let source = choice.source;
+            let source = &choice.source;
             let writes = source.writes();
             // Another peer's op in effect, where the diff styles the text.
             let others = !writes && check_others && !(self.may_revert)(winner);
@@ -368,7 +384,7 @@ impl<'a> Decider<'a> {
                             .map_or_else(|| winner.value.is_null(), |op| op.value == winner.value);
                         self.push_mark(StyleMark {
                             relinquished: same_value.then(|| match source {
-                                StyleStepMatch::Restored { original, .. } => original,
+                                StyleStepMatch::Restored { original, .. } => *original,
                                 _ => winner.idlp(),
                             }),
                             start: sub_start,

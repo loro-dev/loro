@@ -612,6 +612,48 @@ fn undo_restored_style_also_clears_a_paused_insertion() {
     assert_eq!(delta(&doc), red);
 }
 
+/// A suffix typed while tracking is paused is not a copy of the "b"
+/// reinserted by undo. It must not change which character keeps red.
+#[test]
+fn undo_restored_style_ignores_insertions_outside_the_mark() {
+    let doc = styled_doc(1, "color", ExpandType::After);
+    let text = doc.get_text("text");
+    text.insert(0, "[ab]").unwrap();
+    text.mark(2..3, "color", "red").unwrap();
+    doc.commit();
+
+    let mut undo = undo_mgr(&doc);
+    text.mark(1..3, "color", "red").unwrap();
+    doc.commit();
+    text.delete(2, 1).unwrap();
+    doc.commit();
+    text.mark(1..2, "color", "green").unwrap();
+    doc.commit();
+
+    for tail in ["]", "]x"] {
+        if tail == "]x" {
+            undo.pause();
+            text.insert(text.len_unicode(), "x").unwrap();
+            doc.commit();
+            undo.resume();
+        }
+        for _ in 0..3 {
+            assert!(undo.undo().unwrap());
+        }
+        assert_eq!(
+            delta(&doc),
+            json!([
+                { "insert": "[a" },
+                { "insert": "b", "attributes": { "color": "red" } },
+                { "insert": tail },
+            ])
+        );
+        for _ in 0..3 {
+            assert!(undo.redo().unwrap());
+        }
+    }
+}
+
 /// One mark covers all of "abc". Under the equal red on "bc", the
 /// earlier red belongs to A on "b" and to B on "c".
 #[test]

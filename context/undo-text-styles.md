@@ -100,10 +100,12 @@ turns `a` green. Undoing green and the deletion puts the new `b` under
 the restored red. Undoing the extension must clear just `b`.
 `Decider::defer_copies` leaves newer local characters under a restored
 mark to the positional inverse, including when redo wrote the mark.
-If later edits outside the undo history inserted text, only defer the
-ranges touched by the rebased inverse. A character inserted during a
-pause can inherit the restored red and must lose it with the original
-mark.
+A character typed while tracking was paused can inherit the restored red
+and must lose it with the original mark. Exclude just the positions
+inserted by later edits outside this history. For example, appending to
+another paragraph between undo cycles must not change which characters
+keep their old color. Use event positions (UTF-16 in WASM) in the
+current text, after applying any replacements in those later edits.
 
 The range search and the winner check use the same `StyleStepMatch`. Direct
 membership queries need only a boolean. See [undo-log.md](undo-log.md),
