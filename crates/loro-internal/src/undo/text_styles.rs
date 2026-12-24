@@ -194,18 +194,32 @@ pub(crate) fn restyle_text_diffs(
             *text = without_kept_keys(text, &overrides.keep);
         }
         if !overrides.marks.is_empty() {
+            // Select the source before skipping an equal value. For a
+            // reinserted character the current and original anchors can
+            // describe different marks, even when both look like a clear.
+            let mut marks = overrides.marks;
+            marks.retain(|m| {
+                if let Some(id) = m.relinquished {
+                    writes.relinquished.insert(id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if marks.is_empty() {
+                continue;
+            }
             if recovery != crate::state::Recovery::Live {
                 // The step may restore a style even when its positional diff
                 // is empty. Visit the text after the parent in either case.
                 if !diff.cid_to_events.contains_key(&cid) {
                     diff.upsert(cid.clone(), Diff::Text(Default::default()));
                 }
-                writes.deferred.insert(target.clone(), overrides.marks);
+                writes.deferred.insert(target.clone(), marks);
             } else {
-                writes.visible.push((target.clone(), overrides.marks));
+                writes.visible.push((target.clone(), marks));
             }
         }
-        writes.relinquished.extend(overrides.relinquished);
     }
     writes
 }

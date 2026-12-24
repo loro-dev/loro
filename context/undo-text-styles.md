@@ -68,7 +68,10 @@ protect text inserted inside an older mark of the same color.
 of `ab` red. A marks both red and then changes the last one to yellow.
 Undoing twice must leave B's red in effect there. Writing another red mark
 to transfer ownership could override B's concurrent clear. Instead,
-`Decider::decide` skips that write. On success, the manager remembers
+`Decider::decide` keeps the affected range in the plan. A clear outside
+the old anchors can still cover a reinserted character that originally
+had a style. Only after selecting the source for each range does
+`restyle_text_diffs` suppress unchanged writes. On success, the manager remembers
 which local mark was undone and the first Lamport of that step in
 `ProvenancePair::relinquished`. The unchanged physical winner still lets
 redo recognize the write that undid yellow.

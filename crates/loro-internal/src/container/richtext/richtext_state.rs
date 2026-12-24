@@ -47,12 +47,9 @@ pub(crate) struct UndoStyleOverrides {
     /// positional diff must not write there. Text outside them is not listed.
     pub(crate) keep: Vec<(Range<usize>, SmallVec<[InternalString; 2]>)>,
     /// Style writes the step makes instead, in event positions. Each comes from
-    /// one restored op (or none, for no style), so each becomes its own op and
-    /// keeps its own provenance.
+    /// one restored op (or none, for no style). Keep unchanged values in the
+    /// plan until source selection can distinguish them from untouched text.
     pub(crate) marks: Vec<StyleMark>,
-    /// The step's marks that gave way to equal values. Transferring their
-    /// ownership must not write to the document or change conflict order.
-    pub(crate) relinquished: FxHashSet<IdLp>,
 }
 
 /// Whether a style op still wins on any text character in [`RichtextState`].
@@ -80,6 +77,10 @@ pub(crate) struct StyleMark {
     pub(crate) value: LoroValue,
     /// The op whose value it writes back.
     pub(crate) restored: Option<IdLp>,
+    /// When the visible value is unchanged, remember the local mark that
+    /// lost ownership. The decision still covers this range until all
+    /// sources have been resolved. It must not become a document write.
+    pub(crate) relinquished: Option<IdLp>,
 }
 
 /// A checkout can test direct membership. Undo and redo can also encounter
@@ -278,17 +279,14 @@ impl<'a> Decider<'a> {
                         )
                     };
                     if sub_start < sub_end {
-                        if restored
+                        let same_value = restored
                             .as_ref()
-                            .map_or_else(|| winner.value.is_null(), |op| op.value == winner.value)
-                        {
-                            self.ans.relinquished.insert(match source {
+                            .map_or_else(|| winner.value.is_null(), |op| op.value == winner.value);
+                        self.push_mark(StyleMark {
+                            relinquished: same_value.then(|| match source {
                                 StyleStepMatch::Restored(id) => id,
                                 _ => winner.idlp(),
-                            });
-                            continue;
-                        }
-                        self.push_mark(StyleMark {
+                            }),
                             start: sub_start,
                             end: sub_end,
                             key: key.clone(),
@@ -317,7 +315,8 @@ impl<'a> Decider<'a> {
             Some(last)
                 if last.end == mark.start
                     && last.value == mark.value
-                    && last.restored == mark.restored =>
+                    && last.restored == mark.restored
+                    && last.relinquished == mark.relinquished =>
             {
                 last.end = mark.end;
             }
@@ -3443,6 +3442,28 @@ mod test {
             true.into(),
             TextStyleInfoFlag::LINK,
         ))
+    }
+
+    #[test]
+    fn undo_preserves_the_clear_decision_outside_the_previous_anchors() {
+        let mut t = SimpleWrapper::default();
+        t.insert(0, "ab");
+        t.mark(0..1, bold(1));
+        let clear = unbold(2);
+        t.mark(0..2, clear.clone());
+
+        // A character restored by an earlier undo may have new anchors.
+        // The final writer can only be chosen once we know which character
+        // the clear originally covered.
+        let plan = t
+            .state
+            .undo_style_overrides(|op| op.idlp() == clear.idlp(), |_| true, &[], true)
+            .unwrap();
+        assert_eq!(plan.marks.len(), 2);
+        let suffix = &plan.marks[1];
+        assert_eq!(suffix.start..suffix.end, 1..2);
+        assert!(suffix.value.is_null());
+        assert_eq!(suffix.restored, None);
     }
 
     #[test]
