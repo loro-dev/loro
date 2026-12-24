@@ -49,6 +49,7 @@ use crate::{
 /// retained parent may cross into the positional phase.
 #[derive(Default)]
 pub(crate) struct StyleWrites {
+    pub(crate) relinquished: loro_common::FxHashSet<loro_common::IdLp>,
     visible: Vec<(ContainerID, Vec<StyleMark>)>,
     deferred: FxHashMap<ContainerID, Vec<StyleMark>>,
 }
@@ -414,7 +415,6 @@ pub(crate) fn restyle_text_diffs(
     if texts.is_empty() {
         return writes;
     }
-    let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     for (cid, styled, history) in texts {
         let has_step_ops = history.is_some();
@@ -425,6 +425,11 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
+        let later = rule.later.and_then(|later| {
+            later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
+        });
+        let inserted = later_insertions(later);
+        let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp(), &inserted);
         let (recovery, overrides) = {
             let mut state = doc.state.lock();
             let recovery = state.recovery(idx);
@@ -463,19 +468,60 @@ pub(crate) fn restyle_text_diffs(
             continue;
         };
         if !overrides.marks.is_empty() {
+            // Select the source before skipping an equal value. For a
+            // reinserted character the current and original anchors can
+            // describe different marks, even when both look like a clear.
+            let mut marks = overrides.marks;
+            marks.retain(|m| {
+                if let Some(id) = m.relinquished {
+                    writes.relinquished.insert(id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if marks.is_empty() {
+                continue;
+            }
             if recovery != crate::state::Recovery::Live {
                 // The step may restore a style even when its positional diff
                 // is empty. Visit the text after the parent in either case.
                 if !diff.cid_to_events.contains_key(&cid) {
                     diff.upsert(cid.clone(), Diff::Text(Default::default()));
                 }
-                writes.deferred.insert(target.clone(), overrides.marks);
+                writes.deferred.insert(target.clone(), marks);
             } else {
-                writes.visible.push((target.clone(), overrides.marks));
+                writes.visible.push((target.clone(), marks));
             }
         }
     }
     writes
+}
+
+/// Insertions outside the undo history, in today's event positions.
+/// Replacements advance by the inserted length, including UTF-16 on WASM.
+fn later_insertions(
+    later: Option<&Diff>,
+) -> crate::container::richtext::richtext_state::LaterInsertions {
+    use generic_btree::rle::HasLength;
+
+    let mut inserted = Vec::new();
+    if let Some(Diff::Text(diff)) = later {
+        let mut pos = 0;
+        for item in diff.iter() {
+            match item {
+                DeltaItem::Retain { len, .. } => pos += len,
+                DeltaItem::Replace { value, .. } => {
+                    let end = pos + value.rle_len();
+                    if end > pos {
+                        inserted.push(pos..end);
+                    }
+                    pos = end;
+                }
+            }
+        }
+    }
+    (!inserted.is_empty()).then(|| inserted.into())
 }
 
 /// Keep one write per restored op so each style keeps its original writer.

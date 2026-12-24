@@ -17,11 +17,12 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
 1. `!Ownership::owns_value(winner)` (`Provenance::is_own_effective_op`):
    another peer's op is in effect, directly or through a value an undo wrote back for it. The diff's
    write of the key there is dropped.
-2. `step.contains(winner)`: the step's op is removed and the remaining ops
-   decide: the key is set to the latest covering op outside the step, or to no
-   style. This write is not left to the diff: it is a separate mark per range
-   and restored op (`StyleMark`). The step writes it in the same transaction
-   while the text is reachable and drops the diff's write of that key. Each mark is applied with its restored op announced to the
+2. When the step wins directly or through a later local restore, remove the
+   step and the later local writes already undone. Set the key to the latest
+   remaining covering op, or clear it when none remains. Apply a separate
+   mark per range and restored op (`StyleMark`) in the same transaction
+   while the text is reachable and drop the diff's write of that key.
+   Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.
 3. A checkout can report other keys alongside the one the step changed.
@@ -47,6 +48,77 @@ equal attributes, so one diff write over two ranges restoring the same value
 from different ops (A's blue on `x`, B's blue on `y`) became one op, and a
 provenance entry holds one origin: the next undo saw B's writer on A's `x` and
 left it (`undo_keeps_writers_of_adjacent_restored_styles_apart`).
+
+**Successive undos.** A marks red, B marks yellow, then A marks green and
+blue in separate steps. Undoing blue writes green with a new op id. Leaving
+the next undo to the positional diff would show yellow but lose B's identity.
+Undoing red could then erase yellow. The diff can also miss a concurrent
+style that lost to green.
+
+`Ownership::effective_style_op` first tests whether the step wrote the winner
+directly. For a later winner by this peer it follows only the links recorded
+by successful undo and redo transactions (`ProvenanceCore::effective_op`).
+It stops at the first op in the step, so redo still recognizes its own undo.
+If a later winner restored the step, `Decider::range` excludes the step and
+the intervening local writes that were undone. Another peer's candidate may
+then win. A plain edit that happens to write the same style has no such link.
+For instance, an explicit mark applied while tracking was paused can still
+protect text inserted inside an older mark of the same color.
+
+**Equal values can have different writers.** B marks the last character
+of `ab` red. A marks both red and then changes the last one to yellow.
+Undoing twice must leave B's red in effect there. Writing another red mark
+to transfer ownership could override B's concurrent clear. Instead,
+`Decider::decide` keeps the affected range in the plan. A clear outside
+the old anchors can still cover a reinserted character that originally
+had a style. Only after selecting the source for each range does
+`restyle_text_diffs` suppress unchanged writes. On success, the manager remembers
+which local mark was undone and the first Lamport of that step in
+`ProvenancePair::relinquished`. The unchanged physical winner still lets
+redo recognize the write that undid yellow.
+
+An older step may need different predecessors for different characters of
+one such mark. `Decider::range` looks them up at the current style anchors,
+ignoring local writes from the relinquished step onwards. An equal predecessor
+can itself have been undone. Each lookup then moves strictly farther back.
+The records belong to this manager and expire once all older steps are gone.
+
+For example, A extends red from `a` to `ab` and undoes the extension before
+receiving B's concurrent yellow on `a`. The extension may still win physically
+on `a`. While finding who owned the unchanged red, `Decider::range` skips
+different remote values. A local edit of a different value still stops this
+lookup. When A undoes the original red, `Decider::decide` considers all
+remaining candidates again, so B's yellow or clear can win.
+
+If B already owned the same red, undoing an earlier A step leaves B's
+range untouched. The physical red can still hide a late concurrent change
+or clear, even one sent by B.
+
+**Characters restored by undo.** Undoing a deletion gives the character a
+new id. It can now lie inside a restored mark that never covered the old
+character. For example, A extends red from `a` to `ab`, deletes `b` and
+turns `a` green. Undoing green and the deletion puts the new `b` under
+the restored red. Undoing the extension must clear just `b`.
+`Decider::decide_with_copies` leaves newer local characters under a
+restored mark to the positional inverse, including when redo wrote the
+mark. Resolve each equal-valued predecessor first. For example, after
+undoing red on `abc`, red on `bc` may still own the restored `c`. Its
+current anchors need the same check, even if the extension made no
+visible change on `c`.
+The inverse can intentionally leave the copy unchanged. A separate
+style key can split such a character into a range with no styled
+retains. Check for copies there too.
+A character typed while tracking was paused can inherit the restored red
+and must lose it with the original mark. Exclude just the positions
+inserted by later edits outside this history. For example, appending to
+another paragraph between undo cycles must not change which characters
+keep their old color. Use event positions (UTF-16 in WASM) in the
+current text, after applying any replacements in those later edits.
+
+The range search and the winner check use the same `StyleStepMatch`. Direct
+membership queries need only a boolean. See [undo-log.md](undo-log.md),
+"Covered text styles", for how repeated restores share entries and how long
+the links stay live.
 
 Why the copy is checked: a text an earlier undo recreated is a new container.
 The step's style ops are in the old one, so rule 2 never applies there, but the
