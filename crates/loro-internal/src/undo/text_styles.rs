@@ -480,8 +480,9 @@ pub(super) fn prior_marks(diff: &Diff) -> Option<Diff> {
     Some(mark_sources(text, false, None))
 }
 
-/// A private stack delta stores a boolean per key. A local retain sets it,
-/// an imported winner clears it, and an unrelated key leaves it alone.
+/// On a private stack delta, true means a skipped local write and false
+/// means an observed remote winner. Null leaves the decision to the usual
+/// ownership rules. Unrelated keys do not change the stored writer.
 /// Read the actual winner before a later deletion loses its identity.
 pub(super) fn stack_marks(
     diff: &Diff,
@@ -553,17 +554,27 @@ fn mark_sources(
                 let end = pos + len;
                 let mut attr = attr.clone();
                 for value in attr.0.values_mut() {
-                    *value = LoroValue::Bool(local);
+                    *value = if local {
+                        LoroValue::Bool(true)
+                    } else {
+                        LoroValue::Null
+                    };
                 }
                 if let Some((text, peer)) =
                     current.filter(|(t, _)| !attr.0.is_empty() && end <= t.len_event())
                 {
                     text.visit_style_runs(pos..end, |range, styles| {
                         let mut remote = attr.clone();
-                        remote.0.retain(|key, _| {
-                            styles
-                                .get(&StyleKey::Key(key.as_str().into()))
-                                .is_none_or(|s| s.winner().peer != peer)
+                        remote.0.retain(|key, source| {
+                            let Some(style) = styles.get(&StyleKey::Key(key.as_str().into()))
+                            else {
+                                return true;
+                            };
+                            if style.winner().peer == peer {
+                                return false;
+                            }
+                            *source = LoroValue::Bool(false);
+                            true
                         });
                         ans.push_retain(range.len(), remote);
                         pos = range.end;
@@ -671,11 +682,15 @@ fn restore_reinserted_styles(
                 // rule on originals and copies. Other local marks may be
                 // restoring a collaborator's value with a fresh local id.
                 let current = winner.map_or(&LoroValue::Null, |s| &s.value);
-                if matches!(
-                    local.and_then(|attr| attr.0.get(k)),
-                    Some(LoroValue::Bool(true))
-                ) {
-                    continue;
+                match local.and_then(|attr| attr.0.get(k)) {
+                    Some(LoroValue::Bool(true)) => continue,
+                    Some(LoroValue::Bool(false)) => {
+                        // An observed collaborator still owns this key, even
+                        // if its value matches the step's original write.
+                        keys.push((key, None));
+                        continue;
+                    }
+                    _ => {}
                 }
                 keys.push((key, None));
                 if value != current {

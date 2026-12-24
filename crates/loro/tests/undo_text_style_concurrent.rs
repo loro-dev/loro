@@ -903,12 +903,17 @@ fn undo_after_an_excluded_unmark_and_reinsertion_keeps_a_remote_overwrite() {
     assert_eq!(delta(&b), shifted);
 }
 
-/// B's two marks arrive together, so the color never visibly changes on
-/// A. In the delayed case the old position already holds the next letter
-/// when the manager catches up with the imported marks.
+/// B's two marks arrive together. The final color can match either A's
+/// skipped mark or A's original step. In the delayed case the old position
+/// already holds the next letter when the manager catches up.
 #[test]
 fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
-    for delayed in [false, true] {
+    for (delayed, color) in [
+        (false, "blue"),
+        (true, "blue"),
+        (false, "red"),
+        (true, "red"),
+    ] {
         let (a, b) = (pq_doc(1), pq_doc(2));
         let text = a.get_text("text");
         text.insert(0, "abc").unwrap();
@@ -924,7 +929,7 @@ fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
         send(&a, &b);
         b.get_text("text").mark(1..2, "p", "yellow").unwrap();
         b.commit();
-        b.get_text("text").mark(1..2, "p", "blue").unwrap();
+        b.get_text("text").mark(1..2, "p", color).unwrap();
         b.commit();
 
         if delayed {
@@ -935,24 +940,24 @@ fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
         if delayed {
             a.try_attach().unwrap();
         }
-        let blue = delta(&a);
+        let before = delta(&a);
         text.delete(1, 1).unwrap();
         if delayed {
             undo.resume();
         }
         a.commit();
         assert!(undo.undo().unwrap());
-        assert_eq!(delta(&a), blue);
+        assert_eq!(delta(&a), before);
         assert!(undo.undo().unwrap());
         assert_eq!(
             delta(&a),
             json!([
                 { "insert": "a", "attributes": { "p": "green" } },
-                { "insert": "b", "attributes": { "p": "blue" } },
+                { "insert": "b", "attributes": { "p": color } },
                 { "insert": "c", "attributes": { "p": "green" } },
             ])
         );
         assert!(undo.redo().unwrap());
-        assert_eq!(delta(&a), blue);
+        assert_eq!(delta(&a), before);
     }
 }

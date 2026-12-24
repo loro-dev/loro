@@ -159,6 +159,9 @@ collaborator's winner clears the local flag even if their edit has the
 same color. A local winner on an unrelated key leaves the flag alone.
 For example, if B changes A's skipped blue to yellow and back to blue in
 a single update, a later undo must still leave B's blue on that character.
+B may also have written the same red as A's original step. An observed
+remote winner protects that color on the copy. A key recorded before
+tracking began or without a known writer stays undecided.
 
 On detached catch-up, `diff_events_at_target` captures those flags at
 the end of each missed stretch, before checkout returns to the live state.
