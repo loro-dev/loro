@@ -138,6 +138,12 @@ exists, so a replayed self-parent op from an older build is never effective.
   (`InnerContent::visit_created_children`) or by the op with the container's id
   (`creator_resolver`). Linking them for such `Move`s is a follow-up.
 
+- A target's `Create` need not be the first op on it in replay order: such a `Move`
+  is accepted, and a `Create` of the same node can come later in the same history.
+  `TreeDiffCalculator::transition_cache` therefore restores whatever parent the node
+  had before a retreated `Create`
+  (`crates/loro/tests/tree_move_before_create.rs`).
+
 ## Tests
 
 - `crates/loro/tests/tree_parent_invalid_ops.rs` (the same-change reparent and cycle

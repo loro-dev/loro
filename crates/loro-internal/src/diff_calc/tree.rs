@@ -222,14 +222,6 @@ impl TreeDiffCalculator {
             }
             let (old_parent, position, last_effective_move_op_id) =
                 tree_cache.get_parent_with_id(op.op.target());
-            if op.op.target().id() == op.id.id() {
-                assert_eq!(
-                    old_parent,
-                    TreeParentId::Unexist,
-                    "old_parent = {:?} instead",
-                    old_parent
-                );
-            }
             tree_cache.push_diff_item(
                 diffs,
                 op.op.target(),
