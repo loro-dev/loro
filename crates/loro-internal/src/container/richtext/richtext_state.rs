@@ -4,7 +4,7 @@ use generic_btree::{
     BTree, BTreeTrait, Cursor, LeafIndex,
 };
 use loro_common::{
-    Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
+    Counter, IdFull, IdLp, IdSpan, InternalString, Lamport, LoroError, LoroResult, LoroValue, ID,
 };
 use loro_common::{FxHashMap, FxHashSet};
 use query::{ByteQuery, ByteQueryT};
@@ -50,6 +50,9 @@ pub(crate) struct UndoStyleOverrides {
     /// one restored op (or none, for no style), so each becomes its own op and
     /// keeps its own provenance.
     pub(crate) marks: Vec<StyleMark>,
+    /// The step's marks that gave way to equal values. Transferring their
+    /// ownership must not write to the document or change conflict order.
+    pub(crate) relinquished: FxHashSet<IdLp>,
 }
 
 /// Whether a style op still wins on any text character in [`RichtextState`].
@@ -84,18 +87,23 @@ pub(crate) struct StyleMark {
 #[derive(Clone, Copy)]
 pub(crate) enum StyleStepMatch {
     Outside,
-    /// A live mark known to be an ordinary local edit can skip a
-    /// same-author, same-value write. History-only queries keep the mark.
-    Direct {
-        plain_local: bool,
-    },
+    Direct,
     Restored(IdLp),
+    /// First lamport of an already reverted step. Its mark is physically
+    /// present because a predecessor had the same value.
+    Relinquished(Lamport),
+}
+
+impl StyleStepMatch {
+    fn writes(self) -> bool {
+        matches!(self, Self::Direct | Self::Restored(_))
+    }
 }
 
 impl From<bool> for StyleStepMatch {
     fn from(in_step: bool) -> Self {
         if in_step {
-            Self::Direct { plain_local: false }
+            Self::Direct
         } else {
             Self::Outside
         }
@@ -114,6 +122,13 @@ where
     T: Into<StyleStepMatch>,
 {
     type Match = T;
+}
+
+struct StyleChoice<'a> {
+    key: &'a StyleKey,
+    physical: &'a Arc<StyleOp>,
+    preceding: Option<Arc<StyleOp>>,
+    source: StyleStepMatch,
 }
 
 /// Accumulates [`UndoStyleOverrides`] style range by style range, in entity
@@ -143,17 +158,84 @@ impl<'a> Decider<'a> {
     }
 
     fn range(&mut self, range: Range<usize>, styles: &Styles, check_others: bool) {
+        if styles.is_empty() || range.is_empty() {
+            return;
+        }
+        // One physical mark can have different predecessors on different
+        // characters. Resolve those spans against today's anchors, not the
+        // positions at which the equal-valued undo originally ran.
+        let mut choices: SmallVec<[StyleChoice; 3]> = SmallVec::new();
+        let mut changes = Vec::new();
+        for (key, value) in styles.iter() {
+            let physical = value.winner();
+            let source = (self.in_step)(physical);
+            if let StyleStepMatch::Relinquished(first) = source {
+                let mut remaining = vec![(range.clone(), first)];
+                while let Some((window, cutoff)) = remaining.pop() {
+                    let patches = self
+                        .text
+                        .style_ranges
+                        .as_ref()
+                        .unwrap()
+                        .latest_covering_without(
+                            key,
+                            window,
+                            &|op| op.peer == physical.peer && op.lamport >= cutoff,
+                            &self.text.tree,
+                        );
+                    for (part, prior) in patches {
+                        let prior = prior.filter(|op| op.value == physical.value);
+                        if let Some(op) = &prior {
+                            if let StyleStepMatch::Relinquished(next) = (self.in_step)(op) {
+                                debug_assert!(next < cutoff);
+                                remaining.push((part, next));
+                                continue;
+                            }
+                        }
+                        changes.push((part.start, choices.len(), prior));
+                    }
+                }
+            }
+            choices.push(StyleChoice {
+                key,
+                physical,
+                preceding: None,
+                source,
+            });
+        }
+        let mut start = range.start;
+        changes.sort_unstable_by_key(|(start, _, _)| *start);
+        for (end, i, prior) in changes {
+            if start < end {
+                self.decide(start..end, &choices, check_others);
+                start = end;
+            }
+            let choice = &mut choices[i];
+            choice.source =
+                prior
+                    .as_ref()
+                    .map_or(StyleStepMatch::Outside, |op| match (self.in_step)(op) {
+                        StyleStepMatch::Direct => StyleStepMatch::Restored(op.idlp()),
+                        source => source,
+                    });
+            choice.preceding = prior;
+        }
+        self.decide(start..range.end, &choices, check_others);
+    }
+
+    fn decide(&mut self, range: Range<usize>, choices: &[StyleChoice], check_others: bool) {
         if range.is_empty() {
             return;
         }
         let mut keep: SmallVec<[InternalString; 2]> = SmallVec::new();
         // The range in event positions, computed on the first decision.
         let mut event: Option<Range<usize>> = None;
-        for (style_key, value) in styles.iter() {
-            let winner = value.winner();
+        for choice in choices {
+            let winner = choice.preceding.as_ref().unwrap_or(choice.physical);
+            let style_key = choice.key;
             let StyleKey::Key(key) = style_key;
-            let source = (self.in_step)(winner);
-            let writes = !matches!(source, StyleStepMatch::Outside);
+            let source = choice.source;
+            let writes = source.writes();
             // Another peer's op in effect, where the diff styles the text.
             let others = !writes && check_others && !(self.may_revert)(winner);
             if !writes && !others {
@@ -182,23 +264,11 @@ impl<'a> Decider<'a> {
                             return false;
                         }
                         matches!(source, StyleStepMatch::Restored(id) if op.lamport > id.lamport)
-                            || !matches!((self.in_step)(op), StyleStepMatch::Outside)
+                            || (self.in_step)(op).writes()
                     },
                     &self.text.tree,
                 );
                 for (sub_range, restored) in patches {
-                    // Ordinary local marks can collapse to a no-op inside
-                    // a group. A restore may change authors even if the
-                    // two values match, e.g. redoing red over red.
-                    if matches!(source, StyleStepMatch::Direct { plain_local: true })
-                        && restored.as_ref().is_some_and(|op| {
-                            op.peer == winner.peer
-                                && op.value == winner.value
-                                && (self.may_revert)(op)
-                        })
-                    {
-                        continue;
-                    }
                     let (sub_start, sub_end) = if sub_range == range {
                         (ev.start, ev.end)
                     } else {
@@ -208,6 +278,16 @@ impl<'a> Decider<'a> {
                         )
                     };
                     if sub_start < sub_end {
+                        if restored
+                            .as_ref()
+                            .map_or_else(|| winner.value.is_null(), |op| op.value == winner.value)
+                        {
+                            self.ans.relinquished.insert(match source {
+                                StyleStepMatch::Restored(id) => id,
+                                _ => winner.idlp(),
+                            });
+                            continue;
+                        }
                         self.push_mark(StyleMark {
                             start: sub_start,
                             end: sub_end,
@@ -2577,10 +2657,8 @@ impl RichtextState {
 
         let mut visit_windows = diff_merged.clone();
         if has_step_ops {
-            let step_ranges = style_ranges.active_ranges_matching(
-                &|op| !matches!(in_step(op), StyleStepMatch::Outside),
-                &self.tree,
-            );
+            let step_ranges =
+                style_ranges.active_ranges_matching(&|op| in_step(op).writes(), &self.tree);
             for r in step_ranges {
                 visit_windows.push(r.start.min(len)..r.end.min(len));
             }

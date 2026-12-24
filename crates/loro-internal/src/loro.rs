@@ -1994,7 +1994,7 @@ impl LoroDoc {
         )?;
         // The one place the step is held to the collaboration rule: what it
         // may revert, and what it restores (`undo::ownership`).
-        let (decided, mut movable_plans) = {
+        let (mut decided, mut movable_plans) = {
             let rule = crate::undo::ownership::Ownership::new(step, &tables.provenance);
             let decided = crate::undo::ownership::decide(
                 self,
@@ -2055,6 +2055,7 @@ impl LoroDoc {
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
         let mut undo_scope = None;
+        let relinquished = std::mem::take(&mut decided.styles.relinquished);
         let native_result: LoroResult<_> = (|| {
             if rejected.is_some() {
                 return Ok(Default::default());
@@ -2153,6 +2154,9 @@ impl LoroDoc {
             }
         }
         tables.container_remap.extend(followed);
+        tables
+            .provenance
+            .relinquish(relinquished, step, id_span.counter.start);
         let touched_text_styles = tables.provenance.record_log(restored);
         let before_diff = last_event_a.map(|mut event_a| {
             // The stacks' recorded changes are rebased over the step on the

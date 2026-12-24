@@ -76,6 +76,7 @@ pub(crate) struct Ownership<'a> {
     pub(crate) step: StepOps,
     values: &'a ProvenanceCore,
     positions: &'a ProvenanceCore,
+    relinquished: &'a FxHashMap<IdLp, (Lamport, loro_common::Counter)>,
 }
 
 impl<'a> Ownership<'a> {
@@ -84,6 +85,7 @@ impl<'a> Ownership<'a> {
             step,
             values: &provenance.values,
             positions: &provenance.positions,
+            relinquished: &provenance.relinquished,
         }
     }
 
@@ -95,17 +97,14 @@ impl<'a> Ownership<'a> {
 
     /// The step's mark, possibly restored by a subsequent undo or redo.
     pub(crate) fn effective_style_op(&self, winner: IdLp) -> StyleStepMatch {
-        if self.step.contains(winner) {
-            return StyleStepMatch::Direct {
-                plain_local: !self.values.has_live_restore(winner),
-            };
-        }
         if !self.step.is_before(winner) {
-            return StyleStepMatch::Outside;
+            return self.step.contains(winner).into();
         }
         let source = self.values.effective_op(&self.step, winner);
         if self.step.contains(source) {
             StyleStepMatch::Restored(source)
+        } else if let Some(&(first, _)) = self.relinquished.get(&source) {
+            StyleStepMatch::Relinquished(first)
         } else {
             StyleStepMatch::Outside
         }

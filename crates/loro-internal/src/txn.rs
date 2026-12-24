@@ -971,18 +971,6 @@ impl Transaction {
         }
     }
 
-    /// A style undo also restores the previous author's identity. An
-    /// equal value alone doesn't tell us this write would be redundant.
-    pub(crate) fn restoring_style_writer(&self) -> bool {
-        matches!(
-            self.restores
-                .as_ref()
-                .and_then(|r| r.next.as_ref())
-                .and_then(|r| r.value.as_ref()),
-            Some(ValueRestoreTarget::TextStyle { op: Some(_), .. })
-        )
-    }
-
     /// Announce what the next op restores, or with `None` that the write is
     /// over. Returns `true` if a restore is now armed. Ignored unless an
     /// undo/redo step records ([`Self::record_restores`]).

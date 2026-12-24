@@ -48,6 +48,7 @@ type KeptKeys = SmallVec<[InternalString; 2]>;
 /// retained parent may cross into the positional phase.
 #[derive(Default)]
 pub(crate) struct StyleWrites {
+    pub(crate) relinquished: loro_common::FxHashSet<loro_common::IdLp>,
     visible: Vec<(ContainerID, Vec<StyleMark>)>,
     deferred: FxHashMap<ContainerID, Vec<StyleMark>>,
 }
@@ -204,6 +205,7 @@ pub(crate) fn restyle_text_diffs(
                 writes.visible.push((target.clone(), overrides.marks));
             }
         }
+        writes.relinquished.extend(overrides.relinquished);
     }
     writes
 }

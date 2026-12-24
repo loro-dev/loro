@@ -801,11 +801,6 @@ impl ProvenanceCore {
         self.effective_op(step, winner).peer == step.peer
     }
 
-    /// A live step's own operations cannot be in compacted runs.
-    pub(super) fn has_live_restore(&self, op: IdLp) -> bool {
-        self.restored_from.contains_key(&op)
-    }
-
     /// Stop at the first write of this step, even when that write was
     /// itself a restore. Redo must recognize its undo's own write.
     pub(super) fn effective_op(&self, step: &StepOps, mut op: IdLp) -> IdLp {
@@ -869,22 +864,42 @@ pub(crate) struct ProvenancePair {
     pub(crate) values: ProvenanceCore,
     pub(crate) text_styles: TextStyleCoverageIndex,
     pub(crate) positions: ProvenanceCore,
+    /// A step gave up a mark without changing its value. Its physical
+    /// winner remains in the document; older steps consult the preceding
+    /// covering marks at the current CRDT anchors.
+    pub(super) relinquished: FxHashMap<IdLp, (Lamport, Counter)>,
 }
 
 impl ProvenancePair {
+    pub(crate) fn relinquish(&mut self, ids: FxHashSet<IdLp>, step: StepOps, start: Counter) {
+        for id in ids {
+            self.relinquished.insert(id, (step.first, start));
+        }
+    }
+
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.values.estimated_bytes()
             + self.text_styles.estimated_bytes()
             + self.positions.estimated_bytes()
+            + self.relinquished.capacity() * std::mem::size_of::<(IdLp, (Lamport, Counter))>()
     }
 
     #[inline]
     pub(super) fn needs_prune(&self, removed: RemovedSpans) -> bool {
-        self.values.needs_prune(removed) || self.positions.needs_prune(removed)
+        self.values.needs_prune(removed)
+            || self.positions.needs_prune(removed)
+            || (!removed.is_none() && !self.relinquished.is_empty())
     }
 
     pub(super) fn prune(&mut self, live_spans: &[NonEmptySpan], removed: RemovedSpans) -> bool {
         let mut changed = false;
+        if !self.relinquished.is_empty() {
+            let before = self.relinquished.len();
+            self.relinquished
+                .retain(|_, (_, until)| live_spans.first().is_some_and(|s| s.start < *until));
+            changed = self.relinquished.len() != before;
+            shrink_map_if_sparse(&mut self.relinquished);
+        }
         if self.values.needs_prune(removed) && self.values.prune(live_spans) {
             changed = true;
             if self.values.restored_from.is_empty() {

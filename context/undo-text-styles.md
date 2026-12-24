@@ -66,13 +66,18 @@ protect text inserted inside an older mark of the same color.
 
 **Equal values can have different writers.** B marks the last character
 of `ab` red. A marks both red and then changes the last one to yellow.
-Undoing twice must restore B's red, and redoing the first mark must switch
-the writer back to A. Otherwise the next redo skips yellow because it sees
-B's winning mark. For these writes, `Transaction::restoring_style_writer`
-tells `prepare_mark_params` to preserve the operation even when its visible
-value matches. A plain local mark reverting to the same local value can
-still be elided by `Decider::range`. Normal editing and unrelated style
-keys keep the usual no-op check.
+Undoing twice must leave B's red in effect there. Writing another red mark
+to transfer ownership could override B's concurrent clear. Instead,
+`Decider::decide` skips that write. On success, the manager remembers
+which local mark was undone and the first Lamport of that step in
+`ProvenancePair::relinquished`. The unchanged physical winner still lets
+redo recognize the write that undid yellow.
+
+An older step may need different predecessors for different characters of
+one such mark. `Decider::range` looks them up at the current style anchors,
+ignoring local writes from the relinquished step onwards. An equal predecessor
+can itself have been undone. Each lookup then moves strictly farther back.
+The records belong to this manager and expire once all older steps are gone.
 
 The range search and the winner check use the same `StyleStepMatch`. Direct
 membership queries need only a boolean. See [undo-log.md](undo-log.md),
