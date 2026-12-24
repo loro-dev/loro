@@ -293,13 +293,27 @@ with `UsedOpID`. Both indices can predate the import.
 
 After that check, `OpLog::preflight_import_changes` calls
 `parent::validate_parent_links_no_cycle` on the whole remaining update
-(loro-dev/loro#1446). The iterative walk follows incoming links, already
-registered parents and, for a missing link, the creating operation found by
-`PendingChanges::parent_of` in the pending claims index. Every possible parent
-already has an index as an op target or the parent of a registered container.
-An unregistered child can only be a leaf. A cycle returns `DecodeError` before
-any of these links enter the live arena. A pending child stays invisible to
-`has_container` and `get_container` until its creation applies.
+(loro-dev/loro#1446). A child can be unknown to the arena until a parent is
+loaded from a snapshot or fork. Keep incoming links by child ID and start
+the iterative walk at each parent, which already has an index as an op
+target. An edge into a top-level root cannot complete a cycle. A mergeable
+root still has a parent and participates in the walk.
+
+`preflight_parent` checks the incoming links before the registered links.
+Preflight holds the op log lock and the DAG version covers the applied
+history, including trimmed operations. For an unapplied ID only
+`PendingChanges::parent_of` can supply a missing edge. For an applied ID
+`SharedArena::get_parent` consults the state KV and then the creator block
+outside the arena lock. The subsequent `check_history_parsable` propagates
+a failed read before any incoming links are published. Only previously
+applied edges can be cached by these lookups. A pending child stays
+invisible to `has_container` and `get_container` until its creation applies.
+
+On sequential imports a new child is often appended to a deep chain.
+A cached depth implies every ancestor also has a cached depth. If all
+incoming parents have one and none of the incoming children do, no new
+edge can lead back to a new child, so the walk can be skipped. A rollback
+that discards links clears depths, restoring the full walk on a retry.
 
 ## Snapshot overlap decoding
 
@@ -373,13 +387,18 @@ the link is gone at that moment.
 
 ## Testing pitfall
 
-Under `cfg(test)`, `ChangeStore::import_all` parses the last change of every
-peer at load. Unit tests in `loro-internal` therefore do not see lazily parsed
-blocks unless the change is not the peer's last; the `loro` crate's tests run
-the real path.
+`ChangeStore::validate_frontiers_and_head_summary` can read the last
+change's header without parsing its body. A state query can still warm
+the parent cache. In a cold-path test, check `get_registered_parent`
+before preflight, before querying depth, values or paths.
 
 ## Tests
 
+- `preflight_follows_cold_parents_before_creating_an_unindexed_leaf` in
+  `crates/loro-internal/src/tests/lazy_history.rs` isolates the state KV and
+  creator block lookups. `pending_children_under_a_cold_mergeable_parent_survive_a_retry`
+  in `crates/loro/tests/pending_updates.rs` checks shallow and full snapshots,
+  forks, quota rollback and retry.
 - `crates/loro/tests/unregistered_container_parent.rs`: repros for every entry
   point with snapshot, fork, and shallow sources, the dumped state from the
   review harness, the import rollbacks (including #1161's missing values), a

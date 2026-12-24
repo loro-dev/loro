@@ -710,9 +710,9 @@ impl SharedArena {
     ///
     /// Also `None` for a normal container that no op in the history creates (an ID from the
     /// user that is not a container, an op not received yet, or a container that is not in
-    /// the state of a shallow document and whose creating op was trimmed): no path leads to
-    /// it, so it is treated like a container whose parent no longer holds it. A history that
-    /// has the op but cannot parse it panics instead (see [`CreatorResolver`]).
+    /// the state of a shallow document and whose creating op was trimmed). A creator block
+    /// that cannot be parsed also returns `None` and records the error. Fallible callers
+    /// such as import preflight must check `OpLog::check_history_parsable` after resolving.
     pub fn get_parent(&self, child: ContainerIdx) -> Option<ContainerIdx> {
         match self.resolve_parent(child) {
             Some(parent) => parent,
@@ -1015,8 +1015,13 @@ impl SharedArena {
         out
     }
 
+    /// Only a chain already linked all the way to a root has a cached depth.
+    pub(crate) fn cached_depth(&self, container: ContainerIdx) -> Option<NonZeroU32> {
+        self.inner.containers.read().depth[container.to_index() as usize]
+    }
+
     pub(crate) fn get_depth(&self, container: ContainerIdx) -> Option<NonZeroU32> {
-        if let Some(d) = self.inner.containers.read().depth[container.to_index() as usize] {
+        if let Some(d) = self.cached_depth(container) {
             return Some(d);
         }
 
@@ -1062,9 +1067,9 @@ fn _alloc_str(text_lock: &mut MutexGuard<'_, StrArena>, str: &str) -> StrAllocRe
 impl SharedArena {
     /// Register or clear a resolver to lazily determine a container's parent when missing.
     ///
-    /// - The resolver receives the child `ContainerIdx` and returns an optional `ContainerID` of its parent.
-    /// - If the resolver returns `Some`, `SharedArena` will register the parent in the arena and link it.
-    /// - If the resolver is `None` or returns `None`, `get_parent` will panic for non-root containers as before.
+    /// The resolver receives the child ID and returns its parent ID, if known.
+    /// The arena registers and links that parent. A miss falls back to the
+    /// creator resolver for normal containers.
     pub fn set_parent_resolver<F>(&self, resolver: Option<F>)
     where
         F: Fn(ContainerID) -> Option<ContainerID> + Send + Sync + 'static,

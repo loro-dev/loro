@@ -172,3 +172,62 @@ fn cold_two_head_transitive_predecessor_loads_only_head_dag_nodes() {
         parsed_dag_nodes(&cold),
     );
 }
+
+#[test]
+fn preflight_follows_cold_parents_before_creating_an_unindexed_leaf() {
+    use crate::{
+        arena::CreatorOp, encoding::json_schema::decode_json_changes, HandlerTrait, MapHandler,
+    };
+    use loro_common::ContainerID;
+
+    let source = super::peer(1);
+    let root = source.get_map("m");
+    let folder = root
+        .insert_container("folder", MapHandler::new_detached())
+        .unwrap();
+    let task = folder
+        .insert_container("task", MapHandler::new_detached())
+        .unwrap();
+    task.insert("title", "draft").unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let fork = source.fork();
+    let before = source.oplog_vv();
+    let leaf = task
+        .insert_container("work", MapHandler::new_detached())
+        .unwrap();
+    source.commit_then_renew();
+    let update = source
+        .export_json_updates(&before, &source.oplog_vv(), false)
+        .unwrap();
+
+    // Exercise the two real lazy sources separately. The leaf is never an op
+    // target, so unlike the task it has no index, even after decoding the update.
+    for (doc, use_state) in [(cold_copy(&snapshot), true), (fork, false)] {
+        let arena = doc.arena();
+        if use_state {
+            arena.set_creator_resolver(|_, _| CreatorOp::Absent);
+        } else {
+            arena.set_parent_resolver(None::<fn(ContainerID) -> Option<ContainerID>>);
+        }
+        let changes = decode_json_changes(update.clone(), arena).unwrap();
+        let task_idx = arena.id_to_idx(&task.id()).unwrap();
+        assert_eq!(arena.get_registered_parent(task_idx), None);
+        assert_eq!(arena.id_to_idx(&leaf.id()), None);
+
+        doc.oplog()
+            .lock()
+            .preflight_import_changes(&changes, false)
+            .unwrap();
+        let parent = |id| {
+            arena
+                .get_registered_parent(arena.id_to_idx(&id).unwrap())
+                .flatten()
+                .and_then(|idx| arena.idx_to_id(idx))
+        };
+        assert_eq!(parent(task.id()), Some(folder.id()));
+        assert_eq!(parent(folder.id()), Some(root.id()));
+        assert_eq!(arena.id_to_idx(&leaf.id()), None);
+        doc.import_json_updates(update.clone()).unwrap();
+        assert_eq!(doc.get_deep_value(), source.get_deep_value());
+    }
+}

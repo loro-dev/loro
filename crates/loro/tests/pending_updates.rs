@@ -98,6 +98,60 @@ fn pending_child_is_visible_only_after_its_dependencies_arrive() -> anyhow::Resu
     Ok(())
 }
 
+#[test]
+fn pending_children_under_a_cold_mergeable_parent_survive_a_retry() -> anyhow::Result<()> {
+    use loro::{ContainerTrait, LoroMap, MemoryBudget};
+
+    let src = peer(7);
+    let folder = src
+        .get_map("m")
+        .insert_container("folder", LoroMap::new())?;
+    let tasks = folder.ensure_mergeable_map("tasks")?;
+    tasks.insert("title", "old")?;
+    src.commit();
+    let snapshot = src.export(ExportMode::Snapshot)?;
+    let shallow = src.export(ExportMode::shallow_snapshot(&src.oplog_frontiers()))?;
+    let fork = src.fork();
+
+    let base = src.oplog_vv();
+    tasks.insert("title", "new")?;
+    let dep = src.export(ExportMode::updates(&base))?;
+    let before = src.oplog_vv();
+    let task = tasks.insert_container("task", LoroMap::new())?;
+    let creation = src.export(ExportMode::updates(&before))?;
+    let middle = src.oplog_vv();
+    let work = task.insert_container("work", LoroMap::new())?;
+    src.commit();
+
+    for doc in [
+        LoroDoc::from_snapshot(&snapshot)?,
+        LoroDoc::from_snapshot(&shallow)?,
+        fork,
+    ] {
+        assert!(doc.import(&creation)?.pending.is_some());
+        assert!(doc
+            .import_json_updates(src.export_json_updates(&middle, &src.oplog_vv())?)?
+            .pending
+            .is_some());
+        doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(1));
+        assert!(doc.import(&dep).unwrap_err().memory_limit_info().is_some());
+        doc.set_memory_budget(MemoryBudget::default());
+        assert_eq!(doc.oplog_vv(), base);
+        for id in [task.id(), work.id()] {
+            assert!(!doc.has_container(&id));
+        }
+        doc.import(&dep)?;
+        doc.import(&creation)?;
+        assert_no_pending(&doc)?;
+        assert_eq!(doc.get_deep_value(), src.get_deep_value());
+        assert_eq!(
+            doc.get_path_to_container(&work.id()),
+            src.get_path_to_container(&work.id())
+        );
+    }
+    Ok(())
+}
+
 fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
     let (base_snapshot, a, b) = text_ab_updates(base)?;
 
