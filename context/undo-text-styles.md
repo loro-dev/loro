@@ -98,8 +98,12 @@ new id. It can now lie inside a restored mark that never covered the old
 character. For example, A extends red from `a` to `ab`, deletes `b` and
 turns `a` green. Undoing green and the deletion puts the new `b` under
 the restored red. Undoing the extension must clear just `b`.
-`Decider::defer_copies` leaves newer local characters under a restored
-mark to the positional inverse, including when redo wrote the mark.
+`Decider::decide_with_copies` leaves newer local characters under a
+restored mark to the positional inverse, including when redo wrote the
+mark. Resolve each equal-valued predecessor first. For example, after
+undoing red on `abc`, red on `bc` may still own the restored `c`. Its
+current anchors need the same check, even if the extension made no
+visible change on `c`.
 The inverse can intentionally leave the copy unchanged. A separate
 style key can split such a character into a range with no styled
 retains. Check for copies there too.

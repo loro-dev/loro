@@ -624,6 +624,78 @@ fn undo_restored_style_preserves_copies_across_an_unrelated_key() {
     check_two_style_cycles(&doc, &mut undo, &states);
 }
 
+/// Undoing an equal extension can expose a different writer for each
+/// character. The reinserted character can lie inside a neighbor's mark.
+#[test]
+fn undo_equal_extensions_after_reinserting_a_character() {
+    for (expand, marks, deleted) in [
+        (
+            ExpandType::Both,
+            [(0..1, "green"), (1..2, "red"), (1..3, "red")],
+            1,
+        ),
+        (
+            ExpandType::None,
+            [(2..3, "red"), (1..3, "red"), (0..3, "red")],
+            2,
+        ),
+        (
+            ExpandType::After,
+            [(2..3, "red"), (1..3, "red"), (0..3, "red")],
+            2,
+        ),
+        (
+            ExpandType::Both,
+            [(1..2, "red"), (2..3, "red"), (0..3, "red")],
+            2,
+        ),
+    ] {
+        let doc = styled_doc(1, "color", expand);
+        let text = doc.get_text("text");
+        text.insert(0, "abc").unwrap();
+        doc.commit();
+        let mut undo = undo_mgr(&doc);
+        let mut states = vec![delta(&doc)];
+        for (range, color) in marks {
+            text.mark(range, "color", color).unwrap();
+            doc.commit();
+            states.push(delta(&doc));
+        }
+        text.delete(deleted, 1).unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+        check_two_style_cycles(&doc, &mut undo, &states);
+    }
+}
+
+/// When the extension is undone, "x" still inherits the original red.
+/// It has a newer id but was typed while paused, so undoing red clears it.
+#[test]
+fn undo_equal_extension_preserves_the_origin_of_a_paused_insertion() {
+    let doc = styled_doc(1, "color", ExpandType::After);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    doc.commit();
+    let mut undo = undo_mgr(&doc);
+    for range in [0..1, 0..2] {
+        text.mark(range, "color", "red").unwrap();
+        doc.commit();
+    }
+    undo.pause();
+    text.insert(1, "x").unwrap();
+    doc.commit();
+    undo.resume();
+    check_two_style_cycles(
+        &doc,
+        &mut undo,
+        &[
+            json!([{ "insert": "axb" }]),
+            json!([{ "insert": "ax", "attributes": { "color": "red" } }, { "insert": "b" }]),
+            json!([{ "insert": "axb", "attributes": { "color": "red" } }]),
+        ],
+    );
+}
+
 /// A local character typed while paused can inherit the restored mark.
 /// Its color still belongs to that mark when the original step is undone.
 #[test]

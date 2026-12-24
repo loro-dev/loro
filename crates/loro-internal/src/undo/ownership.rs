@@ -112,14 +112,16 @@ impl<'a> Ownership<'a> {
     ) -> StyleStepMatch {
         if !self.step.is_before(winner) {
             // A redo can itself have written the restored mark.
-            let direct = self.step.contains(winner);
-            if direct && self.values.has_live_restore(winner) {
+            if !self.step.contains(winner) {
+                return StyleStepMatch::Outside;
+            }
+            if self.values.has_live_restore(winner) {
                 return StyleStepMatch::Restored {
                     original: winner,
                     inserted: inserted.clone(),
                 };
             }
-            return direct.into();
+            return StyleStepMatch::Direct(inserted.clone());
         }
         let source = self.values.effective_op(&self.step, winner);
         if self.step.contains(source) {
