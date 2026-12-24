@@ -3394,7 +3394,9 @@ impl UndoManager {
         ///
         /// Writes made in this hook are separate edits, even if the hook leaves
         /// them uncommitted. Recording them clears the redo stack. To keep redo,
-        /// exclude an origin prefix in advance and use that origin for the writes.
+        /// exclude an origin prefix in advance, set that origin on the writes
+        /// and commit them inside the hook. Otherwise the next user edit may
+        /// join the same transaction and be excluded as well.
         /// After writing, let the hook return before calling any undo manager
         /// on this document. Other managers may still be waiting for the edit.
         pub fn set_on_pop(&mut self, on_pop: Option<OnPop>);
