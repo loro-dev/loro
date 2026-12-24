@@ -163,7 +163,18 @@ B may also have written the same red as A's original step. An observed
 remote winner protects that color on the copy. A key recorded before
 tracking began or without a known writer stays undecided.
 
-On detached catch-up, `diff_events_at_target` captures those flags at
+An import from a subscriber can wait in the observer queue while a
+later edit changes the document. If a row needs the style writers and the
+state has moved on or a new transaction has started, `Stack::compose_remote_event`
+leaves that whole event for catch-up. Reading only its marks later would
+risk rebasing the positions twice. A container subscriber can also commit
+a new edit before the root callback sees the import. In that order the
+manager has already observed a version containing the import and noted
+the gap. The late import must not move that version backwards or compose
+the same changes again. See
+`queued_import_keeps_style_writers_and_rebases_the_undo_once`.
+
+On catch-up, `diff_events_at_target` captures those flags at
 the end of each missed stretch, before checkout returns to the live state.
 The same offset may now refer to a different letter. All stretches are
 read successfully before the manager updates any row. No extra checkout

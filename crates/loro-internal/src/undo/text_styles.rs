@@ -486,28 +486,19 @@ pub(super) fn prior_marks(diff: &Diff) -> Option<Diff> {
 /// Read the actual winner before a later deletion loses its identity.
 pub(super) fn stack_marks(
     diff: &Diff,
-    source: super::ChangeSource,
+    source: &mut super::ChangeSource,
     idx: ContainerIdx,
 ) -> Option<Diff> {
     let Diff::Text(delta) = diff else { return None };
     match source {
-        super::ChangeSource::History => None,
+        super::ChangeSource::Ready => None,
         super::ChangeSource::Skipped => {
             styled_retains(delta).next()?;
             Some(mark_sources(delta, true, None))
         }
-        super::ChangeSource::Import(doc, to) => {
+        super::ChangeSource::Import(state) => {
             styled_retains(delta).next()?;
-            let Some(doc) = doc.upgrade() else {
-                return prior_marks(diff);
-            };
-            let mut state = doc.state.lock();
-            // A subscriber can already have made another edit. Do not
-            // classify an old range using the writer at its new position.
-            if &state.frontiers != to {
-                return prior_marks(diff);
-            }
-            Some(imported_marks(delta, idx, &mut state))
+            Some(imported_marks(delta, idx, state))
         }
     }
 }

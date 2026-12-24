@@ -258,3 +258,91 @@ fn resume_with_an_open_transaction_and_a_stretch_to_read() {
     assert!(undo.redo().unwrap());
     assert_eq!(text(&a), "PXZab");
 }
+
+/// An import in a subscriber queues its event. The text subscriber can then
+/// commit another edit before the undo manager receives the import.
+#[test]
+fn queued_import_keeps_style_writers_and_rebases_the_undo_once() {
+    use loro::{ContainerTrait, EventTriggerKind, ExpandType, StyleConfig, StyleConfigMap, ToJson};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn acknowledge(doc: &LoroDoc) {
+        doc.get_map("sync").insert("received", true).unwrap();
+        doc.set_next_commit_origin("sys:receipt");
+        doc.commit();
+    }
+
+    for (changes_color, from_text) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (a, b) = (peer(1), peer(2));
+        for doc in [&a, &b] {
+            let mut config = StyleConfigMap::new();
+            for key in ["p", "q"] {
+                config.insert(key.into(), StyleConfig::new().expand(ExpandType::None));
+            }
+            doc.config_text_style(config);
+        }
+        let body = a.get_text("text");
+        body.insert(0, "#ab#").unwrap();
+        body.mark(1..3, "p", "green").unwrap();
+        a.commit();
+        let mut undo = undo_mgr(&a);
+        undo.add_exclude_origin_prefix("sys");
+        body.mark(1..3, "p", "red").unwrap();
+        a.commit();
+        body.mark(1..3, "p", "blue").unwrap();
+        a.set_next_commit_origin("sys:style");
+        a.commit();
+
+        send(&a, &b);
+        let remote = b.get_text("text");
+        let expected = if changes_color {
+            remote.mark(2..3, "p", "red").unwrap();
+            json!({"p":"red"})
+        } else {
+            remote.mark(2..3, "q", true).unwrap();
+            json!({"p":"green","q":true})
+        };
+        remote.insert(0, "X").unwrap();
+        b.commit();
+
+        let doc = a.clone();
+        let _fetch = a.subscribe_root(Arc::new(move |event| {
+            if event.origin == "sys:fetch" {
+                send(&b, &doc);
+                if !from_text {
+                    // The import is still queued when the state moves on.
+                    acknowledge(&doc);
+                }
+            }
+        }));
+        let doc = a.clone();
+        let _receipt = a.subscribe(
+            &body.id(),
+            Arc::new(move |event| {
+                if from_text && event.triggered_by == EventTriggerKind::Import {
+                    // The receipt reaches the manager before the import.
+                    acknowledge(&doc);
+                }
+            }),
+        );
+        a.get_map("sync").insert("fetch", true).unwrap();
+        a.set_next_commit_origin("sys:fetch");
+        a.commit();
+
+        assert!(a.get_map("sync").get("received").is_some());
+        body.delete(3, 1).unwrap();
+        a.commit();
+        assert!(undo.undo().unwrap());
+        assert!(undo.undo().unwrap());
+        assert_eq!(
+            body.get_richtext_value().to_json_value(),
+            json!([
+                {"insert":"X#"},
+                {"insert":"a","attributes":{"p":"green"}},
+                {"insert":"b","attributes":expected},
+                {"insert":"#"}
+            ])
+        );
+    }
+}

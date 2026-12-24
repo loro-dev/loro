@@ -91,13 +91,13 @@ pub(crate) enum DiffBatchMode {
     Changes,
 }
 
-#[derive(Clone, Copy)]
 enum ChangeSource<'a> {
     /// A paused or excluded local commit.
     Skipped,
-    Import(&'a std::sync::Weak<crate::LoroDocInner>, &'a Frontiers),
-    /// The checkout captured the writers at the end of the stretch.
-    History,
+    /// Held at the event's target version while looking up its writers.
+    Import(&'a mut crate::state::DocState),
+    /// No writers needed, or already captured during catch-up.
+    Ready,
 }
 
 impl DiffBatch {
@@ -186,7 +186,7 @@ impl DiffBatch {
     fn record_changes<'a>(
         &mut self,
         changes: impl Iterator<Item = &'a ContainerDiff>,
-        source: ChangeSource<'_>,
+        mut source: ChangeSource<'_>,
     ) {
         for item in changes {
             self.record_visibility(&item.id, item.original_only);
@@ -200,7 +200,7 @@ impl DiffBatch {
                 self.track_local_marks();
             }
             let marked = if self.tracks_local_marks {
-                text_styles::stack_marks(change, source, item.idx)
+                text_styles::stack_marks(change, &mut source, item.idx)
             } else {
                 None
             };
@@ -542,11 +542,11 @@ fn transform_cursor(
     }
 }
 
-/// The state's version after `event`, a local commit or an import. An
+/// The state's version after `event`, a local commit. An
 /// attached document's state is at the event's `to`. A commit made in detached
 /// editing reports the op log's version there, which also has what was
 /// imported since the document was detached; the state is at its own version.
-fn state_after_event(
+fn state_after_local_commit(
     doc: &std::sync::Weak<crate::LoroDocInner>,
     event: &crate::event::DocDiff,
 ) -> Frontiers {
@@ -2225,20 +2225,35 @@ impl Stack {
 
     fn compose_remote_event<'a>(
         &mut self,
-        diff: impl Iterator<Item = &'a ContainerDiff>,
-        source: ChangeSource<'_>,
+        diff: impl Iterator<Item = &'a ContainerDiff> + Clone,
+        import: Option<(&std::sync::Weak<crate::LoroDocInner>, &DocDiff)>,
     ) {
         if self.is_empty() {
             return;
         }
         self.cached_bytes = None;
-
-        self.stack
-            .back()
-            .unwrap()
-            .1
-            .lock()
-            .record_changes(diff, source);
+        let mut row = self.stack.back().unwrap().1.lock();
+        let Some((doc, event)) = import else {
+            return row.record_changes(diff, ChangeSource::Skipped);
+        };
+        if !row.tracks_local_marks
+            || !diff
+                .clone()
+                .any(|item| item.change().is_some_and(text_styles::has_mark))
+        {
+            return row.record_changes(diff, ChangeSource::Ready);
+        }
+        let Some(doc) = doc.upgrade() else { return };
+        let mut state = doc.state.lock();
+        if state.frontiers != event.to || state.is_in_txn() {
+            // An import queued inside a subscriber may arrive after more edits.
+            // Catch up the entire event at its target version, before recording
+            // anything here. Otherwise its positional edits would apply twice.
+            drop(state);
+            drop(row);
+            return self.seal_missed_changes(&event.state_from, &event.to);
+        }
+        row.record_changes(diff, ChangeSource::Import(&mut state));
     }
 
     /// The state moved from `from` to `to` without an event (see
@@ -2933,7 +2948,12 @@ impl UndoManagerInner {
         }
     }
 
-    fn compose_remote_event(&mut self, diff: &DocDiff, source: ChangeSource<'_>) {
+    fn compose_remote_event(
+        &mut self,
+        diff: &DocDiff,
+        imported: Option<&std::sync::Weak<crate::LoroDocInner>>,
+    ) {
+        let source = imported.map(|doc| (doc, diff));
         if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
             return;
         }
@@ -3117,7 +3137,7 @@ impl UndoManager {
                 .unwrap();
             row.lock().record_changes(
                 changes.iter().flat_map(DocDiff::changes_for_undo),
-                ChangeSource::History,
+                ChangeSource::Ready,
             );
         }
         let lock = self.lock_inner();
@@ -3133,7 +3153,7 @@ impl UndoManager {
                 if stack.size > 0 {
                     stack.stack.back().unwrap().1.lock().record_changes(
                         changes.iter().flat_map(DocDiff::changes_for_undo),
-                        ChangeSource::History,
+                        ChangeSource::Ready,
                     );
                 }
             }
@@ -3237,7 +3257,7 @@ impl UndoManager {
         let dirty2 = doc.stats_dirty.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
-                let state_after = state_after_event(&doc_weak, event.event_meta);
+                let state_after = state_after_local_commit(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 lock.borrow_mut().observe(
                     &event.event_meta.state_from,
@@ -3277,7 +3297,7 @@ impl UndoManager {
                         // next_counter must advance so the next recorded item
                         // does not fold these edits into its span.
                         let mut inner = lock.borrow_mut();
-                        inner.compose_remote_event(event.event_meta, ChangeSource::Skipped);
+                        inner.compose_remote_event(event.event_meta, None);
                         inner.shrink_to_fit();
                         inner.next_counter = id.counter + 1;
                     } else {
@@ -3290,20 +3310,26 @@ impl UndoManager {
                 // step recreated. Nothing is done about that here: each step
                 // follows a remap only while its original is dead
                 // (`undo::remap`).
-                let state_after = state_after_event(&doc_weak, event.event_meta);
                 {
                     let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                     let mut inner = lock.borrow_mut();
-                    inner.observe(&event.event_meta.state_from, state_after, |seen, from| {
-                        missed_changes(&doc_weak, seen, from)
+                    // An import records the version applied to the state even
+                    // if a subscriber has since detached the document.
+                    let event = event.event_meta;
+                    // A container subscriber can commit before this root callback.
+                    // Observing that newer commit already put the intervening
+                    // import on the stacks as a missed stretch.
+                    let already_observed = inner.in_sync_with.as_ref().is_some_and(|seen| {
+                        seen != &event.state_from && is_ahead(&doc_weak, seen, &event.to)
                     });
-
-                    let is_import_disjoint = inner.is_disjoint_with_group(event.event_meta);
-                    inner.compose_remote_event(
-                        event.event_meta,
-                        ChangeSource::Import(&doc_weak, &event.event_meta.to),
-                    );
-                    inner.supersede_provenance_from_remote_diff(event.event_meta);
+                    let is_import_disjoint = inner.is_disjoint_with_group(event);
+                    if !already_observed {
+                        inner.observe(&event.state_from, event.to.clone(), |seen, from| {
+                            missed_changes(&doc_weak, seen, from)
+                        });
+                        inner.compose_remote_event(event, Some(&doc_weak));
+                    }
+                    inner.supersede_provenance_from_remote_diff(event);
 
                     // If the import is not disjoint, we end the active group
                     // all subsequent changes will be new undo items
