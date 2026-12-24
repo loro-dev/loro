@@ -3279,6 +3279,8 @@ impl UndoManager {
     ///
     /// Edits committed by this hook are processed after the current stack change.
     /// They follow normal recording rules and can trigger this hook again.
+    /// If the hook edits the document, let it return before calling any
+    /// undo manager on the same document, including a different manager.
     pub fn set_on_push(&mut self, on_push: Option<OnPush>) {
         if let Some(on_push) = on_push {
             self.0.set_on_push(Some(Box::new(move |u, c, e| {
@@ -3390,8 +3392,11 @@ impl UndoManager {
         /// stack limits, or one the call skipped because it would change nothing
         /// (see [`Self::undo`]).
         ///
-        /// An edit committed by this hook is processed after undo or redo updates
-        /// the stacks. Recording it as a new local edit clears the redo stack.
+        /// Writes made in this hook are separate edits, even if the hook leaves
+        /// them uncommitted. Recording them clears the redo stack. To keep redo,
+        /// exclude an origin prefix in advance and use that origin for the writes.
+        /// After writing, let the hook return before calling any undo manager
+        /// on this document. Other managers may still be waiting for the edit.
         pub fn set_on_pop(&mut self, on_pop: Option<OnPop>);
         /// Clear the undo stack and the redo stack
         pub fn clear(&self);

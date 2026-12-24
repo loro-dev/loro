@@ -672,6 +672,33 @@ fn commits_from_pop_and_opposite_push_follow_the_undo() -> loro::LoroResult<()> 
 }
 
 #[test]
+fn uncommitted_pop_edits_follow_the_same_origin_rules() -> loro::LoroResult<()> {
+    for excluded in [false, true] {
+        let doc = peer(1);
+        let text = doc.get_text("text");
+        text.insert(0, "A")?;
+        doc.commit();
+        let mut undo = loro::UndoManager::new(&doc);
+        if excluded {
+            undo.add_exclude_origin_prefix("receipt");
+        }
+        let hook = doc.clone();
+        undo.set_on_pop(Some(Box::new(move |_, _, _| {
+            hook.get_map("sync").insert("seen", true).unwrap();
+            hook.set_next_commit_origin("receipt");
+        })));
+        text.insert(1, "B")?;
+        doc.commit();
+        assert!(undo.undo()?);
+        undo.set_on_pop(None);
+        assert_eq!(undo.redo()?, excluded);
+        assert_eq!(text.to_string(), if excluded { "AB" } else { "A" });
+        assert!(doc.get_map("sync").get("seen").is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn commits_from_on_push_reach_both_managers_in_order() -> loro::LoroResult<()> {
     let doc = peer(1);
     let mut a = loro::UndoManager::new(&doc);
