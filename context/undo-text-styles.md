@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-24.
 
 ## Rule
 
@@ -17,11 +17,12 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
 1. `!Ownership::owns_value(winner)` (`Provenance::is_own_effective_op`):
    another peer's op is in effect, directly or through a value an undo wrote back for it. The diff's
    write of the key there is dropped.
-2. `step.contains(winner)`: the step's op is removed and the remaining ops
-   decide: the key is set to the latest covering op outside the step, or to no
-   style. This write is not left to the diff: it is a separate mark per range
-   and restored op (`StyleMark`). The step writes it in the same transaction
-   while the text is reachable and drops the diff's write of that key. Each mark is applied with its restored op announced to the
+2. When the step wins directly or through a later local restore, remove the
+   step and the later local writes already undone. Set the key to the latest
+   remaining covering op, or clear it when none remains. Apply a separate
+   mark per range and restored op (`StyleMark`) in the same transaction
+   while the text is reachable and drop the diff's write of that key.
+   Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.
 3. Otherwise (another op of this peer is in effect): the diff's write stands.
@@ -46,6 +47,25 @@ equal attributes, so one diff write over two ranges restoring the same value
 from different ops (A's blue on `x`, B's blue on `y`) became one op, and a
 provenance entry holds one origin: the next undo saw B's writer on A's `x` and
 left it (`undo_keeps_writers_of_adjacent_restored_styles_apart`).
+
+**Successive undos.** A marks red, B marks yellow, then A marks green and
+blue in separate steps. Undoing blue writes green with a new op id. Leaving
+the next undo to the positional diff would show yellow but lose B's identity.
+Undoing red could then erase yellow. The diff can also miss a concurrent
+style that lost to green.
+
+Plain local restores have no entry in the provenance table. On a key with a
+later local write, `StyleRangeMap::active_ranges_matching` supplies the step's
+anchor boundaries. `Decider::range` follows these during its forward walk.
+Where a later local winner has the same value as the last mark of this step
+covering the character, `Decider::restored` applies rule 2. The ownership check
+still protects a collaborator's restored value even when its color matches.
+A step can contain overlapping marks and a single visible run can hide several
+earlier ranges. Compare each key on each of those ranges separately. The
+temporary boundaries and active sets live only for this walk. For K step
+marks on keys the local peer wrote again, sorting and tracking the
+boundaries costs O(K log K) time and O(K) temporary space. This leaves the
+undo manager's storage for local restores unchanged.
 
 Why the copy is checked: a text an earlier undo recreated is a new container.
 The step's style ops are in the old one, so rule 2 never applies there, but the
