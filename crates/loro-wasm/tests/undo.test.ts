@@ -725,6 +725,30 @@ describe("undo", () => {
     }
   });
 
+  test("onPush sees a local edit before its document and text subscribers", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    const calls: string[] = [];
+    const stopDoc = doc.subscribe(() => calls.push("doc"));
+    const stopText = text.subscribe(() => calls.push("text"));
+    const undo = new UndoManager(doc, {
+      mergeInterval: 0,
+      onPush: () => {
+        calls.push(`push ${text.length}`);
+        return { value: null, cursors: [] };
+      },
+    });
+
+    for (const s of ["a", "bc"]) {
+      text.insert(text.length, s);
+      doc.commit();
+    }
+    expect(calls).toEqual(["push 1", "text", "doc", "push 3", "text", "doc"]);
+    stopText();
+    stopDoc();
+    undo.free();
+  });
+
   test("it can retrieve event in onPush event", async () => {
     const doc = new LoroDoc();
     let ran = false;

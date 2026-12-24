@@ -1128,10 +1128,18 @@ impl LoroDoc {
         /// - Do not assign a fixed PeerID to a user or device without strict single-ownership locking.
         ///   Prefer the default random PeerID per process/session.
         pub fn set_peer_id(&self, peer: PeerID) -> LoroResult<()>;
-        /// Subscribe the events of a container.
+        /// Subscribe to changes in a container.
         ///
-        /// The callback will be invoked after a transaction that change the container.
-        /// Returns a subscription that can be used to unsubscribe.
+        /// [Undo managers](UndoManager) process a commit before container and root
+        /// callbacks run, regardless of registration order. Pause recording or
+        /// configure excluded origins before committing to skip an edit.
+        ///
+        /// A nested commit on this document and thread queues its callbacks
+        /// until the current event finishes. Subscriptions are checked at delivery.
+        /// A new subscriber can receive an already queued edit, and dropping the
+        /// subscription before delivery skips it. To avoid applying an edit twice,
+        /// wait for the outer call to return before reading the current value
+        /// and subscribing to future changes.
         ///
         /// The events will be emitted after a transaction is committed. A transaction is committed when:
         ///
@@ -1174,10 +1182,10 @@ impl LoroDoc {
         /// sub.unsubscribe();
         /// ```
         pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription => self.doc.subscribe(container_id, Arc::new(move |e| callback(DiffEvent::from(e))));
-        /// Subscribe all the events.
+        /// Subscribe to changes anywhere in the document.
         ///
-        /// The callback will be invoked when any part of the [loro_internal::DocState] is changed.
-        /// Returns a subscription that can be used to unsubscribe.
+        /// Root callbacks run after undo managers and container callbacks.
+        /// The same [delivery rules](Self::subscribe) apply to nested commits.
         ///
         /// The events will be emitted after a transaction is committed. A transaction is committed when:
         ///
@@ -3263,6 +3271,16 @@ impl UndoManager {
 
     /// Set the listener for push events.
     /// The listener will be called when a new undo/redo item is pushed into the stack.
+    ///
+    /// For a local edit this runs before [container](LoroDoc::subscribe) and
+    /// [root](LoroDoc::subscribe_root) callbacks, even ones registered earlier.
+    /// If you save a selection here, capture it in the editor before committing.
+    /// A selection updated by a document subscription still holds the previous value.
+    ///
+    /// Edits committed by this hook are processed after the current stack change.
+    /// They follow normal recording rules and can trigger this hook again.
+    /// If the hook edits the document, let it return before calling any
+    /// undo manager on the same document, including a different manager.
     pub fn set_on_push(&mut self, on_push: Option<OnPush>) {
         if let Some(on_push) = on_push {
             self.0.set_on_push(Some(Box::new(move |u, c, e| {
@@ -3373,6 +3391,14 @@ impl UndoManager {
         /// for an item that leaves the stack another way: one evicted by the
         /// stack limits, or one the call skipped because it would change nothing
         /// (see [`Self::undo`]).
+        ///
+        /// Writes made in this hook are separate edits, even if the hook leaves
+        /// them uncommitted. Recording them clears the redo stack. To keep redo,
+        /// exclude an origin prefix in advance, set that origin on the writes
+        /// and commit them inside the hook. Otherwise the next user edit may
+        /// join the same transaction and be excluded as well.
+        /// After writing, let the hook return before calling any undo manager
+        /// on this document. Other managers may still be waiting for the edit.
         pub fn set_on_pop(&mut self, on_pop: Option<OnPop>);
         /// Clear the undo stack and the redo stack
         pub fn clear(&self);

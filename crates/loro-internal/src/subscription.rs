@@ -47,18 +47,88 @@ impl ObserverActivity {
     }
 }
 
-struct ObserverInner {
-    root_subs: SubscriberSet<(), Subscriber>,
-    container_subs: SubscriberSet<ContainerIdx, Subscriber>,
-    queue: Arc<Mutex<VecDeque<DocDiff>>>,
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RootGroup {
+    Undo,
+    Public,
 }
 
-impl Default for ObserverInner {
-    fn default() -> Self {
-        Self {
-            root_subs: SubscriberSet::new(),
-            container_subs: SubscriberSet::new(),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+#[derive(Default)]
+struct ObserverInner {
+    root_subs: SubscriberSet<RootGroup, Subscriber>,
+    container_subs: SubscriberSet<ContainerIdx, Subscriber>,
+    // Each thread drains its own recursive emits and receives its own
+    // callback panics. Most documents have just one emitter at a time.
+    emitting: Mutex<SmallVec<[Emission; 1]>>,
+}
+
+struct Emission {
+    thread: usize,
+    // A commit from an undo hook waits for the current stack change
+    // and any notifications to other managers to finish.
+    notifying_undo: bool,
+    from_hooks: VecDeque<DocDiff>,
+    pending: VecDeque<DocDiff>,
+}
+
+impl Emission {
+    /// Start notifying managers, or provide the active hook queue if a
+    /// manager is already handling a push or pop on this thread.
+    fn begin(
+        emitting: &mut SmallVec<[Emission; 1]>,
+        thread: usize,
+    ) -> Result<bool, &mut VecDeque<DocDiff>> {
+        if let Some(i) = emitting.iter().position(|e| e.thread == thread) {
+            let active = &mut emitting[i];
+            if active.notifying_undo {
+                return Err(&mut active.from_hooks);
+            }
+            active.notifying_undo = true;
+            return Ok(false);
+        }
+        emitting.push(Emission {
+            thread,
+            notifying_undo: true,
+            from_hooks: VecDeque::new(),
+            pending: VecDeque::new(),
+        });
+        Ok(true)
+    }
+}
+
+/// While undo/redo invokes its hooks outside an event, hold any commits
+/// they make until the manager has finished updating the opposite stack.
+pub(crate) struct UndoHookEvents<'a> {
+    observer: &'a Observer,
+    thread: usize,
+    outer: bool,
+}
+
+impl Drop for UndoHookEvents<'_> {
+    fn drop(&mut self) {
+        let event = {
+            let mut emitting = self.observer.inner.emitting.lock();
+            let i = emitting
+                .iter()
+                .position(|e| e.thread == self.thread)
+                .unwrap();
+            let Some(event) = emitting[i].from_hooks.pop_front() else {
+                if self.outer {
+                    emitting.swap_remove(i);
+                } else {
+                    emitting[i].notifying_undo = false;
+                }
+                return;
+            };
+            event
+        };
+
+        // Even if a hook panicked after committing, deliver the edit
+        // without replacing the original panic.
+        let mut panic = DeferredPanic::default();
+        panic.run(|| self.observer.dispatch(self.thread, self.outer, event));
+        if !std::thread::panicking() {
+            panic.resume();
         }
     }
 }
@@ -97,7 +167,15 @@ impl Observer {
     }
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
-        let (sub, enable) = self.inner.root_subs.insert((), callback);
+        self.subscribe_group(RootGroup::Public, callback)
+    }
+
+    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+        self.subscribe_group(RootGroup::Undo, callback)
+    }
+
+    fn subscribe_group(&self, group: RootGroup, callback: Subscriber) -> Subscription {
+        let (sub, enable) = self.inner.root_subs.insert(group, callback);
         enable();
         sub
     }
@@ -107,25 +185,72 @@ impl Observer {
         self.inner.root_subs.is_empty_fast() && self.inner.container_subs.is_empty_fast()
     }
 
-    pub(crate) fn emit(&self, doc_diff: DocDiff) {
+    pub(crate) fn defer_undo_hooks(&self) -> Option<UndoHookEvents<'_>> {
+        let thread = crate::sync::thread_mark();
+        let outer = Emission::begin(&mut self.inner.emitting.lock(), thread).ok()?;
+        Some(UndoHookEvents {
+            observer: self,
+            thread,
+            outer,
+        })
+    }
+
+    pub(crate) fn emit(&self, event: DocDiff) {
+        let thread = crate::sync::thread_mark();
+        let outer = match Emission::begin(&mut self.inner.emitting.lock(), thread) {
+            Ok(outer) => outer,
+            Err(queue) => {
+                queue.push_back(event);
+                return;
+            }
+        };
+        self.dispatch(thread, outer, event);
+    }
+
+    fn dispatch(&self, thread: usize, outer: bool, mut event: DocDiff) {
+        // A public callback can commit and immediately undo, resume or end
+        // a group. Give every manager the commit before returning to it.
+        // Keep the outer event on the stack in the non-recursive case.
         let mut panic = DeferredPanic::default();
-        let success = self.emit_inner(doc_diff, &mut panic);
-        if success {
-            let mut e = self.inner.queue.lock().pop_front();
-            while let Some(event) = e {
-                self.emit_inner(event, &mut panic);
-                e = self.inner.queue.lock().pop_front();
+        let mut next_public = None;
+        loop {
+            self.emit_root(RootGroup::Undo, &event, &mut panic);
+            let mut emitting = self.inner.emitting.lock();
+            let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
+            if outer && next_public.is_none() {
+                next_public = Some(event);
+            } else {
+                active.pending.push_back(event);
+            }
+            let Some(next) = active.from_hooks.pop_front() else {
+                active.notifying_undo = false;
+                break;
+            };
+            event = next;
+        }
+
+        // Public callbacks always finish the current event, including its
+        // root subscribers, before starting another one on this thread.
+        while let Some(event) = next_public {
+            self.emit_inner(event, &mut panic);
+            let mut emitting = self.inner.emitting.lock();
+            let i = emitting
+                .iter()
+                .position(|e| e.thread == thread)
+                .expect("the outer emit owns this thread's queue");
+            next_public = emitting[i].pending.pop_front();
+            if next_public.is_none() {
+                emitting.swap_remove(i);
             }
         }
         panic.resume();
     }
 
-    // When emitting changes, we need to make sure that the observer is not locked.
-    /// A subscriber that panics does not stop the others; its panic is put in `panic`.
-    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) -> bool {
+    /// Run without the queue lock. A subscriber panic is raised after draining.
+    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) {
         let inner = &self.inner;
         if self.is_empty_fast() {
-            return true;
+            return;
         }
         let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
             Default::default();
@@ -153,20 +278,6 @@ impl Observer {
             }
         }
 
-        {
-            // Check whether we are calling events recursively.
-            // If so, push the event to the queue
-            if inner.root_subs.is_recursive_calling(&())
-                || container_events_map
-                    .keys()
-                    .any(|x| inner.container_subs.is_recursive_calling(x))
-            {
-                drop(container_events_map);
-                inner.queue.lock().push_back(doc_diff);
-                return false;
-            }
-        }
-
         for (container_idx, container_diffs) in container_events_map {
             panic.run(|| {
                 inner
@@ -185,24 +296,27 @@ impl Observer {
             });
         }
 
-        if !inner.root_subs.is_empty_fast() {
-            let events: SmallVec<[&ContainerDiff; 4]> = doc_diff.diff.iter().collect();
-            panic.run(|| {
-                inner
-                    .root_subs
-                    .retain(&(), &mut |callback| {
-                        (callback)(DiffEvent {
-                            current_target: None,
-                            events: &events,
-                            event_meta: &doc_diff,
-                        });
-                        true
-                    })
-                    .unwrap()
-            });
-        }
+        self.emit_root(RootGroup::Public, &doc_diff, panic);
+    }
 
-        true
+    fn emit_root(&self, group: RootGroup, diff: &DocDiff, panic: &mut DeferredPanic) {
+        if self.inner.root_subs.is_empty_fast() {
+            return;
+        }
+        let mut events: Option<SmallVec<[&ContainerDiff; 4]>> = None;
+        panic.run(|| {
+            self.inner
+                .root_subs
+                .retain(&group, &mut |callback| {
+                    callback(DiffEvent {
+                        current_target: None,
+                        events: events.get_or_insert_with(|| diff.diff.iter().collect()),
+                        event_meta: diff,
+                    });
+                    true
+                })
+                .unwrap()
+        });
     }
 }
 
@@ -239,6 +353,56 @@ mod test {
         txn.commit().unwrap();
         let count = count.load(Ordering::SeqCst);
         assert!(count > 2, "{}", count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nested_commits_to_same_and_different_containers_keep_event_order() {
+        let doc = LoroDoc::new_auto_commit();
+        let text = doc.get_text("t");
+        let nested = doc.clone();
+        let _text = doc.subscribe(
+            &text.id(),
+            Arc::new(move |event| {
+                if event.event_meta.origin.as_str() == "start" {
+                    nested
+                        .get_text("t")
+                        .insert(1, "b", PosType::Unicode)
+                        .unwrap();
+                    nested.commit_then_renew();
+                    nested.get_map("sync").insert("received", true).unwrap();
+                    nested.commit_then_renew();
+                }
+            }),
+        );
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        let observed = transitions.clone();
+        let _root = doc.subscribe_root(Arc::new(move |event| {
+            let diff = event.event_meta;
+            observed.lock().push((diff.from.clone(), diff.to.clone()));
+        }));
+
+        // The map commit used to try to drain the queued text event while
+        // its subscriber was still running, requeuing it forever.
+        let start = doc.state_frontiers();
+        let writer = doc.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            text.insert(0, "a", PosType::Unicode).unwrap();
+            writer.set_next_commit_origin("start");
+            writer.commit_then_renew();
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("nested commits stalled");
+        worker.join().unwrap();
+
+        let events = transitions.lock();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, start);
+        assert_eq!(events[0].1, events[1].0);
+        assert_eq!(events[1].1, events[2].0);
+        assert_eq!(events[2].1, doc.state_frontiers());
     }
 
     #[test]

@@ -433,6 +433,9 @@ where
         (subscription, move || active.store(true, Ordering::Relaxed))
     }
 
+    /// Whether this thread is delivering callbacks for this specific key.
+    /// A document event can involve several keys, so `Observer::emit` tracks
+    /// recursion over the whole delivery separately.
     pub fn is_recursive_calling(&self, emitter: &EmitterKey) -> bool {
         if self.is_empty_fast() {
             return false;

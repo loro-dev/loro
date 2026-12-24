@@ -133,3 +133,35 @@ fn subscriber_panic_during_import_keeps_the_doc_editable() {
     assert_eq!(doc.get_text("t").to_string(), "local remote");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn panicking_undo_hook_still_delivers_its_commit() {
+    let doc = LoroDoc::new();
+    let mut undo = loro::UndoManager::new(&doc);
+    let map = doc.get_map("sync");
+    map.insert("first", true).unwrap();
+    doc.commit();
+    let nested = doc.clone();
+    undo.set_on_pop(Some(Box::new(move |_, _, _| {
+        nested.get_map("sync").insert("receipt", true).unwrap();
+        nested.set_next_commit_origin("receipt");
+        nested.commit();
+        panic!("pop bug");
+    })));
+    let received = Arc::new(AtomicUsize::new(0));
+    let seen = received.clone();
+    let _sub = doc.subscribe_root(Arc::new(move |event| {
+        if event.origin == "receipt" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            panic!("subscriber bug");
+        }
+    }));
+    let result = catch_unwind(AssertUnwindSafe(|| undo.undo()));
+    assert_eq!(panic_message(result.unwrap_err()), "pop bug");
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert!(map.get("first").is_none());
+    assert!(map.get("receipt").is_some());
+    undo.set_on_pop(None);
+    assert!(undo.undo().unwrap());
+    assert!(map.is_empty());
+}

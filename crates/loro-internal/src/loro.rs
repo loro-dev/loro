@@ -3486,6 +3486,11 @@ impl LoroDoc {
         self.observer.subscribe_root(callback)
     }
 
+    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+        let _state = self.start_observer_recording();
+        self.observer.subscribe_undo(callback)
+    }
+
     pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription {
         let _state = self.start_observer_recording();
         self.observer.subscribe(container_id, callback)

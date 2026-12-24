@@ -4810,6 +4810,13 @@ export type UndoConfig = {
     maxUndoSteps?: number,
     maxUndoBytes?: number,
     excludeOriginPrefixes?: string[],
+    /**
+     * For a local edit, this runs before document and container subscribe
+     * callbacks for that commit. Capture selection metadata before the edit or
+     * derive it from the event. A selection updated by a subscription may still
+     * refer to the previous edit. To skip a commit, pause the undo manager
+     * or exclude its origin before committing.
+     */
     onPush?: (isUndo: boolean, counterRange: { start: number, end: number }, event?: LoroEventBatch) => { value: Value, cursors: Cursor[] },
     /**
      * Called for the step an `undo()`/`redo()` call performs. Not called for a
@@ -5168,7 +5175,9 @@ interface Listener {
 interface UndoManager {
     /**
      * Set the callback function that is called when an undo/redo step is pushed.
-     * The function can return a meta data value that will be attached to the given stack item.
+     * The return value is attached to the stack item. For local edits this
+     * callback runs before document and container subscribe callbacks.
+     * See UndoConfig.onPush for guidance on capturing selection metadata.
      *
      * @param listener - The callback function.
      */
