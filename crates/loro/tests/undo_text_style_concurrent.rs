@@ -490,6 +490,7 @@ fn undo_equal_color_extension_preserves_the_underlying_writer() {
 fn undo_equal_mark_resolves_each_characters_previous_writer() {
     let (a, b) = styled_text_pair(1, 2, "color", ExpandType::Both, "abc");
     let mut undo = undo_mgr(&a);
+    undo.set_max_undo_bytes(16 * 1024);
     for (writer, other, range, value) in [
         (&a, &b, 0..3, "gray"),
         (&b, &a, 1..3, "yellow"),
@@ -503,6 +504,17 @@ fn undo_equal_mark_resolves_each_characters_previous_writer() {
         send(writer, other);
     }
     let end = delta(&a);
+    // Keep the oldest step alive while the same two authors alternate.
+    // Repeating this sequence should fit in the same small history budget.
+    for _ in 0..64 {
+        for _ in 0..3 {
+            assert!(undo.undo().unwrap());
+        }
+        for _ in 0..3 {
+            assert!(undo.redo().unwrap());
+        }
+        assert_eq!(undo.undo_count(), 4);
+    }
     for _ in 0..2 {
         for _ in 0..4 {
             assert!(undo.undo().unwrap());
