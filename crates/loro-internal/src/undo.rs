@@ -542,20 +542,6 @@ fn transform_cursor(
     }
 }
 
-/// The state's version after `event`, a local commit. An
-/// attached document's state is at the event's `to`. A commit made in detached
-/// editing reports the op log's version there, which also has what was
-/// imported since the document was detached; the state is at its own version.
-fn state_after_local_commit(
-    doc: &std::sync::Weak<crate::LoroDocInner>,
-    event: &crate::event::DocDiff,
-) -> Frontiers {
-    match doc.upgrade().map(LoroDoc::from_inner) {
-        Some(doc) if doc.is_detached() => doc.state_frontiers(),
-        _ => event.to.clone(),
-    }
-}
-
 /// Whether the state's way from `seen` to `now` holds changes the undo stacks
 /// did not get as events and have to catch up with: `now` is ahead of `seen`,
 /// and the way is not one that changed nothing visible.
@@ -3257,7 +3243,17 @@ impl UndoManager {
         let dirty2 = doc.stats_dirty.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
-                let state_after = state_after_local_commit(&doc_weak, event.event_meta);
+                // DocState::commit_txn sets the state to this commit's last
+                // op. The log can have extra heads during detached editing,
+                // and the live state may have changed before delivery.
+                let local_head = event
+                    .event_meta
+                    .to
+                    .iter()
+                    .find(|x| x.peer == peer_clone.load(std::sync::atomic::Ordering::Relaxed));
+                let state_after = local_head
+                    .map(Frontiers::from_id)
+                    .unwrap_or_else(|| event.event_meta.to.clone());
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 lock.borrow_mut().observe(
                     &event.event_meta.state_from,
@@ -3278,12 +3274,7 @@ impl UndoManager {
                     };
                     return;
                 }
-                if let Some(id) = event
-                    .event_meta
-                    .to
-                    .iter()
-                    .find(|x| x.peer == peer_clone.load(std::sync::atomic::Ordering::Relaxed))
-                {
+                if let Some(id) = local_head {
                     let is_paused = lock.borrow().paused;
                     let should_exclude = lock
                         .borrow()

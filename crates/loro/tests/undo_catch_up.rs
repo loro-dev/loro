@@ -346,3 +346,39 @@ fn queued_import_keeps_style_writers_and_rebases_the_undo_once() {
         );
     }
 }
+
+/// The import and the local receipt are queued. A preview changes the
+/// live version before those two events reach the paused manager.
+#[test]
+fn queued_local_commit_keeps_its_version_across_a_preview() {
+    let (a, b) = (peer(1), peer(2));
+    a.get_text("text").insert(0, "abc").unwrap();
+    a.commit();
+    let mut undo = undo_mgr(&a);
+    a.get_text("text").insert(1, "X").unwrap();
+    a.commit();
+    send(&a, &b);
+    b.get_text("text").insert(0, "P").unwrap();
+    b.commit();
+
+    undo.pause();
+    let preview = a.state_frontiers();
+    let doc = a.clone();
+    let _fetch = a.subscribe_root(std::sync::Arc::new(move |event| {
+        if event.origin == "fetch" {
+            send(&b, &doc);
+            doc.get_map("sync").insert("received", true).unwrap();
+            doc.commit();
+            doc.checkout(&preview).unwrap();
+        }
+    }));
+    a.get_map("sync").insert("fetch", true).unwrap();
+    a.set_next_commit_origin("fetch");
+    a.commit();
+    assert_eq!(text(&a), "aXbc");
+    a.try_attach().unwrap();
+    undo.resume();
+    assert_eq!(text(&a), "PaXbc");
+    assert!(undo.undo().unwrap());
+    assert_eq!(text(&a), "Pabc");
+}

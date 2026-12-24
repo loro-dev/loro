@@ -2,4 +2,6 @@
 "loro-crdt": patch
 ---
 
-Undoing or redoing a text mark no longer rewrites an unchanged neighboring style that could spread to a collaborator's text. Undo also restores earlier formatting on characters brought back by undoing a deletion. After a local edit made while recording is paused or with an excluded origin, undo now treats restored and untouched characters consistently. Undo keeps later formatting outside the style and range the step changed, even when a subscriber edits the document during sync.
+Undoing a text style leaves other style keys and ranges alone. This prevents formatting from spreading to a collaborator's text. Undo also preserves a collaborator's later changes on characters restored after a deletion, including when recording was paused or an edit's origin was excluded.
+
+Undo now targets the right characters when a subscriber edits the document or previews an older version while processing an import.
