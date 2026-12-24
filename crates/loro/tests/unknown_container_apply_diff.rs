@@ -9,8 +9,8 @@ mod unknown_container_support;
 use common::{deep_json, diff_batch, from_snapshot, from_updates, ld_ins, peer};
 use loro::{
     event::{Diff, DiffBatch, MapDelta},
-    ContainerID, ContainerTrait, ContainerType, ExportMode, LoroDoc, LoroList, LoroMap,
-    ValueOrContainer, ID,
+    ContainerID, ContainerTrait, ContainerType, ExportMode, JsonMapOp, JsonOpContent, JsonSchema,
+    LoroDoc, LoroList, LoroMap, ValueOrContainer, ID,
 };
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -310,6 +310,84 @@ fn import_and_checkout_unknown_container_created_and_edited_together() {
         doc.try_checkout_to_latest().unwrap();
         assert_eq!(deep_json(&doc), expected);
     }
+}
+
+/// A future container's type must survive both the snapshot key and its
+/// state header, including after a lazy read and a subsequent checkout.
+#[test]
+fn snapshots_keep_unknown_container_types_above_four_bits() {
+    let fixture = unknown_container_support::forge(|doc| {
+        doc.get_counter("future").increment(1.0).unwrap();
+        let child = doc
+            .get_map("map")
+            .insert_container("child", loro::LoroCounter::new())
+            .unwrap();
+        child.increment(2.0).unwrap();
+        doc.get_map("map").insert("known", 42).unwrap();
+    });
+    let updates = serde_json::to_string(
+        &fixture
+            .export_json_updates_without_peer_compression(&Default::default(), &fixture.oplog_vv())
+            .unwrap(),
+    )
+    .unwrap();
+    let expected = deep_json(&fixture);
+    for k in 6..=127 {
+        let kind = ContainerType::Unknown(k);
+        let doc = LoroDoc::new();
+        let json = updates.replace(":Unknown(9)", &format!(":Unknown({k})"));
+        doc.import_json_updates(json.as_str()).unwrap();
+        let root = ContainerID::new_root("future", kind);
+        let child = ContainerID::new_normal(ID::new(1, 1), kind);
+        for source in [&doc, &from_updates(&doc)] {
+            let reopened = from_snapshot(source);
+            assert_eq!(deep_json(&reopened), expected);
+            assert!(reopened.has_container(&root));
+            let value = reopened.get_map("map").get("child").unwrap();
+            assert_eq!(value.as_container().unwrap().id(), child);
+            let preserved = reopened
+                .export_json_updates_without_peer_compression(
+                    &Default::default(),
+                    &reopened.oplog_vv(),
+                )
+                .unwrap();
+            assert_eq!(serde_json::to_string(&preserved).unwrap(), json);
+            reopened.checkout(&Default::default()).unwrap();
+            reopened.try_checkout_to_latest().unwrap();
+            assert_eq!(deep_json(&from_snapshot(&reopened)), expected);
+        }
+    }
+}
+
+#[test]
+fn json_rejects_unrepresentable_container_types_atomically() {
+    let valid = JsonSchema::try_from(edited_unknown_child_updates()).unwrap();
+    let doc = peer(2);
+    doc.get_map("other").insert("k", 1).unwrap();
+    doc.commit();
+    let before = (doc.get_deep_value(), doc.oplog_vv());
+    // 0 already means Map. The top bit of 128 and 255 is the root flag.
+    for k in [0, 128, 255] {
+        let id = ContainerID::new_normal(ID::new(1, 0), ContainerType::Unknown(k));
+        let mut creation = valid.clone();
+        let mut edit = valid.clone();
+        let JsonOpContent::Map(JsonMapOp::Insert { value, .. }) =
+            &mut creation.changes[0].ops[0].content
+        else {
+            unreachable!()
+        };
+        *value = id.clone().into();
+        edit.changes[0].ops[1].container = id;
+        for json in [creation, edit] {
+            let err = doc.import_json_updates(json).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("cannot be preserved in a snapshot"));
+            assert_eq!((doc.get_deep_value(), doc.oplog_vv()), before);
+        }
+    }
+    doc.import_json_updates(valid).unwrap();
+    assert_eq!(deep_json(&from_snapshot(&doc)), deep_json(&doc));
 }
 
 /// Cursors only resolve in Text/List/MovableList; other container types,

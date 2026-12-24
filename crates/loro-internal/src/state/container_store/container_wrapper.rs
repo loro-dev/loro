@@ -380,7 +380,13 @@ impl ContainerWrapper {
         Self {
             depth,
             parent,
-            kind: idx.get_type(),
+            // The wrapper header must match the full type on the KV key.
+            // ContainerIdx only has four bits for an unknown kind (#1445).
+            kind: if idx.is_unknown() {
+                arena.get_container_id(idx).unwrap().container_type()
+            } else {
+                idx.get_type()
+            },
             data: ContainerData::State {
                 state,
                 sync_state: SyncState::Dirty,

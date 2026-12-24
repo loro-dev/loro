@@ -49,6 +49,8 @@ schema, and validation entry points.
   invariants.
 - Unknown container types must block shallow/state snapshot export rather than
   producing a blob that cannot be decoded correctly.
+  [Unknown type tags](../../../../context/unknown-containers.md#which-type-tags-survive-a-snapshot)
+  covers the seven-bit snapshot key limit and the full type on ordinary snapshots.
 
 ## Validation
 

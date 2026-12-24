@@ -668,6 +668,7 @@ fn validate_json_value_has_no_container_refs(value: &LoroValue) -> LoroResult<()
 }
 
 fn validate_json_created_container_id(id: &ContainerID, expected_id: ID) -> LoroResult<()> {
+    super::validate_container_type(id.container_type())?;
     let ContainerID::Normal { peer, counter, .. } = id else {
         return Err(LoroError::DecodeError(
             "invalid json container id: created child containers must be normal".into(),
@@ -761,6 +762,7 @@ fn decode_op(
     } = op;
     let container = peers.map_container_id(container)?;
     validate_json_container_id_counter(&container, "op container")?;
+    super::validate_container_type(container.container_type())?;
     let idx = arena.register_container(&container);
     let content = match container.container_type() {
         ContainerType::Text => match content {

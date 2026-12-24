@@ -21,6 +21,8 @@ pub(crate) struct EncodedContainer {
 
 impl EncodedContainer {
     pub fn as_container_id(&self, arenas: &dyn ValueDecodedArenasTrait) -> LoroResult<ContainerID> {
+        let container_type = ContainerType::try_from_u8(self.kind)?;
+        super::validate_container_type(container_type)?;
         if self.is_root {
             let name = arenas
                 .keys()
@@ -34,14 +36,12 @@ impl EncodedContainer {
                 ));
             }
             Ok(ContainerID::Root {
-                container_type: ContainerType::try_from_u8(self.kind)
-                    .unwrap_or(ContainerType::Unknown(self.kind)),
+                container_type,
                 name,
             })
         } else {
             Ok(ContainerID::Normal {
-                container_type: ContainerType::try_from_u8(self.kind)
-                    .unwrap_or(ContainerType::Unknown(self.kind)),
+                container_type,
                 peer: *(arenas
                     .peers()
                     .get(self.peer_idx)

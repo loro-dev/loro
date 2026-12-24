@@ -257,7 +257,7 @@ impl InnerStore {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
         let page = pages.get(page_idx)?.as_ref()?;
         let entry = page.slots.get(offset)?.as_ref()?;
-        debug_assert_eq!(entry.kind(), idx.get_type());
+        debug_assert!(idx.matches_type(entry.kind()));
         Some(entry)
     }
 
@@ -270,7 +270,7 @@ impl InnerStore {
         let page = pages.get_mut(page_idx)?.as_mut()?;
         page.cached_state_bytes.set(None);
         let entry = page.slots.get_mut(offset)?.as_mut()?;
-        debug_assert_eq!(entry.kind(), idx.get_type());
+        debug_assert!(idx.matches_type(entry.kind()));
         Some(entry)
     }
 
@@ -282,7 +282,7 @@ impl InnerStore {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
         let page = self.pages.get_mut(page_idx)?.as_mut()?;
         let entry = page.slots.get_mut(offset)?.as_mut()?;
-        debug_assert_eq!(entry.kind(), idx.get_type());
+        debug_assert!(idx.matches_type(entry.kind()));
         Some(entry)
     }
 
@@ -294,7 +294,7 @@ impl InnerStore {
             .and_then(|page| page.as_ref())
             .and_then(|page| page.slots.get(offset))
             .and_then(|entry| entry.as_ref())
-            .is_some_and(|entry| entry.kind() == idx.get_type())
+            .is_some_and(|entry| idx.matches_type(entry.kind()))
     }
 
     #[inline]
@@ -508,7 +508,7 @@ impl InnerStore {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
         let page = self.pages.get_mut(page_idx)?.as_mut()?;
         let entry = page.slots.get_mut(offset)?.as_mut()?;
-        debug_assert_eq!(entry.kind(), idx.get_type());
+        debug_assert!(idx.matches_type(entry.kind()));
         entry.set_last_access_epoch(epoch);
         let was_fully = entry.is_fully_materialized_state();
         let dropped = entry.decode_state(idx, ctx).unwrap();
@@ -675,7 +675,7 @@ impl InnerStore {
         let ctx = Self::make_ctx(&self.config, &self.peer);
         if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
             if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
-                debug_assert_eq!(entry.kind(), idx.get_type());
+                debug_assert!(idx.matches_type(entry.kind()));
                 let was_materialized = entry.is_materialized_state();
                 let was_fully_materialized = entry.is_fully_materialized_state();
                 let ans = f(entry, ctx);
@@ -954,7 +954,7 @@ impl InnerStore {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
         if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
             if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
-                debug_assert_eq!(entry.kind(), idx.get_type());
+                debug_assert!(idx.matches_type(entry.kind()));
                 let was_fully = entry.is_fully_materialized_state();
                 let res = on_resident(entry, ctx);
                 if !was_fully && entry.is_materialized_state() {
@@ -1021,7 +1021,7 @@ impl InnerStore {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
         if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
             if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
-                debug_assert_eq!(entry.kind(), idx.get_type());
+                debug_assert!(idx.matches_type(entry.kind()));
                 let was_fully = entry.is_fully_materialized_state();
                 let res = entry.try_get_shallow_value_bounded(idx, ctx, max_children, max_bytes);
                 if !was_fully && entry.is_materialized_state() {

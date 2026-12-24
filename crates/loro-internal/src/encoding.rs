@@ -25,8 +25,22 @@ use crate::LoroDoc;
 use crate::{arena::SharedArena, change::Change};
 use crate::{oplog::OpLog, LoroError, VersionVector};
 use bytes::Bytes;
-use loro_common::{IdSpan, InternalString, LoroEncodeError, LoroResult, ID};
+use loro_common::{ContainerType, IdSpan, InternalString, LoroEncodeError, LoroResult, ID};
 use std::borrow::Cow;
+
+/// Update columns have a full byte for the kind, but snapshot keys reserve
+/// bit 7 for root IDs. Reject unrepresentable kinds before registering IDs.
+/// Typed JSON can also supply Unknown(k) for an already known type code.
+fn validate_container_type(kind: ContainerType) -> LoroResult<()> {
+    if let ContainerType::Unknown(raw) = kind {
+        if raw >= 128 || ContainerType::try_from_u8(raw)? != kind {
+            return Err(LoroError::DecodeError(
+                format!("Container type {kind} cannot be preserved in a snapshot").into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The mode of the export.
 ///

@@ -196,6 +196,24 @@ describe("applyDiff with unknown container types", () => {
     }
   });
 
+  it("preserves wide unknown types in snapshots and rejects a reserved type on import", () => {
+    const src = makeDoc(1);
+    src.getMap("map").setContainer("k", new LoroCounter()).increment(2);
+    src.commit();
+    const doc = makeDoc(2);
+    const before = state(doc);
+    expect(() => doc.importJsonUpdates(rewriteCountersAsUnknown(src, 128)))
+      .toThrowError(/cannot be preserved in a snapshot/);
+    expect(state(doc)).toStrictEqual(before);
+    doc.importJsonUpdates(rewriteCountersAsUnknown(src, 127));
+    const copy = roundTripSnapshot(doc);
+    expect(copy.toJSON()).toStrictEqual({ map: { k: null } });
+    expect(JSON.stringify(copy.exportJsonUpdates())).toContain("Unknown(127)");
+    copy.free();
+    doc.free();
+    src.free();
+  });
+
   it("rejects recreating a deleted list holding an unknown container atomically", () => {
     const doc = listHoldingUnknown();
     const v0 = doc.frontiers();
