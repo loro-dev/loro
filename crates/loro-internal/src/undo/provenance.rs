@@ -340,14 +340,43 @@ struct PinnedStyleRun {
     stride: Lamport,
 }
 
+/// Three adjacent writers plus a separate pin set for one of them fit
+/// in four lists. This bounds a miss to four binary searches. Displaced
+/// candidates keep their ordinary links and all existing runs stay valid.
+const MAX_PINNED_LISTS: usize = 4;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PinnedStyleList {
+    runs: Vec<PinnedStyleRun>,
+    /// Newer than every run in this list. The link stays in restored_from.
+    pending: Option<IdLp>,
+}
+
+impl PinnedStyleList {
+    fn last(&self) -> Lamport {
+        self.pending.map_or_else(
+            || self.runs.last().map_or(0, |run| run.last),
+            |id| id.lamport,
+        )
+    }
+
+    fn find(&self, op: IdLp) -> Option<IdLp> {
+        let i = self.runs.partition_point(|r| r.last < op.lamport);
+        let run = self.runs.get(i)?;
+        (op.peer == run.first.peer
+            && op.lamport > run.first.lamport
+            && (op.lamport - run.first.lamport).is_multiple_of(run.stride))
+        .then_some(run.first)
+    }
+}
+
 /// Core restore provenance table shared by values and positions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProvenanceCore {
     restored_from: FxHashMap<IdLp, RestoreLink>,
-    /// Sorted, disjoint, append-only until the representative's pins expire.
-    pinned_styles: Vec<PinnedStyleRun>,
-    /// Reconsider the last unpaired id with the next batch. Older links
-    /// that expire out of order keep their ordinary hash entries.
+    /// Within each list, runs are disjoint and sorted.
+    pinned_styles: Vec<PinnedStyleList>,
+    /// Older links that expire out of order keep ordinary hash entries.
     last_candidate: Lamport,
     /// Latest non-superseded restore op per single-winner target.
     latest_single: FxHashMap<SingleTargetKey, IdLp>,
@@ -382,7 +411,13 @@ impl ProvenanceCore {
         links
             + pinned
             + singles
-            + self.pinned_styles.capacity() * std::mem::size_of::<PinnedStyleRun>()
+            + self.pinned_styles.capacity() * std::mem::size_of::<PinnedStyleList>()
+            + self
+                .pinned_styles
+                .iter()
+                .map(|list| list.runs.capacity())
+                .sum::<usize>()
+                * std::mem::size_of::<PinnedStyleRun>()
     }
 
     #[cfg(test)]
@@ -499,12 +534,10 @@ impl ProvenanceCore {
     }
 
     fn pinned_style(&self, op: IdLp) -> Option<&RestoreLink> {
-        let i = self.pinned_styles.partition_point(|r| r.last < op.lamport);
-        let run = self.pinned_styles.get(i)?;
-        (op.peer == run.first.peer
-            && op.lamport > run.first.lamport
-            && (op.lamport - run.first.lamport).is_multiple_of(run.stride))
-        .then(|| &self.restored_from[&run.first])
+        self.pinned_styles
+            .iter()
+            .find_map(|list| list.find(op))
+            .map(|first| &self.restored_from[&first])
     }
 
     /// Once a restore's own lifetime has ended, only older steps can need
@@ -526,47 +559,71 @@ impl ProvenanceCore {
             pins.iter().filter(|&&pin| overlaps_any(live, pin))
         }
 
-        let count = self.pinned_styles.len();
-        self.pinned_styles
-            .retain(|run| self.restored_from.contains_key(&run.first));
-        if self.pinned_styles.len() < count
-            && self.pinned_styles.len() * 2 < self.pinned_styles.capacity()
-        {
-            self.pinned_styles.shrink_to_fit();
+        self.pinned_styles.retain_mut(|list| {
+            if list
+                .pending
+                .is_some_and(|id| !self.restored_from.contains_key(&id))
+            {
+                list.pending = None;
+            }
+            let old_len = list.runs.len();
+            list.runs
+                .retain(|run| self.restored_from.contains_key(&run.first));
+            if list.runs.len() < old_len && list.runs.len() * 2 < list.runs.capacity() {
+                list.runs.shrink_to_fit();
+            }
+            list.pending.is_some() || !list.runs.is_empty()
+        });
+        if self.pinned_styles.is_empty() {
+            self.pinned_styles = Vec::new();
         }
 
         ready.sort_unstable();
         let Some(last) = ready.last() else { return 0 };
         self.last_candidate = last.lamport;
-        let mut head = self.pinned_styles.last().map(|run| run.first);
         let mut removed = 0;
         for &id in ready.iter() {
-            debug_assert!(self
-                .pinned_styles
-                .last()
-                .is_none_or(|r| r.last < id.lamport));
-            let Some(first) = head else {
-                head = Some(id);
-                continue;
+            let compatible = |first: IdLp| {
+                let a = &self.restored_from[&first];
+                let b = &self.restored_from[&id];
+                first.peer == id.peer && a.source == b.source && pins(a, live).eq(pins(b, live))
             };
-            let a = &self.restored_from[&first];
-            let b = &self.restored_from[&id];
-            if first.peer != id.peer || a.source != b.source || !pins(a, live).eq(pins(b, live)) {
-                head = Some(id);
-                continue;
-            }
-            if let Some(run) = self.pinned_styles.last_mut().filter(|r| r.first == first) {
-                if id.lamport - run.last != run.stride {
-                    head = Some(id);
-                    continue;
-                }
+            // Each candidate is newer than all ids previously considered.
+            // Prefer extending an exact run over starting a second one.
+            let extend = self
+                .pinned_styles
+                .iter_mut()
+                .filter(|list| list.pending.is_none())
+                .filter_map(|list| list.runs.last_mut())
+                .find(|run| id.lamport - run.last == run.stride && compatible(run.first));
+            if let Some(run) = extend {
                 run.last = id.lamport;
-            } else {
-                self.pinned_styles.push(PinnedStyleRun {
+            } else if let Some(list) = self
+                .pinned_styles
+                .iter_mut()
+                .find(|list| list.pending.is_some_and(compatible))
+            {
+                let first = list.pending.take().unwrap();
+                list.runs.push(PinnedStyleRun {
                     first,
                     last: id.lamport,
                     stride: id.lamport - first.lamport,
                 });
+            } else {
+                // A displaced unpaired id stays an ordinary hash entry.
+                if self.pinned_styles.len() < MAX_PINNED_LISTS {
+                    self.pinned_styles.push(PinnedStyleList {
+                        pending: Some(id),
+                        runs: Vec::new(),
+                    });
+                } else {
+                    self.pinned_styles
+                        .iter_mut()
+                        .min_by_key(|list| list.last())
+                        .unwrap()
+                        .pending = Some(id);
+                }
+                continue;
             }
             self.restored_from.remove(&id);
             removed += 1;
@@ -648,7 +705,7 @@ impl ProvenanceCore {
                 if kept {
                     // Preserve live chain hops and all writes that any
                     // current or future step could still contain.
-                    if !in_window && id.lamport >= self.last_candidate {
+                    if !in_window && id.lamport > self.last_candidate {
                         ready.push(id);
                     }
                     return true;
@@ -795,8 +852,8 @@ impl ProvenanceCore {
     /// - `false` if it ends at another peer's op, also when this peer's undo
     ///   or redo wrote that value back.
     ///
-    /// One hash probe per restore, then a binary search of covered style
-    /// runs (if any) on a miss. A run always points to a terminal op.
+    /// One hash probe per restore, then at most `MAX_PINNED_LISTS` binary
+    /// searches of covered styles on a miss. A run always points to a terminal op.
     pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
         self.effective_op(step, winner).peer == step.peer
     }
@@ -1258,7 +1315,14 @@ mod tests {
 
         // 15 remains live inside the first run, then expires out of order.
         assert!(p.prune(&[x, y, span(15, 16)]));
-        assert_eq!(p.pinned_styles.len(), 5);
+        // The sixth run joins the interleaved 55 and 63, but never 59.
+        assert_eq!(
+            p.pinned_styles
+                .iter()
+                .map(|list| list.runs.len())
+                .sum::<usize>(),
+            6
+        );
         p.prune(&[x, y]);
         for lp in 0..65 {
             let id = local(lp);
@@ -1286,6 +1350,85 @@ mod tests {
         assert!(p.prune(&[span(65, 68)]));
         assert_eq!(p.pinned_styles.capacity(), 0);
         assert_eq!(p.restored_from.len(), 2);
+    }
+
+    #[test]
+    fn interleaved_covered_styles_keep_only_their_own_sources_and_pins() {
+        let mut p = ProvenanceCore::default();
+        let local = |lp| IdLp::new(1, lp);
+        let (x, y) = (span(0, 1), span(2, 3));
+        let origins = [
+            (IdLp::new(2, 2), x),
+            (IdLp::new(2, 3), y),
+            (IdLp::new(3, 2), x),
+            (IdLp::new(3, 2), y),
+        ];
+        let mut expected = FxHashMap::default();
+        for i in 0..256 {
+            for (j, (source, pin)) in origins.iter().copied().enumerate() {
+                let lp = 8 + i * 12 + j as Lamport * 2;
+                let counter = lp as Counter;
+                p.record_restore_inner(
+                    local(lp),
+                    span(counter, counter + 1),
+                    None,
+                    Some(source),
+                    true,
+                );
+                p.mark_superseded(local(lp), counter + 1, Some(Arc::from([pin])));
+                p.prune(&[x, y]);
+                expected.insert(local(lp), (source, pin));
+            }
+        }
+        assert_eq!(p.restored_from.len(), origins.len());
+        assert_eq!(p.pinned_styles.len(), origins.len());
+        assert!(p.pinned_styles.iter().all(|list| list.runs.len() == 1));
+        for live in [&[x, y][..], &[y][..], &[][..]] {
+            p.prune(live);
+            for lp in 0..3080 {
+                let id = local(lp);
+                let found = p.restored_from.get(&id).or_else(|| p.pinned_style(id));
+                let want = expected.get(&id).filter(|(_, pin)| live.contains(pin));
+                assert_eq!(
+                    found.map(|l| l.source),
+                    want.map(|(s, _)| *s),
+                    "op {id:?} with {live:?}"
+                );
+                assert!(p.pinned_style(IdLp::new(2, lp)).is_none());
+            }
+        }
+        assert_eq!(p.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn evicting_an_unpaired_candidate_keeps_its_link() {
+        let mut p = ProvenanceCore::default();
+        let local = |lp| IdLp::new(1, lp);
+        let pin = span(0, 1);
+        // Every source comes back just after it loses its candidate slot.
+        let count = MAX_PINNED_LISTS as Lamport + 1;
+        for i in 0..2 * count {
+            let lp = 8 + i * 2;
+            let counter = lp as Counter;
+            let source = IdLp::new(2, i % count);
+            p.record_restore_inner(
+                local(lp),
+                span(counter, counter + 1),
+                None,
+                Some(source),
+                true,
+            );
+            p.mark_superseded(local(lp), counter + 1, Some(Arc::from([pin])));
+            p.prune(&[pin]);
+        }
+        assert_eq!(p.pinned_styles.len(), MAX_PINNED_LISTS);
+        for i in 0..2 * count {
+            let id = local(8 + i * 2);
+            assert_eq!(p.restored_from[&id].source, IdLp::new(2, i % count));
+            assert!(p.pinned_style(id).is_none());
+        }
+        p.prune(&[]);
+        assert_eq!(p.estimated_bytes(), 0);
     }
 
     #[test]

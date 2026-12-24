@@ -301,9 +301,18 @@ spacing between writes by one peer. Only ids actually added to the run match.
 Gaps of a different size start a new run. Unpaired and out-of-order writes keep
 ordinary links. The first link owns the pins and expires with the run. A new
 restore referencing a compacted op copies its source directly so it survives
-the old pins' eviction. Run capacity counts toward `max_undo_bytes`. Interleaved
-sources or changing gaps can still cost space proportional to the number of
-pinned restores.
+the old pins' eviction.
+
+When several writers alternate on adjacent characters, their repeated writes
+can form interleaved runs. `ProvenanceCore` stores up to four lists, each
+sorted and disjoint internally. Four accommodates three writers and a second
+pin set for one of them while bounding a lookup after a hash miss to four
+binary searches. Each list can remember one unpaired id. If all lists are
+busy, the least recently extended list forgets that pairing candidate.
+Its hash entry and all existing runs remain intact. Replacement only affects
+compression. Out-of-order ids, changing gaps, or more than four interleaved
+sources can still require space proportional to the number of pinned restores.
+Both list and run capacity count toward `max_undo_bytes`.
 
 **Tree positions.** A tree diff item says where a node goes, not which op put
 it there before. So the op that placed a node is noted when the inverse is
