@@ -678,12 +678,13 @@ fn restore_reinserted_styles(
         let Some(original) = history.originals.get(&m.key) else {
             continue;
         };
-        if m.restored.is_some_and(|id| !rule.owns_value(id)) {
-            continue;
-        }
+        let restores_other_peer = m.restored.is_some_and(|id| !rule.owns_value(id));
         // Without positional changes, an original decision covering the
         // whole mark also covers every copy in it. Avoid a per-chunk walk.
         if history.retained.is_empty() {
+            if restores_other_peer {
+                continue;
+            }
             let first = original.partition_point(|s| s.restore.end <= m.start);
             if original.get(first).is_some_and(|s| {
                 s.restore.start <= m.start
@@ -693,11 +694,21 @@ fn restore_reinserted_styles(
                 continue;
             }
         }
-        for (r, old, _, _) in history.copies(text, span, m.start..m.end) {
+        for (r, old, _, local) in history.copies(text, span, m.start..m.end) {
+            // A copy can inherit this step's color without a fresh mark.
+            // Preserve a later remote winner even when the inverse would
+            // restore a different collaborator's earlier color.
+            let keep_remote = matches!(
+                local.and_then(|attr| attr.0.get(m.key.as_str())),
+                Some(LoroValue::Bool(false))
+            );
             let mut sources = originals_in(original, r.clone(), old).peekable();
-            if sources.peek().is_some_and(|(_, s)| {
-                s.start == r.start && s.end == r.end && s.restored == m.restored
-            }) {
+            if !keep_remote
+                && (restores_other_peer
+                    || sources.peek().is_some_and(|(_, s)| {
+                        s.start == r.start && s.end == r.end && s.restored == m.restored
+                    }))
+            {
                 continue;
             }
             if m.start < r.start {
@@ -706,7 +717,9 @@ fn restore_reinserted_styles(
                     ..m.clone()
                 });
             }
-            extra.extend(sources.map(|(_, m)| m));
+            if !keep_remote {
+                extra.extend(sources.map(|(_, m)| m));
+            }
             m.start = r.end;
         }
     }

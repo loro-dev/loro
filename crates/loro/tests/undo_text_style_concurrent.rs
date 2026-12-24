@@ -908,22 +908,36 @@ fn undo_after_an_excluded_unmark_and_reinsertion_keeps_a_remote_overwrite() {
 /// already holds the next letter when the manager catches up.
 #[test]
 fn skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up() {
-    for (delayed, color) in [
-        (false, "blue"),
-        (true, "blue"),
-        (false, "red"),
-        (true, "red"),
+    // When only b was blue, its replacement can fall inside A's red
+    // mark. The original green may belong to a third collaborator.
+    for (delayed, color, skipped, other) in [
+        (false, "blue", 0..3, false),
+        (true, "blue", 0..3, false),
+        (false, "red", 0..3, false),
+        (true, "red", 0..3, false),
+        (false, "red", 1..2, false),
+        (true, "red", 1..2, true),
+        (false, "red", 0..1, true),
     ] {
         let (a, b) = (pq_doc(1), pq_doc(2));
         let text = a.get_text("text");
         text.insert(0, "abc").unwrap();
-        text.mark(0..3, "p", "green").unwrap();
         a.commit();
+        if other {
+            let c = pq_doc(3);
+            send(&a, &c);
+            c.get_text("text").mark(0..3, "p", "green").unwrap();
+            c.commit();
+            send(&c, &a);
+        } else {
+            text.mark(0..3, "p", "green").unwrap();
+            a.commit();
+        }
         let mut undo = undo_mgr(&a);
         text.mark(0..3, "p", "red").unwrap();
         a.commit();
         undo.pause();
-        text.mark(0..3, "p", "blue").unwrap();
+        text.mark(skipped, "p", "blue").unwrap();
         a.commit();
         undo.resume();
         send(&a, &b);

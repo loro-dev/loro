@@ -132,9 +132,8 @@ insertions, including typing while the manager was paused, are excluded.
 
 If a later edit marks a retained range, `keep_later_marks` identifies the
 parts where the step did not touch that key. `rebase` drops the inverse
-writes there. For example,
-undoing `q` on `ab` must leave a later skipped blue `p` alone. If the
-same group also changed `p` on `b`, only `b` gets its earlier color back.
+writes there. For example, undoing `q` on `ab` must leave a later skipped
+blue `p` alone. If the same group also changed `p` on `b`, only `b` gets its earlier color back.
 Check coverage at the end of the step, then filter at the rebased offsets.
 With no copies to inspect, discard these decisions before the chunk walk.
 
@@ -170,9 +169,13 @@ collaborator's winner clears the local flag even if their edit has the
 same color. A local winner on an unrelated key leaves the flag alone.
 For example, if B changes A's skipped blue to yellow and back to blue in
 a single update, a later undo must still leave B's blue on that character.
-B may also have written the same red as A's original step. An observed
-remote winner protects that color on the copy. A key recorded before
-tracking began or without a known writer stays undecided.
+B may also have written the same red as A's original step. If A only
+skipped a blue mark on the middle letter, its replacement can land inside
+A's original red anchors. No fresh mark is needed on that copy. Preserve
+B's observed win by excluding the copy from both the planned marks and
+the positional inverse, even if the step would otherwise restore a third
+peer's earlier green. A key recorded before tracking began or without a
+known writer stays undecided.
 
 An import from a subscriber can wait in the observer queue while a
 later edit changes the document. If a row needs the style writers and the
