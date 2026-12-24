@@ -1,4 +1,4 @@
-use loro::{ExportMode, LoroDoc, LoroError, LoroMap, VersionVector};
+use loro::{ContainerTrait, ExportMode, LoroDoc, LoroError, LoroMap, VersionVector};
 
 fn rewrite_loro_checksum(bytes: &mut [u8]) {
     let sum = xxhash_rust::xxh32::xxh32(&bytes[20..], u32::from_le_bytes(*b"LORO"));
@@ -153,7 +153,31 @@ fn pending_and_batch_cross_update_cycle_does_not_poison_arena() {
         "expected DecodeError, got {err:?}"
     );
     doc.import(&b3).unwrap();
-    let _ = doc.export(ExportMode::Snapshot).unwrap();
+
+    // x has now applied. Reopen without reading any paths first, so rejecting
+    // y requires tracing x's parent link through the lazy history.
+    let kept = doc
+        .get_map("m")
+        .insert_container("kept", LoroMap::new())
+        .unwrap();
+    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+    let vv = doc.oplog_vv();
+    let path = doc.get_path_to_container(&kept.id()).unwrap();
+    for reopened in [LoroDoc::from_snapshot(&snapshot).unwrap(), doc.fork()] {
+        let err = reopened.import(&y).unwrap_err();
+        assert!(matches!(err, LoroError::DecodeError(ref msg) if msg.contains("cycle")));
+        assert_eq!(reopened.oplog_vv(), vv);
+        assert_eq!(reopened.get_deep_value(), doc.get_deep_value());
+        assert_eq!(reopened.get_path_to_container(&kept.id()).unwrap(), path);
+
+        reopened.get_map(kept.id()).insert("edited", true).unwrap();
+        let update = reopened.export(ExportMode::updates(&vv)).unwrap();
+        let replica = LoroDoc::from_snapshot(&snapshot).unwrap();
+        replica.import(&update).unwrap();
+        assert_ne!(replica.get_deep_value(), doc.get_deep_value());
+        assert_eq!(replica.oplog_vv(), reopened.oplog_vv());
+        assert_eq!(replica.get_deep_value(), reopened.get_deep_value());
+    }
 
     // Batch order: import_batch([x, y, b3]) must reject y without poisoning.
     let batch_doc = LoroDoc::new();
