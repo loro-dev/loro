@@ -74,6 +74,8 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct Ownership<'a> {
     pub(crate) step: StepOps,
+    /// The edits used to rebase the step, including untracked insertions.
+    pub(super) later: Option<&'a DiffBatch>,
     values: &'a ProvenanceCore,
     positions: &'a ProvenanceCore,
     relinquished: &'a FxHashMap<IdLp, (Lamport, loro_common::Counter)>,
@@ -83,10 +85,15 @@ impl<'a> Ownership<'a> {
     pub(crate) fn new(step: StepOps, provenance: &'a ProvenancePair) -> Self {
         Self {
             step,
+            later: None,
             values: &provenance.values,
             positions: &provenance.positions,
             relinquished: &provenance.relinquished,
         }
+    }
+
+    pub(crate) fn with_later(self, later: Option<&'a DiffBatch>) -> Self {
+        Self { later, ..self }
     }
 
     /// Whether the step may revert `winner`, the op in effect on a value: a
@@ -96,13 +103,28 @@ impl<'a> Ownership<'a> {
     }
 
     /// The step's mark, possibly restored by a subsequent undo or redo.
-    pub(crate) fn effective_style_op(&self, winner: IdLp) -> StyleStepMatch {
+    pub(crate) fn effective_style_op(
+        &self,
+        winner: IdLp,
+        has_later_inserts: bool,
+    ) -> StyleStepMatch {
         if !self.step.is_before(winner) {
-            return self.step.contains(winner).into();
+            // A redo can itself have written the restored mark.
+            let direct = self.step.contains(winner);
+            if direct && self.values.has_live_restore(winner) {
+                return StyleStepMatch::Restored {
+                    original: winner,
+                    has_later_inserts,
+                };
+            }
+            return direct.into();
         }
         let source = self.values.effective_op(&self.step, winner);
         if self.step.contains(source) {
-            StyleStepMatch::Restored(source)
+            StyleStepMatch::Restored {
+                original: source,
+                has_later_inserts,
+            }
         } else if let Some(&(first, _)) = self.relinquished.get(&source) {
             StyleStepMatch::Relinquished(first)
         } else {

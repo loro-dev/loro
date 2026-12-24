@@ -1999,7 +1999,7 @@ impl LoroDoc {
             let decided = crate::undo::ownership::decide(
                 self,
                 &crate::undo::ownership::Step {
-                    rule,
+                    rule: rule.with_later(post_transform_base),
                     span: id_span,
                     deps: &spans[0].1,
                     has_style_ops: !recorded_used,

@@ -89,9 +89,21 @@ different remote values. A local edit of a different value still stops this
 lookup. When A undoes the original red, `Decider::decide` considers all
 remaining candidates again, so B's yellow or clear can win.
 
-One limitation remains for three writers. If B already owned the same red
-and C's different value arrives late, undoing an earlier A step leaves B's
-range untouched. The physical red can still hide C's value there.
+If B already owned the same red, undoing an earlier A step leaves B's
+range untouched. The physical red can still hide a late concurrent change
+or clear, even one sent by B.
+
+**Characters restored by undo.** Undoing a deletion gives the character a
+new id. It can now lie inside a restored mark that never covered the old
+character. For example, A extends red from `a` to `ab`, deletes `b` and
+turns `a` green. Undoing green and the deletion puts the new `b` under
+the restored red. Undoing the extension must clear just `b`.
+`Decider::defer_copies` leaves newer local characters under a restored
+mark to the positional inverse, including when redo wrote the mark.
+If later edits outside the undo history inserted text, only defer the
+ranges touched by the rebased inverse. A character inserted during a
+pause can inherit the restored red and must lose it with the original
+mark.
 
 The range search and the winner check use the same `StyleStepMatch`. Direct
 membership queries need only a boolean. See [undo-log.md](undo-log.md),

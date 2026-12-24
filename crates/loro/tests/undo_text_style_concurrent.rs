@@ -533,6 +533,85 @@ fn undo_equal_extension_restores_a_late_concurrent_style() {
     }
 }
 
+/// Undoing green restores a mark on "a". Undoing the deletion then
+/// inserts a new "b" inside that restored mark's anchors.
+#[test]
+fn undo_restored_style_keeps_the_reinserted_suffix_as_a_separate_step() {
+    for (expand, initial, paint) in [
+        (ExpandType::After, 0..1, false),
+        (ExpandType::Both, 0..1, false),
+        (ExpandType::None, 0..2, false),
+        (ExpandType::Before, 0..2, true),
+        (ExpandType::After, 1..2, false),
+    ] {
+        let doc = styled_doc(1, "color", expand);
+        let text = doc.get_text("text");
+        text.insert(0, "ab").unwrap();
+        doc.commit();
+        let mut undo = undo_mgr(&doc);
+        let mut states = vec![delta(&doc)];
+        let clear = initial == (0..2);
+        text.mark(initial, "color", "red").unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+        if clear {
+            text.unmark(0..2, "color").unwrap();
+        } else {
+            text.mark(0..2, "color", "red").unwrap();
+        }
+        doc.commit();
+        states.push(delta(&doc));
+        if paint {
+            text.mark(0..2, "color", "orange").unwrap();
+            doc.commit();
+            states.push(delta(&doc));
+        }
+        text.delete(1, 1).unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+        text.mark(0..1, "color", "green").unwrap();
+        doc.commit();
+        states.push(delta(&doc));
+
+        for _ in 0..2 {
+            for expected in states.iter().rev().skip(1) {
+                assert!(undo.undo().unwrap());
+                assert_eq!(delta(&doc), *expected);
+            }
+            for expected in states.iter().skip(1) {
+                assert!(undo.redo().unwrap());
+                assert_eq!(delta(&doc), *expected);
+            }
+        }
+    }
+}
+
+/// A local character typed while paused can inherit the restored mark.
+/// Its color still belongs to that mark when the original step is undone.
+#[test]
+fn undo_restored_style_also_clears_a_paused_insertion() {
+    let doc = styled_doc(1, "color", ExpandType::After);
+    let text = doc.get_text("text");
+    text.insert(0, "ab").unwrap();
+    doc.commit();
+    let mut undo = undo_mgr(&doc);
+    for color in ["red", "green"] {
+        text.mark(0..2, "color", color).unwrap();
+        doc.commit();
+    }
+    assert!(undo.undo().unwrap());
+    undo.pause();
+    text.insert(1, "x").unwrap();
+    doc.commit();
+    undo.resume();
+    let red = json!([{ "insert": "axb", "attributes": { "color": "red" } }]);
+    assert_eq!(delta(&doc), red);
+    assert!(undo.undo().unwrap());
+    assert_eq!(delta(&doc), json!([{ "insert": "axb" }]));
+    assert!(undo.redo().unwrap());
+    assert_eq!(delta(&doc), red);
+}
+
 /// One mark covers all of "abc". Under the equal red on "bc", the
 /// earlier red belongs to A on "b" and to B on "c".
 #[test]

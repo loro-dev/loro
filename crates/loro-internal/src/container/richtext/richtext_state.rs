@@ -89,7 +89,11 @@ pub(crate) struct StyleMark {
 pub(crate) enum StyleStepMatch {
     Outside,
     Direct,
-    Restored(IdLp),
+    Restored {
+        original: IdLp,
+        /// The same text contains insertions outside this manager's history.
+        has_later_inserts: bool,
+    },
     /// First lamport of an already reverted step. Its mark is physically
     /// present because a predecessor had the same value.
     Relinquished(Lamport),
@@ -97,7 +101,7 @@ pub(crate) enum StyleStepMatch {
 
 impl StyleStepMatch {
     fn writes(self) -> bool {
-        matches!(self, Self::Direct | Self::Restored(_))
+        matches!(self, Self::Direct | Self::Restored { .. })
     }
 }
 
@@ -124,6 +128,9 @@ where
 {
     type Match = T;
 }
+
+/// A change of source at an entity boundary for one key in `choices`.
+type StyleBoundary = (usize, usize, Option<Arc<StyleOp>>);
 
 struct StyleChoice<'a> {
     key: &'a StyleKey,
@@ -158,7 +165,7 @@ impl<'a> Decider<'a> {
         }
     }
 
-    fn range(&mut self, range: Range<usize>, styles: &Styles, check_others: bool) {
+    fn range(&mut self, range: Range<usize>, styles: &Styles, diff: &[Range<usize>]) {
         if styles.is_empty() || range.is_empty() {
             return;
         }
@@ -215,8 +222,15 @@ impl<'a> Decider<'a> {
                 source,
             });
         }
+        let first = diff.partition_point(|d| d.end <= range.start);
+        let diff = &diff[first..];
+        let check_others = diff.first().is_some_and(|d| d.start < range.end);
+        if check_others {
+            self.defer_copies(&range, diff, &choices, &mut changes);
+        }
         let mut start = range.start;
-        changes.sort_unstable_by_key(|(start, _, _)| *start);
+        // Adjacent copied runs can end and begin at the same entity.
+        changes.sort_unstable_by_key(|(start, _, prior)| (*start, prior.is_none()));
         for (end, i, prior) in changes {
             if start < end {
                 self.decide(start..end, &choices, check_others);
@@ -227,12 +241,71 @@ impl<'a> Decider<'a> {
                 prior
                     .as_ref()
                     .map_or(StyleStepMatch::Outside, |op| match (self.in_step)(op) {
-                        StyleStepMatch::Direct => StyleStepMatch::Restored(op.idlp()),
+                        StyleStepMatch::Direct => StyleStepMatch::Restored {
+                            original: op.idlp(),
+                            has_later_inserts: false,
+                        },
                         source => source,
                     });
             choice.preceding = prior;
         }
         self.decide(start..range.end, &choices, check_others);
+    }
+
+    /// A restored mark can expand over text reinserted by undo. Its
+    /// anchors say nothing about the old character's color. Leave that
+    /// character to the positional inverse and resume the mark after it.
+    fn defer_copies(
+        &self,
+        range: &Range<usize>,
+        diff: &[Range<usize>],
+        choices: &[StyleChoice],
+        changes: &mut Vec<StyleBoundary>,
+    ) {
+        let Some(has_later_inserts) = choices.iter().find_map(|c| match c.source {
+            StyleStepMatch::Restored {
+                has_later_inserts, ..
+            } => Some(has_later_inserts),
+            _ => None,
+        }) else {
+            return;
+        };
+        // A local insertion during pause or an excluded commit also has
+        // a newer id. The rebased inverse skips such insertions. With no
+        // intervening inserts, preserve even an unchanged part of a copy
+        // (e.g. redo extended an existing red mark to its neighbor).
+        let windows = if has_later_inserts {
+            diff
+        } else {
+            std::slice::from_ref(range)
+        };
+        for window in windows.iter().take_while(|d| d.start < range.end) {
+            let part = range.start.max(window.start)..range.end.min(window.end);
+            let (start, end) = self
+                .text
+                .query_range_cursors(part.start, part.end, PosType::Entity);
+            let mut pos = part.start;
+            for run in self
+                .text
+                .iter_range_by_cursors(Some(start.unwrap()..end.unwrap()), part)
+            {
+                let from = pos;
+                pos += run.entity_len;
+                let RichtextStateChunk::Text(chunk) = run.chunk else {
+                    continue;
+                };
+                let id = chunk.id_full().inc(run.chunk_offset as i32);
+                for (i, choice) in choices.iter().enumerate() {
+                    let StyleStepMatch::Restored { original, .. } = choice.source else {
+                        continue;
+                    };
+                    if id.peer == original.peer && id.lamport > original.lamport {
+                        changes.push((from, i, None));
+                        changes.push((pos, i, Some(choice.physical.clone())));
+                    }
+                }
+            }
+        }
     }
 
     fn decide(&mut self, range: Range<usize>, choices: &[StyleChoice], check_others: bool) {
@@ -275,7 +348,7 @@ impl<'a> Decider<'a> {
                         if op.peer != winner.peer {
                             return false;
                         }
-                        matches!(source, StyleStepMatch::Restored(id) if op.lamport > id.lamport)
+                        matches!(source, StyleStepMatch::Restored { original, .. } if op.lamport > original.lamport)
                             || (self.in_step)(op).writes()
                     },
                     &self.text.tree,
@@ -295,7 +368,7 @@ impl<'a> Decider<'a> {
                             .map_or_else(|| winner.value.is_null(), |op| op.value == winner.value);
                         self.push_mark(StyleMark {
                             relinquished: same_value.then(|| match source {
-                                StyleStepMatch::Restored(id) => id,
+                                StyleStepMatch::Restored { original, .. } => original,
                                 _ => winner.idlp(),
                             }),
                             start: sub_start,
@@ -2690,10 +2763,7 @@ impl RichtextState {
                     let r = range.start.max(done)..range.end.min(len);
                     done = r.end;
                     if !styles.is_empty() && !r.is_empty() {
-                        let check_others = diff_merged
-                            .iter()
-                            .any(|d| d.start < r.end && r.start < d.end);
-                        decide.range(r, styles, check_others);
+                        decide.range(r, styles, &diff_merged);
                     }
                 }
                 true
@@ -2704,10 +2774,7 @@ impl RichtextState {
             let mut full_decide = Decider::new(self, in_step, &may_revert);
             for (range, styles) in style_ranges.iter() {
                 let r = range.start.min(len)..range.end.min(len);
-                let check_others = diff_merged
-                    .iter()
-                    .any(|d| d.start < r.end && r.start < d.end);
-                full_decide.range(r, styles, check_others);
+                full_decide.range(r, styles, &diff_merged);
             }
             debug_assert_eq!(
                 ans,

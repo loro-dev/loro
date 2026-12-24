@@ -155,7 +155,6 @@ pub(crate) fn restyle_text_diffs(
     if texts.is_empty() {
         return writes;
     }
-    let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     for (cid, styled, has_step_ops) in texts {
         // The step's style ops may mark a text its diff does not name.
@@ -164,6 +163,13 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
+        let later = rule.later.and_then(|later| {
+            later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
+        });
+        let has_later_inserts = matches!(later, Some(Diff::Text(t)) if t.iter().any(|item| {
+            matches!(item, DeltaItem::Replace { value, .. } if !value.is_empty())
+        }));
+        let in_step = |op: &StyleOp| rule.effective_style_op(op.idlp(), has_later_inserts);
         let (recovery, overrides) = {
             let mut state = doc.state.lock();
             let recovery = state.recovery(idx);
