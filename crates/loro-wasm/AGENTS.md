@@ -174,6 +174,10 @@ upfront `importBatch` normalization invariants live in
 
 ## Lifecycle & FFI Boundary Invariants
 
+- Return JS version vectors through `VersionVector::wrap`. Update exports
+  resolve live wrappers and transparent proxies by identity before committing.
+  Keep the constructor prototype and finalizer token on the same wrapper. See
+  [WASM update exports](../../context/version-input-contract.md#wasm-update-exports).
 - **Proxy/getter FFI `catch` & read-before-lock**: Never call unchecked
   `.is_array()`, `.iter()`, or `.dyn_into::<Array>()` / `.dyn_ref::<Array>()` on
   untrusted JS values (such as revoked `Proxy` objects or throwing getters). Use

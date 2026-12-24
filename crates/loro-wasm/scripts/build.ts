@@ -289,7 +289,7 @@ async function buildTarget(target: string) {
   console.log();
 
   await postProcessWasm(targetDirPath, target);
-  await installContainerIdCache(targetDirPath, target);
+  await installWrapperPatches(targetDirPath, target);
 
   if (target === "nodejs") {
     console.log("🔨  Patching nodejs target");
@@ -343,7 +343,32 @@ async function buildTarget(target: string) {
   }
 }
 
-async function installContainerIdCache(targetDirPath: string, target: string) {
+// The constructor returns an already registered wrapper. Preserve the prototype
+// JS chose for `this`, including when a subclass calls super().
+function preserveVersionVectorPrototype(glue: string): string {
+  const call = "wasm.versionvector_new(";
+  const start = glue.indexOf(call);
+  const end = glue.indexOf("} finally", start);
+  const body = glue.slice(start, end);
+  const result = /return (takeObject\(\w+\));\s*$/;
+  if (
+    start < 0 || start !== glue.lastIndexOf(call) || end < 0 ||
+    !result.test(body) || /\n    \}/.test(body)
+  ) {
+    throw new Error("Unexpected wasm-bindgen VersionVector constructor");
+  }
+  return glue.slice(0, start) + body.replace(
+    result,
+    `const vector = $1;
+            if (new.target !== VersionVector) {
+                Object.setPrototypeOf(vector, Object.getPrototypeOf(this));
+            }
+            return vector;
+        `,
+  ) + glue.slice(end);
+}
+
+async function installWrapperPatches(targetDirPath: string, target: string) {
   const generatedBinding =
     target === "bundler" || target === "browser"
       ? "loro_wasm_bg.js"
@@ -352,7 +377,9 @@ async function installContainerIdCache(targetDirPath: string, target: string) {
   const patch = await Deno.readTextFile(
     path.resolve(__dirname, "./container_id_cache_patch.js"),
   );
-  const generated = await Deno.readTextFile(generatedBindingPath);
+  const generated = preserveVersionVectorPrototype(
+    await Deno.readTextFile(generatedBindingPath),
+  );
   await Deno.writeTextFile(generatedBindingPath, `${generated}\n${patch}`);
 }
 
