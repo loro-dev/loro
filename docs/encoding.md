@@ -1,7 +1,7 @@
 # Loro current binary encoding
 
-Verified against code 2026-07-17 at commit
-`fd5a1fdab79142302f0c0fbceb8807128ec6d9cd`.
+Verified against code 2026-12-24 at commit
+`b26d3e9b50fc493361411420520a44787c865878`.
 
 This is the normative wire-format reference for the binary formats currently
 written by Loro:
@@ -35,12 +35,9 @@ identified by the exact version in `Cargo.lock`.
 | `postcard(T)` | postcard 1.1.3 serialization of `T` |
 | `columnar(T)` | serde_columnar 0.3.14 serialization of `T`, built on postcard |
 
-The locked implementations are postcard 1.1.3, serde_columnar 0.3.14,
-lz4_flex 0.11.5, and xxhash-rust 0.8.15. See
-[`Cargo.lock`](../Cargo.lock#L1938-L1944),
-[`Cargo.lock`](../Cargo.lock#L2304-L2313),
-[`Cargo.lock`](../Cargo.lock#L2704-L2713), and
-[`Cargo.lock`](../Cargo.lock#L3738-L3742).
+The locked implementations in [`Cargo.lock`](../Cargo.lock) are
+`postcard 1.1.3`, `serde_columnar 0.3.14`, `lz4_flex 0.11.5`, and
+`xxhash-rust 0.8.15`.
 
 For source-level dependency tracing, the published crate archives record these
 VCS revisions in `.cargo_vcs_info.json`: postcard
@@ -146,8 +143,8 @@ checkout.
 Writer:
 [`fast_snapshot.rs::encode_snapshot_inner`](../crates/loro-internal/src/encoding/fast_snapshot.rs#L277-L323).
 ChangeStore writer:
-[`change_store.rs::ChangeStore::encode_all`](../crates/loro-internal/src/oplog/change_store.rs#L160-L164),
-[`flush_and_compact`](../crates/loro-internal/src/oplog/change_store.rs#L729-L766).
+[`change_store/mod.rs::ChangeStore::encode_all`](../crates/loro-internal/src/oplog/change_store/mod.rs#L665-L669),
+[`flush_dirty`, `flush_and_compact_cache`](../crates/loro-internal/src/oplog/change_store/mod.rs#L959-L1036).
 State writer:
 [`container_store.rs::ContainerStore::encode`](../crates/loro-internal/src/state/container_store.rs#L173-L175),
 [`inner_store.rs::InnerStore::encode`](../crates/loro-internal/src/state/container_store/inner_store.rs#L216-L219).
@@ -159,24 +156,46 @@ retained history: the latest version for `ShallowSnapshot`, `F` itself for
 `StateOnly`. The wire root is an actual frontier set
 `S = calc_shallow_doc_start(F, E)`, which can differ from `F`:
 
-1. `S` starts as the latest single-head *critical version* of
-   `ancestry(F) ∪ ancestry(E)`: every retained change is causally before or
-   after it, never concurrent with it. It never lies above `F`, and it is the
-   empty frontier when no such version exists, for example when the heads
-   share no history;
-2. if the selected ID is a rich-text `StyleStart`, `S` advances to the adjacent
-   `StyleEnd`, so the pair is not split by the shallow boundary; and
-3. an already-shallow document clamps `S` to its existing shallow root, because
-   history before that point is unavailable.
+1. for formal exports (`ExportMode::Snapshot`, `ShallowSnapshot`, `StateOnly`,
+   and segmented WASM snapshots), `S` starts as the latest single-head
+   *critical version* of `ancestry(F) ∪ ancestry(E)`: every retained change is
+   causally before or after it, never concurrent with it. It never lies above
+   `F`, and it is the empty frontier when no such version exists, for example
+   when the heads share no history;
+2. if a selected ID is a rich-text `StyleStart` and its adjacent `StyleEnd`
+   exists in history, `S` advances to `StyleEnd`, so the pair is not split by
+   the shallow boundary; and
+3. an already-shallow document clamps `S` to its existing shallow root when the
+   selected version does not cover that root, because history before that point
+   is unavailable. Formal exports keep `allow_multi_head_clamp = false` for
+   wire compatibility with single-head readers: clamping onto an existing
+   multi-head shallow root returns `NotImplemented`
+   (`"exporting shallow snapshot with multi-head root"`), so `Snapshot` always
+   fails on a multi-head shallow document and only `ShallowSnapshot` or
+   `StateOnly` targeting an available single-head critical version at or above
+   the multi-head root can succeed.
 
-The public export path first rejects an unreachable request. A decoder does not
-repeat this selection; it consumes the `sv`, `sf`, and root-state `fr` values
-already present in the blob.
+The public export path first rejects an unreachable request (including any
+proper subset of a trimmed multi-head root). On import (Phase 1 multi-head
+shallow snapshot support), Loro accepts valid shallow snapshots whose `sf`
+contains either a single-head, empty, or multi-head critical version: every
+root head is validated against `sv`, continuous block reachability,
+`node.cnt == id.counter`, `node.len == 1` when `sf.len() > 1`, and root-head
+dependencies strictly inside `sv`; for multi-head roots (`sf.len() > 1`),
+import also checks every retained post-root entry change header (spec L12) to
+reject non-critical tails atomically, and rejects mismatched root-state `fr` or
+missing root-state bytes. A decoder does not repeat export root selection; it
+consumes and validates the `sv`, `sf`, and root-state `fr` values already
+present in the blob.
 
 Selection:
-[`shallow_snapshot.rs::calc_shallow_doc_start`, `clamp_to_shallow_root`](../crates/loro-internal/src/encoding/shallow_snapshot.rs#L312-L383).
+[`shallow_snapshot.rs::calc_shallow_doc_start`, `clamp_to_shallow_root`](../crates/loro-internal/src/encoding/shallow_snapshot.rs#L837-L910).
 Reachability check:
-[`encoding.rs::check_target_version_reachable`](../crates/loro-internal/src/encoding.rs#L420-L427).
+[`encoding.rs::resolve_target_version`](../crates/loro-internal/src/encoding.rs#L964-L981).
+Multi-head import validation:
+[`change_store/mod.rs::ChangeStore::import_all`](../crates/loro-internal/src/oplog/change_store/mod.rs#L781-L863),
+[`loro_dag.rs::AppDag::set_version_by_fast_snapshot_import`](../crates/loro-internal/src/oplog/loro_dag.rs#L746),
+[`oplog.rs::OpLog::validate_multi_head_shallow_tail`](../crates/loro-internal/src/oplog.rs#L1610-L1665).
 
 ### 3.4 Shallow ChangeStore range
 
@@ -204,9 +223,9 @@ semantically empty VersionVector as no shallow DAG start.
 Range construction:
 [`shallow_snapshot.rs::export_shallow_snapshot_inner`](../crates/loro-internal/src/encoding/shallow_snapshot.rs#L32-L76).
 ChangeStore range writer:
-[`change_store.rs::ChangeStore::export_from`, `encode_from`](../crates/loro-internal/src/oplog/change_store.rs#L160-L252).
+[`change_store/mod.rs::ChangeStore::export_from`, `encode_from`](../crates/loro-internal/src/oplog/change_store/mod.rs#L672-L757).
 ChangeStore reader:
-[`change_store.rs::ChangeStore::import_all`](../crates/loro-internal/src/oplog/change_store.rs#L633-L725).
+[`change_store/mod.rs::ChangeStore::import_all`](../crates/loro-internal/src/oplog/change_store/mod.rs#L781-L863).
 
 ### 3.5 Shallow state root and overlay
 
@@ -452,13 +471,13 @@ The same two bytes `fr` are also used as a key in the separate shallow-root
 while root-state `fr` records the shallow root.
 
 Key declarations and invariants:
-[`change_store.rs::START_VV_KEY`, `START_FRONTIERS_KEY`, `VV_KEY`, `FRONTIERS_KEY`](../crates/loro-internal/src/oplog/change_store.rs#L134-L137),
-[`ChangeStore` encoding schema](../crates/loro-internal/src/oplog/change_store.rs#L39-L60).
+[`change_store/mod.rs::START_VV_KEY`, `START_FRONTIERS_KEY`, `VV_KEY`, `FRONTIERS_KEY`](../crates/loro-internal/src/oplog/change_store/mod.rs#L61-L64),
+[`ChangeStore` encoding schema](../crates/loro-internal/src/oplog/change_store/mod.rs#L87-L100).
 Writer:
-[`ChangeStore::encode_from`, `flush_and_compact`](../crates/loro-internal/src/oplog/change_store.rs#L235-L252),
-[`change_store.rs`](../crates/loro-internal/src/oplog/change_store.rs#L729-L766).
+[`ChangeStore::encode_from`](../crates/loro-internal/src/oplog/change_store/mod.rs#L740-L757),
+[`flush_dirty`, `flush_dirty_inner`](../crates/loro-internal/src/oplog/change_store/mod.rs#L959-L1036).
 Reader:
-[`ChangeStore::import_all`](../crates/loro-internal/src/oplog/change_store.rs#L633-L725).
+[`ChangeStore::import_all`](../crates/loro-internal/src/oplog/change_store/mod.rs#L781-L863).
 
 ### 5.1 Change block key
 
@@ -531,12 +550,12 @@ the document-envelope checksum.
 
 Writer:
 [`fast_snapshot.rs::encode_updates`, `encode_updates_in_range`](../crates/loro-internal/src/encoding/fast_snapshot.rs#L346-L360),
-[`change_store.rs::encode_blocks_in_store`](../crates/loro-internal/src/oplog/change_store.rs#L614-L625).
+[`change_store/mod.rs::ChangeStore::stream_span_blocks`](../crates/loro-internal/src/oplog/change_store/mod.rs#L1987-L1996).
 Reader and length checks:
 [`fast_snapshot.rs::decode_updates`](../crates/loro-internal/src/encoding/fast_snapshot.rs#L360-L388).
 Split heuristic:
-[`change_store.rs::MAX_BLOCK_SIZE`](../crates/loro-internal/src/oplog/change_store.rs#L35-L38),
-[`insert_change_inner`](../crates/loro-internal/src/oplog/change_store.rs#L808-L866).
+[`change_store/mod.rs::MAX_BLOCK_SIZE`](../crates/loro-internal/src/oplog/change_store/mod.rs#L55-L58),
+[`insert_change_inner`](../crates/loro-internal/src/oplog/change_store/mod.rs#L2090-L2180).
 
 The updates APIs differ only in which changes are selected:
 `Updates { from }` emits ranges after a VersionVector (clamped to an existing
@@ -554,8 +573,8 @@ order. These selection and ordering rules are API behavior around the wire
 format; they do not add fields to it.
 
 Selection:
-[`ChangeStore::export_blocks_from`](../crates/loro-internal/src/oplog/change_store.rs#L543-L577),
-[`export_blocks_in_range`](../crates/loro-internal/src/oplog/change_store.rs#L203-L233).
+[`ChangeStore::export_blocks_from`](../crates/loro-internal/src/oplog/change_store/mod.rs#L2011-L2034),
+[`export_blocks_in_range`](../crates/loro-internal/src/oplog/change_store/mod.rs#L694-L738).
 Import filtering and ordering:
 [`fast_snapshot.rs::decode_updates`](../crates/loro-internal/src/encoding/fast_snapshot.rs),
 [`OpLog::check_and_trim_known_part_of_changes`](../crates/loro-internal/src/oplog/known_history.rs)
@@ -604,7 +623,7 @@ Reader:
 [`block_encode.rs::decode_header`](../crates/loro-internal/src/oplog/change_store/block_encode.rs#L388-L413),
 [`block_encode.rs::decode_block`](../crates/loro-internal/src/oplog/change_store/block_encode.rs#L535-L705).
 Block invariants:
-[`change_store.rs::ChangeStore`](../crates/loro-internal/src/oplog/change_store.rs#L39-L60).
+[`change_store/mod.rs::ChangeStore`](../crates/loro-internal/src/oplog/change_store/mod.rs#L66-L100).
 
 ### 7.1 `header`
 
@@ -694,7 +713,7 @@ postcard `Vec<T>`, so that payload itself starts with `pvar(row_count)`.
 Derive behavior is supplied by serde_columnar_derive 0.3.7, locked transitively
 with serde_columnar. Concrete use sites are linked for every structure below;
 the locked version is recorded in
-[`Cargo.lock`](../Cargo.lock#L2704-L2718).
+[`Cargo.lock`](../Cargo.lock).
 The exact dependency sources are
 `serde_columnar_derive-0.3.7/src/serde/ser.rs` for the outer sequence and
 `src/derive/vec.rs` for nested class-vector columns, plus
@@ -732,7 +751,7 @@ MSB-first delta-of-delta bitstream. The second value's delta-of-delta is
 
 Exact writers/readers are the strategy types used by the source structs in
 sections 7-9. Dependency lock:
-[`Cargo.lock`](../Cargo.lock#L2704-L2718).
+[`Cargo.lock`](../Cargo.lock) (`serde_columnar 0.3.14`).
 Algorithm source:
 `serde_columnar-0.3.14/src/strategy/rle.rs::{BoolRleEncoder,
 AnyRleEncoder,DeltaRleEncoder,DeltaOfDeltaEncoder}` and the corresponding
