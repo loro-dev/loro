@@ -91,6 +91,10 @@ jobs:
         run: bash scripts/test-delta-published-deps.sh
       - name: Static memory & repo guardrails
         run: node scripts/check-memory-guardrails.mjs
+      - name: Rust README link guardrails
+        run: node scripts/check-rust-readme-links.mjs
+      - name: Rustdoc check for loro
+        run: RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps -p loro
       - name: Clippy Check (native + wasm32)
         run: |
           rustup component add clippy

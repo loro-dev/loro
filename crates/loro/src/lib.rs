@@ -427,7 +427,7 @@ impl LoroDoc {
         /// Set whether to record the timestamp of each change. Default is `false`.
         ///
         /// If enabled, the Unix timestamp will be recorded for each change automatically.
-        /// You can also set a timestamp explicitly via [`set_next_commit_timestamp`].
+        /// You can also set a timestamp explicitly via [`Self::set_next_commit_timestamp`].
         ///
         /// Important: this is a runtime configuration. It is not serialized into updates or
         /// snapshots. You must reapply it for each new `LoroDoc` you create or load.
@@ -560,7 +560,7 @@ impl LoroDoc {
         ///
         /// You should call [`try_attach`](Self::try_attach) (or [`try_checkout_to_latest`](Self::try_checkout_to_latest))
         /// to reattach the `DocState` to the latest version of `OpLog`.
-        /// If you need to edit while detached, enable [`set_detached_editing(true)`], but note it uses a different
+        /// If you need to edit while detached, enable [`set_detached_editing(true)`](Self::set_detached_editing), but note it uses a different
         /// PeerID per checkout.
         ///
         /// Returns [`LoroError::TransactionError`] while a transaction opened through
@@ -596,7 +596,7 @@ impl LoroDoc {
         pub fn cmp_with_frontiers(&self, other: &Frontiers) -> Ordering;
         /// Compare two frontiers.
         ///
-        /// If the frontiers are not included in the document, return [`FrontiersNotIncluded`].
+        /// If the frontiers are not included in the document, return [`struct@FrontiersNotIncluded`].
         pub fn cmp_frontiers(&self, a: &Frontiers, b: &Frontiers) -> Result<Option<Ordering>, FrontiersNotIncluded>;
         /// Force the document enter the detached mode.
         ///
@@ -610,7 +610,7 @@ impl LoroDoc {
         /// A shallow snapshot can use history supplied by another blob in this batch.
         /// If a snapshot fails to initialize a fresh document, the next snapshot
         /// can still initialize it.
-        /// Auto-commit: same as [`import`], this finalizes the current transaction first.
+        /// Auto-commit: same as [`Self::import`], this finalizes the current transaction first.
         ///
         /// # Partial success
         ///
@@ -648,9 +648,9 @@ impl LoroDoc {
         /// Like [`Self::import_batch`], taking owned ref-counted [`bytes::Bytes`]
         /// buffers and dropping each buffer right after its blob finishes importing.
         pub fn import_batch_bytes(&self, bytes: Vec<bytes::Bytes>) -> LoroResult<ImportStatus>;
-        /// Like [`import_batch`], with the same history mode as [`import_with_history_mode`].
+        /// Like [`Self::import_batch`], with the same history mode as [`Self::import_with_history_mode`].
         ///
-        /// The existing [`import_batch`] signature stays exact.
+        /// The existing [`Self::import_batch`] signature stays exact.
         pub fn import_batch_with_history_mode(&self, bytes: &[Vec<u8>], mode: ImportHistoryMode) -> LoroResult<ImportStatus> => self.doc.import_batch_with_history_mode(bytes, mode == ImportHistoryMode::JsonLossy);
         /// Like [`Self::import_batch_with_history_mode`], taking owned [`bytes::Bytes`] buffers.
         pub fn import_batch_with_history_mode_bytes(&self, bytes: Vec<bytes::Bytes>, mode: ImportHistoryMode) -> LoroResult<ImportStatus> => self.doc.import_batch_with_history_mode_bytes(bytes, mode == ImportHistoryMode::JsonLossy);
@@ -769,8 +769,8 @@ impl LoroDoc {
         /// It will automatically commit when users invoke export or import.
         /// The event will be sent after a transaction is committed
         ///
-        /// See also: [`set_next_commit_message`], [`set_next_commit_origin`],
-        /// [`set_next_commit_timestamp`]. Commit messages are persisted and replicate to peers;
+        /// See also: [`Self::set_next_commit_message`], [`Self::set_next_commit_origin`],
+        /// [`Self::set_next_commit_timestamp`]. Commit messages are persisted and replicate to peers;
         /// origins are local-only metadata.
         ///
         /// Empty-commit behavior: this method is an explicit commit. If the pending
@@ -782,7 +782,7 @@ impl LoroDoc {
         ///
         /// If committing would exceed `max_doc_bytes` after cache and cold-state reclamation,
         /// uncommitted operations since the budget was armed are rolled back atomically without
-        /// firing subscribers and [`LoroError::MemoryLimitExceeded`] is returned.
+        /// firing subscribers and a [`MemoryLimitExceeded`] [`LoroError`] is returned.
         pub fn try_commit(&self) -> LoroResult<()>;
         /// Commit the pending auto-commit transaction with options, enforcing [`MemoryBudget::max_doc_bytes`].
         pub fn try_commit_with(&self, options: CommitOptions) -> LoroResult<()>;
@@ -797,7 +797,7 @@ impl LoroDoc {
         /// Set the timestamp of the next commit.
         ///
         /// It will be persisted and stored in the `OpLog`.
-        /// You can get the timestamp from the [`Change`] type.
+        /// You can get the timestamp from the [`ChangeMeta`] type.
         pub fn set_next_commit_timestamp(&self, timestamp: Timestamp);
         /// Set the options of the next commit.
         ///
@@ -905,17 +905,17 @@ impl LoroDoc {
         /// The `origin` string will be attached to the ensuing change event, which is handy
         /// for telemetry or filtering.
         /// Pitfalls:
-        /// - Same as [`import`]: verify `ImportStatus.pending` and fetch dependencies if needed.
+        /// - Same as [`Self::import`]: verify `ImportStatus.pending` and fetch dependencies if needed.
         /// - Known-history comparison is [`ImportHistoryMode::Exact`]. Bytes that already
-        ///   passed through JSON need [`import_with_history_mode`].
+        ///   passed through JSON need [`Self::import_with_history_mode`].
         pub fn import_with(&self, bytes: &[u8], origin: &str) -> Result<ImportStatus, LoroError> => self.doc.import_with(bytes, origin.into());
         /// Like [`Self::import_with`], taking owned ref-counted [`bytes::Bytes`].
         pub fn import_with_bytes(&self, bytes: bytes::Bytes, origin: &str) -> Result<ImportStatus, LoroError> => self.doc.import_with_bytes(bytes, origin.into());
         /// Import binary bytes, choosing how overlapping op ids are compared.
         ///
-        /// [`import`] and [`import_with`] stay [`ImportHistoryMode::Exact`].
+        /// [`Self::import`] and [`Self::import_with`] stay [`ImportHistoryMode::Exact`].
         /// [`ImportHistoryMode::JsonLossy`] is for bytes whose values may have been
-        /// degraded by an earlier JSON hop. [`import_json_updates`] already uses that mode.
+        /// degraded by an earlier JSON hop. [`Self::import_json_updates`] already uses that mode.
         pub fn import_with_history_mode(&self, bytes: &[u8], origin: &str, mode: ImportHistoryMode) -> Result<ImportStatus, LoroError> => self.doc.import_with_history_mode(bytes, origin.into(), mode == ImportHistoryMode::JsonLossy);
         /// Like [`Self::import_with_history_mode`], taking owned ref-counted [`bytes::Bytes`].
         pub fn import_with_history_mode_bytes(&self, bytes: bytes::Bytes, origin: &str, mode: ImportHistoryMode) -> Result<ImportStatus, LoroError> => self.doc.import_with_history_mode_bytes(bytes, origin.into(), mode == ImportHistoryMode::JsonLossy);
@@ -952,7 +952,7 @@ impl LoroDoc {
         pub fn try_export_json_updates(&self, start_vv: &VersionVector, end_vv: &VersionVector) -> LoroResult<JsonSchema> => self.doc.try_export_json_updates(start_vv, end_vv, true);
         /// Export the current state with json-string format of the document, without peer compression.
         ///
-        /// Compared to [`export_json_updates`], this method does not compress the peer IDs in the updates.
+        /// Compared to [`Self::export_json_updates`], this method does not compress the peer IDs in the updates.
         /// So the operations are easier to be processed by application code.
         ///
         /// # Example
@@ -1388,16 +1388,16 @@ impl LoroDoc {
         pub fn take_spill_error(&self) -> Option<String>;
         /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
         pub fn reclaim_memory(&self) -> usize;
-        /// Reclaim memory and fail with [`LoroError::MemoryLimitExceeded`] if usage still exceeds [`MemoryBudget::max_doc_bytes`].
+        /// Reclaim memory and fail with a [`MemoryLimitExceeded`] [`LoroError`] if usage still exceeds [`MemoryBudget::max_doc_bytes`].
         pub fn try_reclaim_to_budget(&self) -> LoroResult<DocMemoryStats>;
         /// Export the document in the given mode.
         ///
         /// Common modes:
         /// - [`ExportMode::Snapshot`]: full state + applied history
         /// - [`ExportMode::all_updates()`]: all applied ops
-        /// - [`ExportMode::updates(&VersionVector)`]: ops since a specific version
-        /// - [`ExportMode::shallow_snapshot(..)`]: GC’d snapshot starting at frontiers
-        /// - [`ExportMode::updates_in_range(..)`]: ops in specific ID spans
+        /// - [`ExportMode::updates(&VersionVector)`](ExportMode::updates): ops since a specific version
+        /// - [`ExportMode::shallow_snapshot(..)`](ExportMode::shallow_snapshot): GC’d snapshot starting at frontiers
+        /// - [`ExportMode::updates_in_range(..)`](ExportMode::updates_in_range): ops in specific ID spans
         ///
         /// Important notes:
         /// - Auto-commit: `export` finalizes the current transaction before producing bytes.
@@ -2553,7 +2553,7 @@ impl LoroText {
         mark {
             /// Mark a range of text with a key-value pair.
             ///
-            /// The range uses Unicode scalar indices; use [`mark_utf8`] for UTF-8 byte offsets.
+            /// The range uses Unicode scalar indices; use [`Self::mark_utf8`] for UTF-8 byte offsets.
             ///
             /// You can use it to create a highlight, make a range of text bold, or add a link to a range of text.
             ///
@@ -2797,7 +2797,7 @@ impl LoroTree {
         /// Return the hierarchy array of the forest.
         ///
         /// Note: the metadata will be not resolved. So if you don't only care about hierarchy
-        /// but also the metadata, you should use [TreeHandler::get_value_with_meta()].
+        /// but also the metadata, you should use [`Self::get_value_with_meta`].
         pub fn get_value(&self) -> LoroValue;
         /// Return the hierarchy array of the forest, each node is with metadata.
         pub fn get_value_with_meta(&self) -> LoroValue = get_deep_value;
