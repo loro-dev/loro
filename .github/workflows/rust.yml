@@ -91,6 +91,8 @@ jobs:
         run: bash scripts/test-delta-published-deps.sh
       - name: Static memory & repo guardrails
         run: node scripts/check-memory-guardrails.mjs
+      - name: Encoding doc guardrails
+        run: node scripts/check-encoding-docs.mjs
       - name: Clippy Check (native + wasm32)
         run: |
           rustup component add clippy
