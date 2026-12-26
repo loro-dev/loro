@@ -43,6 +43,27 @@ function expectBlobMeta(
   return meta;
 }
 
+describe("VersionVector.encode", () => {
+  it("produces the same bytes after replay and full snapshot import", () => {
+    const source = makeDoc(5);
+    source.getMap("m").set("k", 1);
+    const base = source.export({ mode: "snapshot" });
+    const from = source.version();
+    source.setPeerId(1);
+    source.getMap("m").set("v", 2);
+
+    const replay = makeDoc();
+    replay.import(base);
+    replay.import(source.export({ mode: "update", from }));
+    const restored = makeDoc();
+    restored.import(source.export({ mode: "snapshot" }));
+
+    expect(replay.version().compare(restored.version())).toBe(0);
+    expect(replay.version().encode()).toEqual(restored.version().encode());
+    expect(replay.version().encode()).toEqual(Uint8Array.of(2, 1, 2, 5, 2));
+  });
+});
+
 describe("Frontiers", () => {
   it("two clients", () => {
     const doc = makeDoc(0);

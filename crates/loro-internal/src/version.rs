@@ -682,8 +682,10 @@ impl ImVersionVector {
         }
     }
 
+    /// Encodes entries in the same numeric peer ID order as [VersionVector::encode].
+    /// Direct Serde serialization does not guarantee this order.
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).unwrap()
+        encode_vv(self)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, LoroError> {
@@ -818,6 +820,15 @@ impl VvRead for ImVersionVector {
     fn vv_iter(&self) -> Self::Iter<'_> {
         self.iter()
     }
+}
+
+fn encode_vv(vv: &impl VvRead) -> Vec<u8> {
+    let mut entries: SmallVec<[(PeerID, Counter); IM_VV_INLINE_CAP]> =
+        vv.vv_iter().map(|(&peer, &end)| (peer, end)).collect();
+    // The standard sort was faster than compact_sort on large WASM vectors (PR #1466).
+    entries.sort_unstable_by_key(|&(peer, _)| peer);
+    // Postcard encodes a map and a slice of pairs identically: length, then key/value pairs.
+    postcard::to_allocvec(entries.as_slice()).unwrap()
 }
 
 fn vv_eq<T: VvRead>(a: &T, b: &T) -> bool {
@@ -1225,9 +1236,12 @@ impl VersionVector {
         });
     }
 
+    /// Encodes entries in ascending numeric peer ID order, independent of insertion order.
+    /// Direct Serde serialization does not guarantee this order.
+    /// Explicit zero counters are preserved even though comparison treats them as absent.
     #[inline]
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(self).unwrap()
+        encode_vv(self)
     }
 
     #[inline]
@@ -1567,6 +1581,29 @@ mod tests {
     }
 
     #[test]
+    fn version_vector_encoding_orders_peers_and_reads_legacy_bytes() {
+        // Old encoders could emit peer 5 before peer 1.
+        let legacy = [2, 5, 2, 1, 2];
+        let sorted = [2, 1, 2, 5, 2];
+        let vv = VersionVector::decode(&legacy).unwrap();
+        assert_eq!(vv.encode(), sorted);
+        assert_eq!(ImVersionVector::decode(&legacy).unwrap().encode(), sorted);
+        assert_eq!(VersionVector::from_iter([(1, 1), (5, 1)]).encode(), sorted);
+    }
+
+    #[test]
+    fn version_vector_encoding_preserves_all_entries_in_numeric_order() {
+        let entries = [(0, 0), (2, 10), (10, 3), (128, -1), (u64::MAX, i32::MAX)];
+        let vv = VersionVector::from_iter(entries.into_iter().rev());
+        let ordered = std::collections::BTreeMap::from(entries);
+        let bytes = postcard::to_allocvec(&ordered).unwrap();
+        assert_eq!(vv.encode(), bytes);
+        assert_eq!(vv.to_im_vv().encode(), bytes);
+        // Logical equality alone would miss dropped zero or negative counters.
+        assert_eq!(VersionVector::decode(&bytes).unwrap().0, vv.0);
+    }
+
+    #[test]
     fn test_version_vector_encoding_decoding() {
         let mut vv = VersionVector::new();
         vv.insert(1, 10);
@@ -1635,6 +1672,7 @@ mod im_version_vector_merge_tests {
 
             let encoded_im = im_vv.encode();
             let encoded_vv = vv.encode();
+            assert_eq!(encoded_im, encoded_vv);
             assert_eq!(ImVersionVector::decode(&encoded_im).unwrap(), im_vv);
             assert_eq!(ImVersionVector::decode(&encoded_vv).unwrap(), im_vv);
             assert_eq!(
