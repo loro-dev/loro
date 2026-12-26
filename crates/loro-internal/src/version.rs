@@ -683,6 +683,7 @@ impl ImVersionVector {
     }
 
     /// Encodes entries in the same numeric peer ID order as [VersionVector::encode].
+    /// Direct Serde serialization does not guarantee this order.
     pub fn encode(&self) -> Vec<u8> {
         encode_vv(self)
     }
@@ -824,6 +825,7 @@ impl VvRead for ImVersionVector {
 fn encode_vv(vv: &impl VvRead) -> Vec<u8> {
     let mut entries: SmallVec<[(PeerID, Counter); IM_VV_INLINE_CAP]> =
         vv.vv_iter().map(|(&peer, &end)| (peer, end)).collect();
+    // The standard sort was faster than compact_sort on large WASM vectors (PR #1466).
     entries.sort_unstable_by_key(|&(peer, _)| peer);
     // Postcard encodes a map and a slice of pairs identically: length, then key/value pairs.
     postcard::to_allocvec(entries.as_slice()).unwrap()
@@ -1235,6 +1237,7 @@ impl VersionVector {
     }
 
     /// Encodes entries in ascending numeric peer ID order, independent of insertion order.
+    /// Direct Serde serialization does not guarantee this order.
     /// Explicit zero counters are preserved even though comparison treats them as absent.
     #[inline]
     pub fn encode(&self) -> Vec<u8> {

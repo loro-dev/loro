@@ -475,7 +475,7 @@ Writer/reader:
 
 ### 5.2 VersionVector value
 
-`VersionVector` is a postcard-encoded `FxHashMap<PeerID, Counter>`:
+The wire format of a `VersionVector` is a postcard map from peer ID to counter.
 
 ```text
 pvar(entry_count)
@@ -484,13 +484,14 @@ repeat entry_count times:
     pvar(i32 exclusive_counter)  # zigzag + unsigned LEB128
 ```
 
-Map entry order is not canonical. Decoders must treat it as an unordered map,
-and two semantically equal VersionVectors need not have identical bytes.
+[`VersionVector::encode`](../crates/loro-internal/src/version.rs#L1239-L1250)
+and `ImVersionVector::encode` [sort entries](../crates/loro-internal/src/version.rs#L825-L832)
+by ascending numeric peer ID (`u64`). Identical entries produce identical bytes.
+Decoders must accept entries in any order because older writers used map
+iteration order. Direct Serde serialization also has no ordering guarantee.
 
-Writer/reader:
-[`version.rs::VersionVector::encode`, `decode`](../crates/loro-internal/src/version.rs#L960-L970),
-backing type:
-[`version.rs::VersionVector`](../crates/loro-internal/src/version.rs#L19-L30).
+The encoder preserves explicit zero counters. A vector containing `{5: 0}`
+compares equal to an empty vector, but their encodings differ.
 
 ### 5.3 Frontiers value
 
