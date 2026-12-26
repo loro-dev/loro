@@ -397,6 +397,130 @@ fn test_cursor_deleted_by_shallow_root_op_reports_history_cleared() -> anyhow::R
 }
 
 #[test]
+fn test_cursor_deleted_after_a_shallow_root_inside_one_delete_op() -> anyhow::Result<()> {
+    // A shallow root may fall inside a delete op that spans several atoms. A character
+    // deleted by an atom after the root can still be traced back, as with the full
+    // history; only one deleted at or before the root reports HistoryCleared (#1384).
+    type Run = fn(&loro::LoroText) -> loro::LoroResult<()>;
+    // How "cde" of "abcdefgh" is deleted in one op, and the atom deleting c, d and e.
+    let runs: [(&str, Run, [i32; 3]); 3] = [
+        ("delete(2, 3)", |t| t.delete(2, 3), [0, 1, 2]),
+        (
+            "backspace x3",
+            |t| {
+                t.delete(4, 1)?;
+                t.delete(3, 1)?;
+                t.delete(2, 1)
+            },
+            [2, 1, 0],
+        ),
+        (
+            "delete key x3",
+            |t| {
+                t.delete(2, 1)?;
+                t.delete(2, 1)?;
+                t.delete(2, 1)
+            },
+            [0, 1, 2],
+        ),
+    ];
+    for (name, run, atoms) in runs {
+        let writer = LoroDoc::new();
+        writer.set_peer_id(1)?;
+        writer.get_text("text").insert(0, "abcdefgh")?;
+        writer.commit();
+        let cursors: Vec<_> = (2..5)
+            .map(|i| {
+                writer
+                    .get_text("text")
+                    .get_cursor(i, loro::cursor::Side::Left)
+                    .unwrap()
+            })
+            .collect();
+        let doc = LoroDoc::new();
+        doc.set_peer_id(2)?;
+        doc.import(&writer.export(ExportMode::Snapshot)?)?;
+        run(&doc.get_text("text"))?;
+        doc.commit();
+        for root in 0..3 {
+            let snapshot = doc.export(ExportMode::shallow_snapshot(&Frontiers::from(ID::new(
+                2, root,
+            ))))?;
+            let shallow = LoroDoc::new();
+            shallow.import(&snapshot)?;
+            for (c, atom) in cursors.iter().zip(atoms) {
+                let full = doc.get_cursor_pos(c).unwrap().current.pos;
+                let got = shallow.get_cursor_pos(c);
+                if atom > root {
+                    assert_eq!(
+                        got.map(|r| r.current.pos).ok(),
+                        Some(full),
+                        "{name}, root {root}, atom {atom}"
+                    );
+                } else {
+                    assert!(
+                        matches!(got, Err(CannotFindRelativePosition::HistoryCleared)),
+                        "{name}, root {root}, atom {atom}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_cursor_deleted_at_shallow_root_atom_of_multi_atom_delete() -> anyhow::Result<()> {
+    // The shallow root is the first atom of a delete op that removes "cde".
+    // `c` is deleted by the root atom itself, so it is cleared; `d` and `e` are
+    // deleted after the root and are placed as in the full history.
+    let a = LoroDoc::new();
+    a.set_peer_id(1)?;
+    a.get_text("t").insert(0, "abcdefgh")?;
+    a.commit();
+    let c = a
+        .get_text("t")
+        .get_cursor(2, loro::cursor::Side::Left)
+        .unwrap();
+    let d = a
+        .get_text("t")
+        .get_cursor(3, loro::cursor::Side::Left)
+        .unwrap();
+    let e = a
+        .get_text("t")
+        .get_cursor(4, loro::cursor::Side::Left)
+        .unwrap();
+
+    let b = LoroDoc::new();
+    b.set_peer_id(2)?;
+    b.import(&a.export(ExportMode::Snapshot)?)?;
+    b.get_text("t").delete(2, 3)?;
+    b.commit();
+
+    let full = LoroDoc::new();
+    full.import(&a.export(ExportMode::Snapshot)?)?;
+    full.import(&b.export(ExportMode::all_updates())?)?;
+
+    let shallow = LoroDoc::new();
+    shallow.import(
+        &full.export(ExportMode::shallow_snapshot(&Frontiers::from(ID::new(
+            2, 0,
+        ))))?,
+    )?;
+    assert_eq!(shallow.get_text("t").to_string(), "abfgh");
+
+    assert!(matches!(
+        shallow.get_cursor_pos(&c),
+        Err(CannotFindRelativePosition::HistoryCleared)
+    ));
+    assert_eq!(full.get_cursor_pos(&d)?.current.pos, 2);
+    assert_eq!(full.get_cursor_pos(&e)?.current.pos, 2);
+    assert_eq!(shallow.get_cursor_pos(&d)?.current.pos, 2);
+    assert_eq!(shallow.get_cursor_pos(&e)?.current.pos, 2);
+    Ok(())
+}
+
+#[test]
 fn test_cursor_that_can_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
     let (doc, c) = setup_cursor_doc(true)?;
     let bytes = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 10)))?;
