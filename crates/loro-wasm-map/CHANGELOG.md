@@ -1,5 +1,14 @@
 # loro-crdt-map
 
+## 1.21.4
+
+### Patch Changes
+
+- 5e38e68: `VersionVector.encode()` now writes entries in ascending numeric peer ID order.
+  The same entries produce the same bytes after snapshot import or update replay.
+  Older encodings still decode, but re-encoding them may change their byte order.
+- f8605f7: Clarify in the JS API docs that `importBatch()` can throw after importing valid updates. Show how to use `importBatchDetailed()` to identify individual failures and batch rollbacks.
+
 ## 1.21.3
 
 ### Patch Changes
