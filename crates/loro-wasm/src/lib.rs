@@ -4218,7 +4218,9 @@ impl VersionVector {
 }
 
 delegate_wasm!(VersionVector {
-    /// Encode the version vector into a Uint8Array.
+    /// Encode entries in ascending numeric peer ID order. Identical entries
+    /// produce identical bytes. Explicit zero counters are preserved, so use
+    /// `compare()` to check logical equality.
     fn encode(&self) -> Vec<u8> => self.inner.encode();
 
     /// Decode the version vector from a Uint8Array.
