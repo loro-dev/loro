@@ -1973,6 +1973,17 @@ impl LoroDoc {
     }
 
     /// Import a batch of updates or snapshots.
+    ///
+    /// **The document may change even if this method throws.** If an update
+    /// reuses an operation ID with different content (`UsedOpID`), Loro rejects
+    /// that update, continues importing the others, then throws. Matching
+    /// operations in overlapping updates are deduplicated.
+    ///
+    /// If any input's metadata cannot be decoded, no inputs are imported.
+    /// If the batch fails final validation or cannot be applied to the
+    /// document state, Loro rolls back the entire batch.
+    ///
+    /// Use `importBatchDetailed()` to find out which inputs succeeded or failed.
     #[wasm_bindgen(js_name = "importBatch")]
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
         let (views, total_bytes) = normalize_js_binary_array(data)?;
@@ -1988,6 +1999,23 @@ impl LoroDoc {
     }
 
     /// Import a batch of updates or snapshots and report what happened to each of them.
+    ///
+    /// Like `importBatch()`, this can partially succeed. Check `blobs[i]` for the
+    /// outcome of `data[i]` in input order. Individual errors are reported as
+    /// `failed` instead of thrown. Unlike `importBatch()`, this method can still
+    /// import other inputs when one input's metadata cannot be decoded.
+    ///
+    /// If the whole batch is rolled back, `rollbackError` explains why. Inputs
+    /// that succeeded are marked `rolledBack` and individual failures stay `failed`.
+    ///
+    /// @example
+    /// ```js
+    /// const { blobs, rollbackError } = doc.importBatchDetailed(updates);
+    /// if (rollbackError !== null) console.error(rollbackError);
+    /// blobs.forEach((result, i) => {
+    ///   if (result.type === "failed") console.error(i, result.error);
+    /// });
+    /// ```
     #[wasm_bindgen(js_name = "importBatchDetailed")]
     pub fn import_batch_detailed(&self, data: JsBinaryArray) -> JsResult<JsImportBatchDetail> {
         let (views, total_bytes) = normalize_js_binary_array(data)?;
