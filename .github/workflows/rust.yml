@@ -40,15 +40,11 @@ jobs:
       - name: Check loro.js
         run: pnpm -C loro-js check
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04-arm
     if: github.event.pull_request.draft == false
     steps:
-      - uses: actions/checkout@v3
-      - uses: jetli/wasm-pack-action@v0.4.0
-        with:
-          # Optional version of wasm-pack to install(eg. 'v0.9.1', 'latest')
-          version: "latest"
-      - uses: denoland/setup-deno@v1
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
       - name: Test Rust release version preparation
@@ -58,31 +54,28 @@ jobs:
         with:
           node-version: 22.x
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.0
       - name: Install wasm-opt (Binaryen version_119)
         run: |
           mkdir -p "$HOME/.local"
-          curl -fsSL -o /tmp/binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-arm64-macos.tar.gz
-          echo "c12dffafb3e3274026268e90577bd86d98186f7be32457618672f8ca437d8d53  /tmp/binaryen.tar.gz" | shasum -a 256 -c -
-          tar -xzf /tmp/binaryen.tar.gz -C "$HOME/.local" binaryen-version_119/bin/wasm-opt binaryen-version_119/lib
+          curl -fsSL -o /tmp/binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-aarch64-linux.tar.gz
+          echo "537b0c137afcde45ea42df72e46fc19738c60af8ca78be9319967eefb6f8bcf6  /tmp/binaryen.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/binaryen.tar.gz -C "$HOME/.local"
           rm -f /tmp/binaryen.tar.gz
           echo "$HOME/.local/binaryen-version_119/bin" >> "$GITHUB_PATH"
           "$HOME/.local/binaryen-version_119/bin/wasm-opt" --version
       - uses: pnpm/action-setup@v4
         with:
           version: 10
-      - name: Install nextest
-        uses: taiki-e/install-action@v1
+      - name: Install Rust CI tools (nextest, wasm-pack, wasm-bindgen-cli)
+        uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest, wasm-pack, wasm-bindgen@0.2.100
 
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: rustup target add wasm32-unknown-unknown
-      - uses: jetli/wasm-bindgen-action@v0.2.0
-        with:
-          version: "0.2.100"
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
