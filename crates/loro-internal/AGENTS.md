@@ -126,7 +126,7 @@ over graceful degradation.
 - `src/utils/subscription.rs`, `src/subscription.rs`, `src/txn.rs` commit:
   user callbacks may use the document from any thread, and one that panics must not poison
   locks or drop events. Never wait for a delivery, never call back under the transaction
-  lock; `src/undo/delivery.rs` orders the events for undo managers:
+  lock, the undo gate or a manager's lock; `src/undo/delivery.rs` orders the events:
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and

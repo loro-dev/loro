@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     container::idx::ContainerIdx,
-    undo::delivery::UndoOrder,
+    undo::delivery::{DeliveryOrder, Notice, Turn},
     utils::subscription::{DeferredPanic, SubscriberSet},
     ContainerDiff, LoroDoc, Subscription,
 };
@@ -35,10 +35,26 @@ impl LoroDoc {
 pub(crate) struct ObserverActivity {
     root_non_empty: Arc<crate::sync::AtomicBool>,
     container_non_empty: Arc<crate::sync::AtomicBool>,
-    pub(crate) undo_order: Arc<UndoOrder>,
+    undo_order: Arc<DeliveryOrder>,
+    public_order: Arc<DeliveryOrder>,
+    has_managers: Arc<crate::sync::AtomicBool>,
 }
 
 impl ObserverActivity {
+    pub(crate) fn assign_turns(&self, event: &mut DocDiff) {
+        event.undo_turn = self.assign_undo_turn();
+        event.public_turn = self.public_order.assign();
+    }
+
+    /// Call it under the state lock.
+    pub(crate) fn assign_undo_turn(&self) -> Turn {
+        if self.has_managers.load(std::sync::atomic::Ordering::Acquire) {
+            self.undo_order.assign()
+        } else {
+            Turn::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn has_subscribers(&self) -> bool {
         self.root_non_empty
@@ -62,8 +78,15 @@ struct ObserverInner {
     // Each thread drains its own recursive emits and receives its own
     // callback panics. Most documents have just one emitter at a time.
     emitting: Mutex<SmallVec<[Emission; 1]>>,
-    undo_order: Arc<UndoOrder>,
+    undo_order: Arc<DeliveryOrder>,
+    public_order: Arc<DeliveryOrder>,
+    /// Undo managers follow the peer id through `undo_order`, not as public subscribers.
+    manager_peer_subs: SubscriberSet<(), ManagerPeerCallback>,
+    /// Whether the document ever had an undo manager.
+    has_managers: Arc<crate::sync::AtomicBool>,
 }
+
+type ManagerPeerCallback = Box<dyn Fn(ID) + Send + Sync>;
 
 struct Emission {
     thread: usize,
@@ -160,6 +183,8 @@ impl Observer {
             root_non_empty: self.inner.root_subs.non_empty_flag(),
             container_non_empty: self.inner.container_subs.non_empty_flag(),
             undo_order: self.inner.undo_order.clone(),
+            public_order: self.inner.public_order.clone(),
+            has_managers: self.inner.has_managers.clone(),
         }
     }
 
@@ -175,17 +200,80 @@ impl Observer {
     }
 
     pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
-        self.inner.undo_order.enable();
+        self.inner
+            .has_managers
+            .store(true, std::sync::atomic::Ordering::Release);
         self.subscribe_group(RootGroup::Undo, callback)
+    }
+
+    pub(crate) fn subscribe_manager_peer(&self, callback: ManagerPeerCallback) -> Subscription {
+        let (sub, enable) = self.inner.manager_peer_subs.insert((), callback);
+        enable();
+        sub
+    }
+
+    fn notify_manager(&self, notice: Notice<'_>, panic: &mut DeferredPanic) {
+        match notice {
+            Notice::Event(event) => self.emit_root(RootGroup::Undo, event, panic),
+            Notice::Peer(id) => {
+                panic.run(|| {
+                    self.inner
+                        .manager_peer_subs
+                        .retain(&(), &mut |callback| {
+                            callback(id);
+                            true
+                        })
+                        .unwrap()
+                });
+            }
+        }
+    }
+
+    /// Tell the undo managers of `events` and then of the peer changes, ahead of the public
+    /// subscribers. [`Self::emit_all`] then skips the managers for these events.
+    pub(crate) fn notify_managers(&self, events: &mut [DocDiff], peers: &mut Vec<(ID, Turn)>) {
+        // What a hook commits is delivered once the managers are done.
+        let hooks = self.defer_undo_hooks();
+        let mut panic = DeferredPanic::default();
+        let order = &self.inner.undo_order;
+        let f =
+            &mut |notice: Notice<'_>, panic: &mut DeferredPanic| self.notify_manager(notice, panic);
+        for event in events {
+            let turn = event.undo_turn.take();
+            order.deliver(turn, Notice::Event(event), &mut panic, f);
+        }
+        for (id, turn) in peers {
+            order.deliver(turn.take(), Notice::Peer(*id), &mut panic, f);
+        }
+        panic.run(|| drop(hooks));
+        panic.resume();
     }
 
     /// Wait until the undo managers have every event of the commits and imports that
     /// other threads already applied. Call it without a document lock or the undo gate:
     /// an undo hook on another thread may need them to finish.
     pub(crate) fn settle_undo(&self) {
+        if self.is_undo_settled() {
+            return;
+        }
+        let hooks = self.defer_undo_hooks();
         self.inner
             .undo_order
-            .settle(&mut |event, panic| self.emit_root(RootGroup::Undo, event, panic));
+            .settle(&mut |notice, panic| self.notify_manager(notice, panic));
+        drop(hooks);
+    }
+
+    /// Give the undo managers the events that wait for a thread. Unlike
+    /// [`Self::settle_undo`] it does not wait for one that is being delivered.
+    pub(crate) fn drain_undo(&self) {
+        if self.is_undo_settled() {
+            return;
+        }
+        let hooks = self.defer_undo_hooks();
+        self.inner
+            .undo_order
+            .drain(&mut |notice, panic| self.notify_manager(notice, panic));
+        drop(hooks);
     }
 
     /// Whether [`Self::settle_undo`] would return at once.
@@ -247,11 +335,13 @@ impl Observer {
         let mut panic = DeferredPanic::default();
         let mut next_public = None;
         loop {
-            self.inner
-                .undo_order
-                .deliver(&event, &mut panic, &mut |event, panic| {
-                    self.emit_root(RootGroup::Undo, event, panic)
-                });
+            let turn = event.undo_turn.take();
+            self.inner.undo_order.deliver(
+                turn,
+                Notice::Event(&event),
+                &mut panic,
+                &mut |notice, panic| self.notify_manager(notice, panic),
+            );
             let mut emitting = self.inner.emitting.lock();
             let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
             if outer && next_public.is_none() {
@@ -268,8 +358,22 @@ impl Observer {
 
         // Public callbacks always finish the current event, including its
         // root subscribers, before starting another one on this thread.
-        while let Some(event) = next_public {
-            self.emit_inner(event, &mut panic);
+        while let Some(mut event) = next_public {
+            let turn = event.public_turn.take();
+            if turn.is_none() {
+                self.emit_inner(&event, &mut panic);
+            } else {
+                self.inner.public_order.deliver(
+                    turn,
+                    Notice::Event(&event),
+                    &mut panic,
+                    &mut |notice, panic| {
+                        if let Notice::Event(event) = notice {
+                            self.emit_inner(event, panic);
+                        }
+                    },
+                );
+            }
             let mut emitting = self.inner.emitting.lock();
             let i = emitting
                 .iter()
@@ -284,7 +388,7 @@ impl Observer {
     }
 
     /// Run without the queue lock. A subscriber panic is raised after draining.
-    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) {
+    fn emit_inner(&self, doc_diff: &DocDiff, panic: &mut DeferredPanic) {
         let inner = &self.inner;
         if self.is_empty_fast() {
             return;
@@ -325,7 +429,7 @@ impl Observer {
                                 self.arena.get_container_id(container_idx).unwrap(),
                             ),
                             events: &container_diffs,
-                            event_meta: &doc_diff,
+                            event_meta: doc_diff,
                         });
                         true
                     })
@@ -333,7 +437,7 @@ impl Observer {
             });
         }
 
-        self.emit_root(RootGroup::Public, &doc_diff, panic);
+        self.emit_root(RootGroup::Public, doc_diff, panic);
     }
 
     fn emit_root(&self, group: RootGroup, diff: &DocDiff, panic: &mut DeferredPanic) {

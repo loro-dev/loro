@@ -39,7 +39,8 @@ order is unchanged. The gate ignores mutex poisoning: its owner record is reset
 by the guard during unwinding, so a panic inside one undo does not block later
 writers or undos. `UndoManager::lock_exclusive` takes the gate only once the stacks have every applied
 commit and import ([callback-panics.md](callback-panics.md), "Which locks a callback runs
-under"). Read-only queries may still observe intermediate state; this
+under"). No user callback runs while it is held, except pre-commit. `set_peer_id` takes the
+transaction lock, so the peer cannot change during an undo. Read-only queries may still observe intermediate state; this
 is writer serialization, not snapshot isolation for concurrent readers.
 Tests: `lock::txn_gate_tests` (nesting, waiting writers, panic recovery).
 

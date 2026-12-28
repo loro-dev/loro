@@ -31,38 +31,60 @@ applies where panics unwind. Under `panic = "abort"` (WASM) nothing is caught.
 ## Which locks a callback runs under
 
 A callback may use its document, and other threads may be in callbacks at the same time.
-Three rules keep that from deadlocking:
+Four rules keep that from deadlocking:
 
 1. **A delivery never waits for another thread's delivery.** `SubscriberSet::retain` used
    to check the subscribers out and make other threads sleep until they were back. The
    waiting thread could hold what the running callback needed: the transaction lock (an
-   import), the undo gate, or a delivery on another document. Now two threads can run the
-   same callback at the same time, which `Send + Sync` allows. Recursive payloads are
+   import), the undo gate, or a delivery on another document. Recursive payloads are
    queued per thread.
 2. **Event, local-update and peer-id callbacks run without the transaction lock.** Inside
    `with_barrier`, `checkout` and `BatchImportGuard::finish`, `emit_events` only stores
-   the events (`deferred_notifications`). They are delivered once the lock is released
-   and the transaction renewed. A new operation that holds the lock and can record events
+   the events (`deferred_notifications`). They are delivered once the transaction is
+   renewed and the lock released. A new operation that holds the lock and can record events
    must do the same.
-3. **Undo managers get events in commit order without anyone waiting**
-   (`undo/delivery.rs`). Events take a turn under the state lock. A thread that is not
-   next leaves a copy for the one that is. Only calls on the manager wait (`settle`),
-   and they hold no document lock while they do. Before, an undo could run while a
-   commit of another thread was applied but not recorded. It failed with `OutOfBound` or
-   `UndoInvalidIdSpan`, or took that commit's event for its own inverse
-   (`processing_undo`).
+3. **No user code runs under the undo gate or an undo manager's lock.**
+   `UndoManager::lock_exclusive` commits the pending edits before it takes the gate. A
+   commit made under the gate tells only the undo managers. `UndoExclusive` keeps the rest
+   in `held_deliveries`: the subscribers and other managers' `on_push`. It calls them when
+   the gate is released, also after an error. `on_pop` and the opposite `on_push` come
+   after that. By then the stacks are complete, so a callback that panics cannot leave
+   them behind the document. An item is pushed with empty metadata and `on_push` fills it
+   in (`push_meta`), found by its span.
+4. **Events are delivered in the order of the changes, without anyone waiting**
+   (`undo/delivery.rs`). `DocState::take_events_to_deliver` gives each event a turn under
+   the state lock, one for the undo managers and one for the public subscribers. A peer
+   change has a turn among the managers' events. A thread that is not next leaves a copy
+   for the one that is. Between taking a turn and delivering it, a thread must take no lock
+   it could wait for and run no other user code: that is why a barrier renews the
+   transaction with the lock it already has. Use `take_events` for events that are
+   dropped or returned; a turn that nobody delivers holds the others up.
+
+Only `undo`, `redo`, `resume` and `record_new_checkpoint` wait for events of other threads
+(`Observer::settle_undo`), with no lock held. An undo that ran while another thread's
+commit was applied but not recorded failed with `OutOfBound` or `UndoInvalidIdSpan`. Queries
+such as `can_undo` only take over events that no thread is delivering.
+
+What follows for users:
+
+- `commit()` can return before its event is delivered, if another thread is in a callback
+  of this document. That thread delivers the event.
+- Two threads can run the same local-update, peer-id or pre-commit callback at the same
+  time, which `Send + Sync` allows. One that returns `false` may still be running on
+  another thread.
+- A commit made by a subscriber of an undo's event is a step of its own, as one made by
+  `on_pop` is. It clears the redo stack. It used to become part of the redo step.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
-there returns an error or panics; it used to hang in release builds.
+there returns an error or panics; it used to hang in release builds. `undo` and `redo`
+return `DuplicatedTransactionError`.
 
 ### Locks of the application
 
-An undo or redo keeps other threads' writers out (`TxnGate`) until it returns, also while
-it calls `on_pop`, `on_push` and the subscribers of its own event. The order "event, then
-`on_pop`" is what lets an editor restore a selection, so the event cannot move after the
-gate. So do not edit, commit, import or export while holding a lock that one of these
-callbacks takes. In Rust 2021, `if let Some(x) = lock.lock().unwrap().take() { .. }` holds
-the lock for the whole body.
+Loro cannot see a lock of the application, or the transaction lock of another document that
+a pre-commit callback uses. Do not commit, undo, import or export while holding a lock that
+one of the callbacks takes. In Rust 2021, `if let Some(x) = lock.lock().unwrap().take()
+{ .. }` holds the lock for the whole body.
 
 ## Nested document events
 
@@ -77,11 +99,8 @@ on the emitting thread.
    holds it until every manager has seen the current event. This avoids
    calling back into the manager while it is still recording its checkpoint.
    `UndoManager::perform` also defers edits from `on_pop` and the opposite
-   stack's `on_push` with `UndoHookEvents`. The inverse ends at the counter
-   sampled before either hook. The guard drains their edits after
-   the manager releases its borrows and resets `processing_undo`, even on
-   unwind. Otherwise a commit can borrow the manager recursively or
-   become part of the inverse.
+   stack's `on_push` with `UndoHookEvents`, until both have run. The inverse
+   ends at the counter sampled before either hook.
 2. Public subscribers receive the event in order, containers before the root.
    A callback can enqueue another event on this document, even for a
    different container. Only the outer call drains `pending`. Previously a
@@ -110,8 +129,8 @@ subscriptions for a local edit.
 The queue lock is released before calling subscribers. Each emitting thread
 drains its own queue in order and removes its entry before `DeferredPanic`
 raises the first panic. Another document on the same thread and disjoint
-callbacks on other threads can still run synchronously. This introduces
-no global ordering between threads.
+callbacks on other threads can still run synchronously. The order between
+threads comes from the turns above.
 
 ## Why pre-commit callbacks stay under the txn lock
 
@@ -139,7 +158,8 @@ the document usable again. The normal handle release still runs.
 
 `crates/loro/tests/callback_deadlock.rs`: every document operation in every callback kind,
 callbacks that edit while another thread delivers, two documents that sync in callbacks,
-undo racing with edits, and the commit order the manager sees.
+undo racing with edits and peer changes, mirrored documents undone on two threads,
+event order across threads, and a panic in the middle of an undo.
 
 `loro::test::dropping_a_doc_with_a_poisoned_lock_does_not_panic` exercises
 each of the five locks with a pending edit, both on ordinary drop and during

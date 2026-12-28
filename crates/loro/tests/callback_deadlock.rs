@@ -3,8 +3,9 @@
 #![cfg(not(loom))]
 
 use loro::{ExportMode, Frontiers, InnerUndoManager, LoroDoc};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::Duration;
 
 /// Run `f` on its own thread and fail if it does not return.
@@ -124,7 +125,7 @@ fn pre_commit_callbacks_that_use_the_document_do_not_hang() {
                 true
             }));
             doc.get_text("t").insert(0, "x").unwrap();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.commit()));
+            let _ = catch_unwind(AssertUnwindSafe(|| doc.commit()));
             doc.get_text("t").insert(0, "y").unwrap();
             doc.commit();
             assert_eq!(doc.get_text("t").to_string(), "yx");
@@ -213,7 +214,7 @@ fn two_documents_can_sync_in_callbacks_on_two_threads() {
             true
         }));
         // Meet inside the callbacks: each root event waits for the other thread's.
-        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier = Arc::new(Barrier::new(2));
         let mut subs = Vec::new();
         for doc in [&a, &b] {
             let (barrier, once) = (barrier.clone(), AtomicBool::new(false));
@@ -304,9 +305,412 @@ fn undo_manager_gets_events_in_commit_order() {
         doc.get_text("t").insert(0, "b").unwrap();
         doc.commit();
         release.send(()).unwrap();
-        // Waits until both are recorded.
-        assert_eq!(undo.undo_count(), 2);
         first.join().unwrap();
+        assert_eq!(undo.undo_count(), 2);
         assert_eq!(*spans.lock().unwrap(), [(0, 1), (1, 2)]);
+    });
+}
+
+fn edit(doc: &LoroDoc, text: &str) {
+    doc.get_text("t").insert(0, text).unwrap();
+    doc.commit();
+}
+
+/// A function that returns true once, on any thread.
+fn once() -> impl Fn() -> bool + Send + Sync {
+    let done = AtomicBool::new(false);
+    move || !done.swap(true, Ordering::SeqCst)
+}
+
+/// Sends once when called, and waits a little for the other thread to go on.
+fn signal() -> (impl Fn() + Send + Sync, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (tx, first) = (Mutex::new(tx), once());
+    let send = move || {
+        if first() {
+            tx.lock().unwrap().send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    (send, rx)
+}
+
+/// Subscribers of an undo's commit used to run while the undo kept other writers out, so
+/// two documents that forward their updates to each other waited for one another.
+#[test]
+fn two_mirrored_documents_can_undo_on_two_threads() {
+    type Op = fn(&LoroDoc, &InnerUndoManager);
+    let ops: [Op; 2] = [
+        |_, undo| {
+            undo.undo().unwrap();
+        },
+        |doc, undo| {
+            doc.get_text("t").insert(0, "p").unwrap();
+            undo.record_new_checkpoint().unwrap();
+        },
+    ];
+    for op in ops {
+        must_return("mirrored documents", move || {
+            let docs = [LoroDoc::new(), LoroDoc::new()];
+            let undos = docs
+                .each_ref()
+                .map(|doc| InnerUndoManager::new(doc.inner()));
+            for doc in &docs {
+                edit(doc, "a");
+            }
+            let meet = Arc::new(Barrier::new(2));
+            let _subs = [0, 1].map(|i| {
+                let (other, meet, first) = (docs[1 - i].clone(), meet.clone(), once());
+                docs[i].subscribe_local_update(Box::new(move |update| {
+                    if first() {
+                        meet.wait();
+                    }
+                    other.import(update).unwrap();
+                    true
+                }))
+            });
+            std::thread::scope(|scope| {
+                for (doc, undo) in docs.iter().zip(&undos) {
+                    scope.spawn(move || op(doc, undo));
+                }
+            });
+            docs.iter().for_each(assert_replica);
+        });
+    }
+}
+
+/// `undo` in a pre-commit callback would wait for the commit it runs in, or for an undo
+/// on another thread that waits for this commit.
+#[test]
+fn undo_in_a_pre_commit_callback_is_an_error() {
+    must_return("undo in pre-commit", || {
+        let doc = LoroDoc::new();
+        let undo = Arc::new(InnerUndoManager::new(doc.inner()));
+        edit(&doc, "a");
+        let (entered, wait_entered) = signal();
+        let (undo2, first) = (undo.clone(), once());
+        let _sub = doc.subscribe_pre_commit(Box::new(move |_| {
+            if first() {
+                entered();
+                assert!(undo2.undo().is_err());
+            }
+            true
+        }));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || edit(&doc2, "b"));
+        wait_entered.recv().unwrap();
+        assert!(undo.undo().unwrap());
+        thread.join().unwrap();
+    });
+}
+
+/// `on_push` edits, so it waits for the commit of the other thread, whose pre-commit
+/// callback asks the manager something.
+#[test]
+fn a_pre_commit_callback_can_query_a_manager_that_runs_a_hook() {
+    must_return("query in pre-commit", || {
+        let doc = LoroDoc::new();
+        let undo = Arc::new(InnerUndoManager::new(doc.inner()));
+        let (entered, wait_entered) = signal();
+        let (doc2, first) = (doc.clone(), once());
+        undo.set_on_push(Some(Box::new(move |_, _, _| {
+            if first() {
+                entered();
+                doc2.get_text("t").insert(0, "h").unwrap();
+            }
+            Default::default()
+        })));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || edit(&doc2, "a"));
+        wait_entered.recv().unwrap();
+        let undo2 = undo.clone();
+        let _sub = doc.subscribe_pre_commit(Box::new(move |_| {
+            undo2.can_undo();
+            true
+        }));
+        edit(&doc, "b");
+        thread.join().unwrap();
+        assert_replica(&doc);
+    });
+}
+
+/// The application keeps its manager in a mutex that its callback takes as well. Asking
+/// the manager something must not wait for that callback.
+#[test]
+fn queries_do_not_wait_for_a_callback() {
+    must_return("query", || {
+        let doc = LoroDoc::new();
+        let undo = Arc::new(Mutex::new(InnerUndoManager::new(doc.inner())));
+        edit(&doc, "a");
+        doc.set_detached_editing(true);
+        let (entered, wait_entered) = signal();
+        let undo2 = undo.clone();
+        let _sub = doc.subscribe_peer_id_change(Box::new(move |_| {
+            entered();
+            undo2.lock().unwrap().can_undo();
+            true
+        }));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || doc2.checkout(&Frontiers::default()).unwrap());
+        wait_entered.recv().unwrap();
+        undo.lock().unwrap().can_undo();
+        thread.join().unwrap();
+    });
+}
+
+/// In detached editing a checkout also changes the peer id. Its event comes first, and a
+/// callback that panics does not lose it.
+#[test]
+fn a_checkout_event_precedes_its_new_peer_id() {
+    let doc = LoroDoc::new();
+    edit(&doc, "a");
+    let undo = InnerUndoManager::new(doc.inner());
+    doc.set_detached_editing(true);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (events2, doc2) = (events.clone(), doc.clone());
+    let _events = doc.subscribe_root(Arc::new(move |event| {
+        events2
+            .lock()
+            .unwrap()
+            .push(format!("{:?}", event.triggered_by));
+    }));
+    let _peer = doc.subscribe_peer_id_change(Box::new(move |_| {
+        edit(&doc2, "z");
+        panic!("user panic");
+    }));
+    assert!(catch_unwind(AssertUnwindSafe(|| doc.checkout(&Frontiers::default()))).is_err());
+    assert_eq!(*events.lock().unwrap(), ["Checkout", "Local"]);
+    // The manager already followed the peer id when the callback made its edit.
+    assert_eq!(undo.undo_count(), 1);
+}
+
+#[test]
+fn an_edit_in_the_attach_event_can_be_undone() {
+    let doc = LoroDoc::new();
+    edit(&doc, "a");
+    let undo = InnerUndoManager::new(doc.inner());
+    doc.set_detached_editing(true);
+    doc.checkout(&Frontiers::default()).unwrap();
+    let (doc2, first) = (doc.clone(), once());
+    let _sub = doc.subscribe_root(Arc::new(move |_| {
+        if first() {
+            edit(&doc2, "b");
+        }
+    }));
+    doc.try_checkout_to_latest().unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "ba");
+    assert!(undo.undo().unwrap());
+    assert_eq!(doc.get_text("t").to_string(), "a");
+}
+
+#[test]
+fn the_manager_ends_up_with_the_peer_of_the_document() {
+    must_return("peer order", || {
+        // Two threads.
+        let doc = LoroDoc::new();
+        let (entered, wait_entered) = signal();
+        let _slow = doc.subscribe_peer_id_change(Box::new(move |_| {
+            entered();
+            true
+        }));
+        let undo = InnerUndoManager::new(doc.inner());
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || doc2.set_peer_id(2).unwrap());
+        wait_entered.recv().unwrap();
+        doc.set_peer_id(3).unwrap();
+        thread.join().unwrap();
+        assert_eq!(undo.peer(), 3);
+
+        // Changes made in the callback.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (doc2, seen2) = (doc.clone(), seen.clone());
+        let _nested = doc.subscribe_peer_id_change(Box::new(move |id| {
+            seen2.lock().unwrap().push(id.peer);
+            if id.peer == 5 {
+                doc2.set_peer_id(6).unwrap();
+                doc2.set_peer_id(7).unwrap();
+            }
+            true
+        }));
+        doc.set_peer_id(5).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [5, 6, 7]);
+        assert_eq!(undo.peer(), 7);
+    });
+}
+
+/// `set_peer_id` in the middle of another thread's undo made the undo fail.
+#[test]
+fn undo_races_with_peer_changes() {
+    must_return("peer race", || {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        std::thread::scope(|scope| {
+            for i in 0..3u64 {
+                let (doc, undo) = (&doc, &undo);
+                scope.spawn(move || {
+                    for n in 0..300 {
+                        edit(doc, "x");
+                        match i {
+                            0 => doc.set_peer_id(n + 10).unwrap(),
+                            _ => {
+                                undo.undo().unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(undo.peer(), doc.peer_id());
+        assert_replica(&doc);
+    });
+}
+
+/// A callback that panics during an undo used to leave the undo out of the stacks: its redo
+/// step was lost, and the next undo also reverted the undo itself.
+#[test]
+fn a_panicking_callback_keeps_the_undo_history() {
+    for local_update in [true, false] {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        edit(&doc, "a");
+        edit(&doc, "b");
+        let sub = if local_update {
+            doc.subscribe_local_update(Box::new(|_| panic!("user panic")))
+        } else {
+            doc.subscribe_root(Arc::new(|_| panic!("user panic")))
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| undo.undo())).is_err());
+        drop(sub);
+        assert_eq!(doc.get_text("t").to_string(), "a");
+        assert_eq!((undo.undo_count(), undo.redo_count()), (1, 1));
+        edit(&doc, "c");
+        undo.undo().unwrap();
+        assert_eq!(doc.get_text("t").to_string(), "a");
+    }
+}
+
+/// `diff` turned the events off and gave the document back before it turned them on again.
+#[test]
+fn commits_during_a_diff_keep_their_events() {
+    must_return("diff", || {
+        let doc = LoroDoc::new();
+        edit(&doc, "a");
+        let head = doc.state_frontiers();
+        let events = Arc::new(AtomicUsize::new(0));
+        let events2 = events.clone();
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            events2.fetch_add(1, Ordering::SeqCst);
+        }));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    doc.diff(&Frontiers::default(), &head).unwrap();
+                }
+            });
+            for _ in 0..1000 {
+                edit(&doc, "x");
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(events.load(Ordering::SeqCst), 1000);
+    });
+}
+
+/// Each event starts at the version where the one before ended.
+#[test]
+fn events_of_several_threads_arrive_in_order() {
+    must_return("event order", || {
+        for _ in 0..50 {
+            let doc = LoroDoc::new();
+            let last = Arc::new(Mutex::new((Frontiers::default(), 0)));
+            let last2 = last.clone();
+            let _sub = doc.inner().subscribe_root(Arc::new(move |event| {
+                let mut last = last2.lock().unwrap();
+                assert_eq!(last.0, event.event_meta.from);
+                last.0 = event.event_meta.to.clone();
+                last.1 += 1;
+            }));
+            std::thread::scope(|scope| {
+                for i in 0..4 {
+                    let doc = &doc;
+                    scope.spawn(move || {
+                        for n in 0..10 {
+                            if i % 2 == 0 {
+                                edit(doc, "x");
+                            } else {
+                                doc.import(&update(100 * i + n)).unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(last.lock().unwrap().0, doc.oplog_frontiers());
+        }
+    });
+}
+
+#[test]
+fn clear_covers_edits_whose_event_is_on_its_way() {
+    must_return("clear", || {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        let other = InnerUndoManager::new(doc.inner());
+        let (entered, wait_entered) = signal();
+        other.set_on_push(Some(Box::new(move |_, _, _| {
+            entered();
+            Default::default()
+        })));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || edit(&doc2, "a"));
+        wait_entered.recv().unwrap();
+        edit(&doc, "b");
+        undo.clear();
+        thread.join().unwrap();
+        assert_eq!(undo.undo_count(), 0);
+        edit(&doc, "c");
+        assert!(undo.undo().unwrap());
+        assert_eq!(doc.get_text("t").to_string(), "ba");
+    });
+}
+
+/// Hooks used to run while the manager was borrowed.
+#[test]
+fn hooks_can_use_their_manager() {
+    must_return("hooks", || {
+        let doc = LoroDoc::new();
+        let undo = Arc::new(InnerUndoManager::new(doc.inner()));
+        let (undo2, doc2, first) = (undo.clone(), doc.clone(), once());
+        undo.set_on_push(Some(Box::new(move |_, _, _| {
+            if first() {
+                assert!(undo2.undo().unwrap());
+                doc2.set_peer_id(8).unwrap();
+                undo2.set_on_pop(None);
+            }
+            Default::default()
+        })));
+        edit(&doc, "a");
+        assert_eq!(doc.get_text("t").to_string(), "");
+        assert_eq!(undo.peer(), 8);
+        edit(&doc, "b");
+        assert!(undo.undo().unwrap());
+        assert!(undo.redo().unwrap());
+        assert_eq!(doc.get_text("t").to_string(), "b");
+
+        // Dropping a hook can run user code too.
+        struct CommitOnDrop(LoroDoc);
+        impl Drop for CommitOnDrop {
+            fn drop(&mut self) {
+                self.0.commit();
+            }
+        }
+        let guard = CommitOnDrop(doc.clone());
+        undo.set_on_push(Some(Box::new(move |_, _, _| {
+            let _ = &guard;
+            Default::default()
+        })));
+        doc.get_text("t").insert(0, "c").unwrap();
+        undo.set_on_push(None);
+        assert_eq!(undo.undo_count(), 2);
     });
 }

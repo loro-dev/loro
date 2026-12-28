@@ -107,7 +107,21 @@ impl crate::LoroDoc {
             || (id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast())
     }
 
-    pub(crate) fn emit_post_commit(&self, post_commit: PostCommit, id_span: IdSpan) {
+    pub(crate) fn emit_post_commit(&self, mut post_commit: PostCommit, id_span: IdSpan) {
+        // Under the undo gate only the undo managers hear of the commit now.
+        if self.txn.is_exclusive_to_current_thread() && self.held_deliveries.lock().is_some() {
+            self.observer
+                .notify_managers(&mut post_commit.events, &mut Vec::new());
+            if let Some(held) = self.held_deliveries.lock().as_mut() {
+                held.post_commits.push((post_commit, id_span));
+            }
+            return;
+        }
+
+        self.emit_local_update_and_events(post_commit, id_span)
+    }
+
+    fn emit_local_update_and_events(&self, post_commit: PostCommit, id_span: IdSpan) {
         // A panicking subscriber must not drop the other events, nor the
         // local update of this commit, which apps send to their peers.
         let mut panic = DeferredPanic::default();
@@ -1142,7 +1156,7 @@ impl Transaction {
 
     fn take_events_if(state: &mut DocState, take: bool) -> Vec<DocDiff> {
         if take {
-            state.take_events()
+            state.take_events_to_deliver()
         } else {
             Vec::new()
         }

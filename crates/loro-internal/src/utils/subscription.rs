@@ -430,6 +430,8 @@ where
                 continue;
             }
             if !panic.run(|| f(&subscriber.callback)).unwrap_or(true) {
+                // Not again on a thread that has yet to reach this subscriber.
+                subscriber.active.store(false, Ordering::Relaxed);
                 rejected.push(*id);
             }
         }
@@ -726,9 +728,9 @@ where
 
     pub fn emit(&self, key: &EmitterKey, payload: Payload) {
         let mut panic = DeferredPanic::default();
-        let mut pending_events: SmallVec<[Payload; 1]> = SmallVec::new();
-        pending_events.push(payload);
-        while let Some(payload) = pending_events.pop() {
+        let mut next = Some(payload);
+        let mut pending_events = std::collections::VecDeque::new();
+        while let Some(payload) = next.take().or_else(|| pending_events.pop_front()) {
             // A subscriber that panicked still had the payload delivered to the others.
             let result = panic
                 .run(|| {

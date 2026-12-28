@@ -1166,10 +1166,17 @@ impl DocState {
         }
 
         self.convert_current_batch_diff_into_event();
-        let mut events = std::mem::take(&mut self.event_recorder.events);
-        // Under the state lock, so the turns follow the order of the changes.
+        std::mem::take(&mut self.event_recorder.events)
+    }
+
+    /// [`Self::take_events`] for events that will be delivered. It gives them their turns
+    /// here, under the state lock, so that the turns follow the order of the changes.
+    pub(crate) fn take_events_to_deliver(&mut self) -> Vec<DocDiff> {
+        let mut events = self.take_events();
         if let Some(activity) = &self.observer_activity {
-            activity.undo_order.assign_turns(&mut events);
+            for event in &mut events {
+                activity.assign_turns(event);
+            }
         }
         events
     }
@@ -3084,6 +3091,7 @@ impl DocState {
                     hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
                     undo_turn: Default::default(),
+                    public_turn: Default::default(),
                 };
             }
         }
@@ -3188,6 +3196,7 @@ impl DocState {
             hidden_changes,
             local_inverse,
             undo_turn: Default::default(),
+            public_turn: Default::default(),
         }
     }
 

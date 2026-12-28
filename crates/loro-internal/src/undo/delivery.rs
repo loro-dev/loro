@@ -1,30 +1,61 @@
-//! The order in which undo managers see a document's events.
+//! The order in which a document's notifications are delivered.
 //!
 //! A commit releases the document's locks before its event is delivered, because the
-//! callbacks may use the document. With several threads, events could then reach an undo
-//! manager in another order than the changes were applied, or arrive while an `undo()` on
-//! another thread already works on the changed document. The stacks would hold positions of
-//! another version.
+//! callbacks may use the document. With several threads, events could then arrive in another
+//! order than the changes were applied, which breaks a subscriber that applies deltas and
+//! the positions in an undo manager's stacks.
 //!
-//! [`UndoOrder`] gives each event a turn while the state lock is still held. A thread whose
-//! event is not next leaves a copy and goes on; whoever finishes the turn before delivers
-//! it. So a committing thread never waits for another thread's undo hooks. Only a call on
-//! the undo manager waits ([`UndoOrder::settle`]), and it holds no document lock then.
+//! [`DeliveryOrder`] gives each notification a turn while the state lock is still held. A
+//! thread whose notification is not next leaves a copy and goes on; the thread that finishes
+//! the turn before delivers it. So a thread never waits for another thread's callbacks. Only
+//! an undo waits ([`DeliveryOrder::settle`]), with no document lock held.
+//!
+//! Between taking a turn and delivering it, a thread must not wait for a lock and must not
+//! run other user code: an undo on another thread may be waiting for that turn.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use loro_common::ID;
+
 use crate::event::DocDiff;
-use crate::sync::{thread_mark, AtomicBool, Condvar, Mutex};
+use crate::sync::{thread_mark, Condvar, Mutex};
 use crate::utils::subscription::DeferredPanic;
 
-type Deliver<'a> = &'a mut dyn FnMut(&DocDiff, &mut DeferredPanic);
+pub(crate) enum Notice<'a> {
+    Event(&'a DocDiff),
+    /// The document's peer changed. Its next op gets this id.
+    Peer(ID),
+}
+
+enum Parked {
+    // The copy has no turns of its own.
+    Event(Box<DocDiff>),
+    Peer(ID),
+}
+
+impl Notice<'_> {
+    fn park(&self) -> Parked {
+        match self {
+            Notice::Event(event) => Parked::Event(Box::new((*event).clone())),
+            Notice::Peer(id) => Parked::Peer(*id),
+        }
+    }
+}
+
+impl Parked {
+    fn notice(&self) -> Notice<'_> {
+        match self {
+            Parked::Event(event) => Notice::Event(event),
+            Parked::Peer(id) => Notice::Peer(*id),
+        }
+    }
+}
+
+type Deliver<'a> = &'a mut dyn FnMut(Notice<'_>, &mut DeferredPanic);
 
 #[derive(Default)]
-pub(crate) struct UndoOrder {
-    /// Whether the document ever had an undo manager. Turns are not needed before.
-    enabled: AtomicBool,
+pub(crate) struct DeliveryOrder {
     state: Mutex<OrderState>,
     changed: Condvar,
 }
@@ -32,26 +63,25 @@ pub(crate) struct UndoOrder {
 #[derive(Default)]
 struct OrderState {
     next: u64,
-    turns: VecDeque<Turn>,
-    /// The thread that is calling the managers.
+    turns: VecDeque<OpenTurn>,
+    /// The thread that is running the callbacks of the front turn.
     delivering: Option<usize>,
 }
 
-struct Turn {
+struct OpenTurn {
     id: u64,
     thread: usize,
-    /// Left by its thread for whoever finishes the turn before.
-    parked: Option<Box<DocDiff>>,
+    /// Left by its thread for the one that finishes the turn before.
+    parked: Option<Parked>,
 }
 
 impl OrderState {
-    /// Whether `thread` need not, or must not, wait for the other threads' events.
+    /// Whether `thread` need not, or must not, wait for the open turns.
     fn is_settled_for(&self, thread: usize) -> bool {
         match (self.delivering, self.turns.front()) {
             (None, None) => true,
-            // An undo hook uses the manager that called it.
+            // A callback waiting for its own delivery would never end.
             (Some(delivering), _) => delivering == thread,
-            // Waiting for its own event would never end.
             (None, Some(front)) => front.thread == thread && front.parked.is_none(),
         }
     }
@@ -61,108 +91,128 @@ impl OrderState {
             self.turns.remove(i);
         }
     }
+
+    /// Start the front turn if it was left for this thread.
+    fn start_parked(&mut self) -> Option<(u64, Parked)> {
+        let front = self.turns.front_mut()?;
+        let parked = front.parked.take()?;
+        self.delivering = Some(thread_mark());
+        Some((front.id, parked))
+    }
 }
 
-impl UndoOrder {
-    pub(crate) fn enable(&self) {
-        self.enabled.store(true, Ordering::Release);
-    }
-
+impl DeliveryOrder {
     /// Call it under the state lock.
-    pub(crate) fn assign_turns(self: &Arc<Self>, events: &mut [DocDiff]) {
-        if events.is_empty() || !self.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let thread = thread_mark();
+    pub(crate) fn assign(self: &Arc<Self>) -> Turn {
         let mut state = self.state.lock();
-        for event in events {
-            let id = state.next;
-            state.next += 1;
-            state.turns.push_back(Turn {
-                id,
-                thread,
-                parked: None,
-            });
-            event.undo_turn = UndoTurn(Some((self.clone(), id)));
-        }
+        let id = state.next;
+        state.next += 1;
+        state.turns.push_back(OpenTurn {
+            id,
+            thread: thread_mark(),
+            parked: None,
+        });
+        Turn(Some((self.clone(), id)))
     }
 
-    /// Deliver `event` if it is next, and any that were left for this thread after it.
-    /// Otherwise leave it for the thread that finishes the turn before.
-    pub(crate) fn deliver(&self, event: &DocDiff, panic: &mut DeferredPanic, f: Deliver<'_>) {
-        let Some((_, id)) = &event.undo_turn.0 else {
-            f(event, panic);
+    /// Deliver `notice` if it is next, and then those left for this thread. Otherwise leave
+    /// a copy for the thread that finishes the turn before.
+    pub(crate) fn deliver(
+        &self,
+        mut turn: Turn,
+        notice: Notice<'_>,
+        panic: &mut DeferredPanic,
+        f: Deliver<'_>,
+    ) {
+        let Some((_, id)) = turn.0.take() else {
             return;
         };
         let is_next = |state: &OrderState| {
-            state.delivering.is_none() && state.turns.front().is_some_and(|t| t.id == *id)
+            state.delivering.is_none() && state.turns.front().is_some_and(|t| t.id == id)
         };
         let mut state = self.state.lock();
-        if is_next(&state) {
-            state.delivering = Some(thread_mark());
+        if !is_next(&state) {
+            // Copy without the lock.
             drop(state);
-            f(event, panic);
-            self.finish(*id);
-        } else {
-            drop(state);
-            // The copy has no turn of its own.
-            let copy = Box::new(event.clone());
+            let copy = notice.park();
             state = self.state.lock();
-            if let Some(turn) = state.turns.iter_mut().find(|turn| turn.id == *id) {
-                turn.parked = Some(copy);
+            if !is_next(&state) {
+                if let Some(turn) = state.turns.iter_mut().find(|turn| turn.id == id) {
+                    turn.parked = Some(copy);
+                }
+                // Nobody is left to deliver the front turn if a turn before it was given up.
+                let next = state
+                    .delivering
+                    .is_none()
+                    .then(|| state.start_parked())
+                    .flatten();
+                drop(state);
+                self.deliver_parked(next, panic, f);
+                return;
             }
-            drop(state);
         }
-        self.deliver_parked(panic, f);
+        state.delivering = Some(thread_mark());
+        drop(state);
+        f(notice, panic);
+        let next = self.finish(id);
+        self.deliver_parked(next, panic, f);
     }
 
-    fn finish(&self, id: u64) {
+    /// End a turn and start the next one in one step, so that no other thread sees a parked
+    /// notification without a thread that takes care of it.
+    fn finish(&self, id: u64) -> Option<(u64, Parked)> {
         let mut state = self.state.lock();
         state.remove(id);
         state.delivering = None;
+        let next = state.start_parked();
         drop(state);
         self.changed.notify_all();
+        next
     }
 
-    fn deliver_parked(&self, panic: &mut DeferredPanic, f: Deliver<'_>) {
-        loop {
-            let mut state = self.state.lock();
-            if state.delivering.is_some() {
-                return;
-            }
-            let Some(front) = state.turns.front_mut() else {
-                return;
-            };
-            let id = front.id;
-            let Some(event) = front.parked.take() else {
-                return;
-            };
-            state.delivering = Some(thread_mark());
-            drop(state);
-            f(&event, panic);
-            self.finish(id);
+    fn deliver_parked(
+        &self,
+        mut next: Option<(u64, Parked)>,
+        panic: &mut DeferredPanic,
+        f: Deliver<'_>,
+    ) {
+        while let Some((id, parked)) = next {
+            f(parked.notice(), panic);
+            next = self.finish(id);
         }
     }
 
-    /// Return once the managers have every event of other threads' applied changes.
+    /// Return once every notification of other threads' applied changes is delivered.
     pub(crate) fn settle(&self, f: Deliver<'_>) {
-        if !self.enabled.load(Ordering::Acquire) {
-            return;
-        }
         let thread = thread_mark();
         let mut panic = DeferredPanic::default();
-        loop {
-            self.deliver_parked(&mut panic, &mut *f);
-            let state = self.state.lock();
-            if state.is_settled_for(thread) {
-                break;
+        let mut state = self.state.lock();
+        while !state.is_settled_for(thread) {
+            if state.delivering.is_none() {
+                if let Some(next) = state.start_parked() {
+                    drop(state);
+                    self.deliver_parked(Some(next), &mut panic, &mut *f);
+                    state = self.state.lock();
+                    continue;
+                }
             }
-            let can_deliver = state.delivering.is_none()
-                && state.turns.front().is_some_and(|t| t.parked.is_some());
-            if !can_deliver {
-                drop(self.changed.wait(state).unwrap_or_else(|e| e.into_inner()));
-            }
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        drop(state);
+        panic.resume();
+    }
+
+    /// Deliver what is left for any thread. Never waits.
+    pub(crate) fn drain(&self, f: Deliver<'_>) {
+        let mut panic = DeferredPanic::default();
+        let next = {
+            let mut state = self.state.lock();
+            match state.delivering {
+                None => state.start_parked(),
+                Some(_) => None,
+            }
+        };
+        self.deliver_parked(next, &mut panic, f);
         panic.resume();
     }
 
@@ -171,43 +221,39 @@ impl UndoOrder {
     }
 }
 
-/// An event's place in [`UndoOrder`]. Dropping it undelivered (a rolled back import) gives
-/// the place up, so later events do not wait for it. A clone has no place.
+/// A place in a [`DeliveryOrder`]. Dropping it undelivered gives the place up, so that later
+/// notifications do not wait for it. A clone has no place.
 #[derive(Default)]
-pub(crate) struct UndoTurn(Option<(Arc<UndoOrder>, u64)>);
+pub(crate) struct Turn(Option<(Arc<DeliveryOrder>, u64)>);
 
-impl Clone for UndoTurn {
+impl Turn {
+    pub(crate) fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn take(&mut self) -> Self {
+        Self(self.0.take())
+    }
+}
+
+impl Clone for Turn {
     fn clone(&self) -> Self {
         Self(None)
     }
 }
 
-impl std::fmt::Debug for UndoTurn {
+impl std::fmt::Debug for Turn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("UndoTurn")
+        f.debug_tuple("Turn")
             .field(&self.0.as_ref().map(|(_, id)| id))
             .finish()
     }
 }
 
-impl Drop for UndoTurn {
+impl Drop for Turn {
     fn drop(&mut self) {
-        let Some((order, id)) = self.0.take() else {
-            return;
-        };
-        let mut state = order.state.lock();
-        // A parked copy still has to be delivered, and `finish` removes a turn that is
-        // being delivered.
-        let is_open = state
-            .turns
-            .iter()
-            .position(|t| t.id == id)
-            .is_some_and(|i| {
-                state.turns[i].parked.is_none() && !(i == 0 && state.delivering.is_some())
-            });
-        if is_open {
-            state.remove(id);
-            drop(state);
+        if let Some((order, id)) = self.0.take() {
+            order.state.lock().remove(id);
             order.changed.notify_all();
         }
     }
