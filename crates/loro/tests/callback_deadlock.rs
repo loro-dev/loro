@@ -1084,7 +1084,9 @@ fn a_reply_does_not_join_a_step_of_a_new_peer() {
                 let doc3 = doc2.clone();
                 std::thread::spawn(move || {
                     doc3.set_peer_id(2).unwrap();
-                    ["x", "y", "z"].map(|text| edit(&doc3, text));
+                    for text in ["x", "y", "z"] {
+                        edit(&doc3, text);
+                    }
                 })
                 .join()
                 .unwrap();
