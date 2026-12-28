@@ -113,7 +113,10 @@ The mutex is not fair. A thread that called `diff()` in a loop took the transact
 before a waiting thread woke up, and an edit waited for up to seconds. So a thread that finds
 the lock taken waits for it in the `turnstile` (`lock.rs`), and a barrier
 (`implicit_commit_then_stop`) passes through the turnstile before it locks. A thread in it
-waits for nothing but the lock, so it adds no new way to deadlock.
+waits for nothing but the lock, so it adds no new way to deadlock. The turnstile is
+not fair either: while several threads edit without any pause, `export`, `import` and `diff`
+can wait for tens to hundreds of milliseconds, and those edits get up to about half the
+throughput. A pause of 200 µs between edits is enough to avoid it.
 
 ### Locks of the application
 
