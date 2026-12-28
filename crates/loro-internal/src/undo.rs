@@ -744,6 +744,8 @@ pub(crate) struct UndoManagerInner {
     /// Kept valid across checkouts and peer changes so the next local edit or
     /// undo group always starts from the exact current counter.
     next_counter: Counter,
+    /// How often the peer changed. The counters of an item identify it only for one peer.
+    peer_changes: usize,
     undo_stack: Stack,
     redo_stack: Stack,
     // Also reachable by document-driven budget eviction, which only has Inner.
@@ -1630,24 +1632,29 @@ fn record_checkpoint(
     let lock = MarkedUndoGuard::lock(inner, dirty);
     let span = UndoManagerInner::record_checkpoint_at(&lock, latest_counter, event, None)?;
     let on_push = lock.borrow().on_push.clone()?;
+    let item = (lock.borrow().peer_changes, span);
     let (inner, dirty) = (inner.clone(), dirty.clone());
     Some(Box::new(move |event| {
-        push_meta(&inner, &dirty, UndoOrRedo::Undo, span, &on_push, event)
+        push_meta(&inner, &dirty, UndoOrRedo::Undo, item, &on_push, event)
     }))
 }
 
-/// Call `on_push` for the item of `span` and store what it returns.
+/// Call `on_push` for the item of the span and store what it returns, unless the peer has
+/// changed since `peer_changes`: then the item is gone.
 fn push_meta(
     inner: &SharedInner,
     dirty: &Arc<crate::loro::DocStatsDirty>,
     kind: UndoOrRedo,
-    span: CounterSpan,
+    (peer_changes, span): (usize, CounterSpan),
     on_push: &OnPush,
     event: Option<DiffEvent>,
 ) {
     let meta = on_push(kind, span, event);
     let lock = MarkedUndoGuard::lock(inner, dirty);
     let mut inner = lock.borrow_mut();
+    if inner.peer_changes != peer_changes {
+        return;
+    }
     inner.stack_mut(kind).set_meta(meta, Some(span));
     inner.trim_undo_stack();
 }
@@ -2601,6 +2608,7 @@ thread_local! {
 impl UndoManagerInner {
     fn new(last_counter: Counter, tables: Arc<Mutex<UndoTables>>) -> Self {
         Self {
+            peer_changes: 0,
             next_counter: last_counter,
             undo_stack: Default::default(),
             redo_stack: Default::default(),
@@ -3414,6 +3422,7 @@ impl UndoManager {
                     let mut inner = lock.borrow_mut();
                     inner.in_sync_with = None;
                     inner.next_counter = id.counter;
+                    inner.peer_changes += 1;
                     if inner.group.is_some() {
                         // The stacks were cleared, so an active group starts over from
                         // the new peer's counter, like a group started now.
@@ -3982,6 +3991,7 @@ impl UndoManager {
                     new_counter,
                     inner.on_push.clone(),
                     loop_cursors,
+                    inner.peer_changes,
                 );
                 hooks = Some((on_pop.zip(popped), Some(pushed)));
             } else {
@@ -4024,7 +4034,7 @@ impl UndoManager {
             if let Some((on_pop, (span, meta))) = popped {
                 panic.run(|| on_pop(kind, span, meta));
             }
-            if let Some((start, end, Some(on_push), loop_cursors)) = pushed {
+            if let Some((start, end, Some(on_push), loop_cursors, peer_changes)) = pushed {
                 // The subscribers may have extended the step, or undone it.
                 let opposite = kind.opposite();
                 let span = self
@@ -4042,7 +4052,8 @@ impl UndoManager {
                         meta
                     });
                     let dirty = &doc.stats_dirty;
-                    push_meta(&self.inner, dirty, opposite, span, &on_push, None);
+                    let item = (peer_changes, span);
+                    push_meta(&self.inner, dirty, opposite, item, &on_push, None);
                 });
             }
             panic.run(|| drop(running));

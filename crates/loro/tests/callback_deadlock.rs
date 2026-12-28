@@ -875,3 +875,36 @@ fn an_undo_does_not_take_in_the_edits_of_another_thread() {
         assert_replica(&doc);
     }
 }
+
+/// The counters start again at 0 for a new peer, so its first item looks like that of the old
+/// peer. What a hook returns late must not end up there.
+#[test]
+fn a_late_hook_of_the_old_peer_leaves_the_new_history_alone() {
+    must_return("late hook", || {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        let undo = InnerUndoManager::new(doc.inner());
+        let (entered, wait_entered) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel::<()>();
+        let (entered, wait_release) = (Mutex::new(entered), Mutex::new(wait_release));
+        let calls = AtomicUsize::new(0);
+        undo.set_on_push(Some(Box::new(move |_, _, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) as i64;
+            if call == 0 {
+                entered.lock().unwrap().send(()).unwrap();
+                wait_release.lock().unwrap().recv().unwrap();
+            }
+            let mut meta = loro::UndoItemMeta::new();
+            meta.set_value(call.into());
+            meta
+        })));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || edit(&doc2, "a"));
+        wait_entered.recv().unwrap();
+        doc.set_peer_id(2).unwrap();
+        edit(&doc, "b");
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(undo.top_undo_value(), Some(1.into()));
+    });
+}

@@ -51,7 +51,8 @@ Four rules keep that from deadlocking:
    `held_deliveries` keeps the hooks and the public event until `UndoExclusive` releases the
    gate, also after an error. By then the stacks are complete, so a callback that panics
    cannot leave them behind the document. An item is pushed with empty metadata and
-   `on_push` fills it in (`push_meta`), found by the start of its span.
+   `on_push` fills it in (`push_meta`), found by the start of its span. Counters start
+   again for a new peer, so `peer_changes` tells its items from those of the old one.
 4. **Events have two orders** (`undo/delivery.rs`). `DocState::take_events_to_deliver`
    gives each event a turn in both under the state lock.
    - `UndoOrder`, for the undo managers. Updating them runs no user code, so a thread waits
@@ -89,8 +90,6 @@ What follows for users:
 - The metadata of the item that `on_push` was called for is empty until it returns.
 - `set_peer_id` with pending edits commits them first. What a subscriber of that commit
   writes still gets the old peer id.
-- Two threads that each undo, in an `on_push`, on the manager of the document that the
-  other one is in can still deadlock if the application holds its own locks there.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
 there returns an error or panics; it used to hang in release builds. `undo` and `redo`
