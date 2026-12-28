@@ -9,7 +9,7 @@ the native bindings; JavaScript runs on one thread).
   the document in one could hang forever, even on one thread.
 - A delivery no longer waits for a callback on another thread, and events arrive in the order of
   the changes. `commit()` can return before its event is delivered if another thread is in a
-  callback of the document.
+  callback of the document. The event goes to those who were subscribed when it returned.
 - `undo()` no longer fails when another thread commits or changes the peer id at the same moment.
 - A callback that panics during an undo no longer loses the redo step.
 - Commits made while another thread runs `diff()` no longer lose their events.

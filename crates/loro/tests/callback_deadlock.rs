@@ -908,3 +908,259 @@ fn a_late_hook_of_the_old_peer_leaves_the_new_history_alone() {
         assert_eq!(undo.top_undo_value(), Some(1.into()));
     });
 }
+
+/// Make an edit on another thread and keep that thread in a callback until the returned
+/// function is called.
+fn hold_a_callback(doc: &LoroDoc, origin: &'static str) -> impl FnOnce() {
+    let (entered, wait_entered) = mpsc::channel();
+    let (release, wait_release) = mpsc::channel::<()>();
+    let (entered, wait_release) = (Mutex::new(entered), Mutex::new(wait_release));
+    let id = loro::ContainerTrait::id(&doc.get_map("slow"));
+    let sub = doc.subscribe(
+        &id,
+        Arc::new(move |_| {
+            entered.lock().unwrap().send(()).unwrap();
+            wait_release.lock().unwrap().recv().unwrap();
+        }),
+    );
+    let doc = doc.clone();
+    let thread = std::thread::spawn(move || {
+        doc.get_map("slow").insert("k", 1).unwrap();
+        doc.set_next_commit_origin(origin);
+        doc.commit();
+    });
+    wait_entered.recv().unwrap();
+    move || {
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        drop(sub);
+    }
+}
+
+/// Write a new revision for each local change of the text.
+fn write_revisions(doc: &LoroDoc, commit: bool) -> loro::Subscription {
+    let (doc2, revision) = (doc.clone(), AtomicUsize::new(0));
+    let id = loro::ContainerTrait::id(&doc.get_text("t"));
+    doc.subscribe(
+        &id,
+        Arc::new(move |event| {
+            if event.triggered_by == loro::EventTriggerKind::Local {
+                let revision = revision.fetch_add(1, Ordering::SeqCst) as i64;
+                doc2.get_map("m").insert("revision", revision).unwrap();
+                if commit {
+                    doc2.commit();
+                }
+            }
+        }),
+    )
+}
+
+/// What a subscriber writes in reply to an undo is no new edit, whatever happens meanwhile:
+/// the redo steps stay.
+#[test]
+fn replies_to_an_undo_never_clear_the_redo_steps() {
+    type Meanwhile = fn(&LoroDoc) -> loro::Subscription;
+    let excluded_commit: Meanwhile = |doc| {
+        let doc2 = doc.clone();
+        let id = loro::ContainerTrait::id(&doc.get_text("t"));
+        doc.subscribe(
+            &id,
+            Arc::new(move |_| {
+                doc2.get_map("log").insert("n", 1).unwrap();
+                doc2.set_next_commit_origin("excluded");
+                doc2.commit();
+            }),
+        )
+    };
+    let import: Meanwhile = |doc| {
+        let (doc2, peer) = (doc.clone(), AtomicUsize::new(100));
+        let id = loro::ContainerTrait::id(&doc.get_text("t"));
+        doc.subscribe(
+            &id,
+            Arc::new(move |event| {
+                if event.triggered_by == loro::EventTriggerKind::Local {
+                    let remote = LoroDoc::new();
+                    let peer = peer.fetch_add(1, Ordering::SeqCst);
+                    remote.set_peer_id(peer as u64).unwrap();
+                    edit(&remote, "R");
+                    let updates = remote.export(ExportMode::all_updates()).unwrap();
+                    doc2.import(&updates).unwrap();
+                }
+            }),
+        )
+    };
+    for meanwhile in [excluded_commit, import] {
+        for commit in [true, false] {
+            let doc = LoroDoc::new();
+            let undo = InnerUndoManager::new(doc.inner());
+            undo.add_exclude_origin_prefix("excluded");
+            let _first = meanwhile(&doc);
+            let _second = write_revisions(&doc, commit);
+            for _ in 0..3 {
+                edit(&doc, "a");
+            }
+            // A step that a later reply overwrote has no effect, so its undo returns false.
+            while undo.undo_count() > 0 {
+                undo.undo().unwrap();
+            }
+            assert_eq!(doc.get_text("t").to_string().matches('a').count(), 0);
+            while undo.redo_count() > 0 {
+                undo.redo().unwrap();
+            }
+            assert_eq!(doc.get_text("t").to_string().matches('a').count(), 3);
+            assert_replica(&doc);
+        }
+    }
+}
+
+/// Also if another thread delivers the event of the undo.
+#[test]
+fn a_reply_on_another_thread_belongs_to_the_undo() {
+    for commit in [true, false] {
+        must_return("reply on another thread", move || {
+            let doc = LoroDoc::new();
+            let undo = InnerUndoManager::new(doc.inner());
+            undo.add_exclude_origin_prefix("excluded");
+            edit(&doc, "a");
+            let _sub = write_revisions(&doc, commit);
+            let release = hold_a_callback(&doc, "excluded");
+            assert!(undo.undo().unwrap());
+            release();
+            doc.commit();
+            assert_eq!((undo.undo_count(), undo.redo_count()), (0, 1));
+            assert!(undo.redo().unwrap());
+            assert_eq!(doc.get_text("t").to_string(), "a");
+        });
+    }
+}
+
+/// And if another thread commits the reply, or undoes at the same time.
+#[test]
+fn replies_stay_replies_with_several_threads() {
+    for other_undoes in [true, false] {
+        must_return("replies", move || {
+            for _ in 0..30 {
+                let doc = LoroDoc::new();
+                let undo = InnerUndoManager::new(doc.inner());
+                let _sub = write_revisions(&doc, false);
+                for _ in 0..8 {
+                    edit(&doc, "a");
+                }
+                doc.commit();
+                std::thread::scope(|scope| {
+                    for i in 0..2 {
+                        let (doc, undo) = (&doc, &undo);
+                        scope.spawn(move || {
+                            for _ in 0..8 {
+                                if i == 0 || other_undoes {
+                                    undo.undo().unwrap();
+                                } else {
+                                    doc.commit();
+                                }
+                            }
+                        });
+                    }
+                });
+                while undo.redo().unwrap() {}
+                assert_eq!(doc.get_text("t").to_string(), "aaaaaaaa");
+                assert_replica(&doc);
+            }
+        });
+    }
+}
+
+/// The counters start again for a new peer: its item is not the step that is replied to.
+#[test]
+fn a_reply_does_not_join_a_step_of_a_new_peer() {
+    must_return("new peer", || {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        let undo = InnerUndoManager::new(doc.inner());
+        edit(&doc, "a");
+        undo.undo().unwrap();
+        let (doc2, first) = (doc.clone(), once());
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            if first() {
+                let doc3 = doc2.clone();
+                std::thread::spawn(move || {
+                    doc3.set_peer_id(2).unwrap();
+                    ["x", "y", "z"].map(|text| edit(&doc3, text));
+                })
+                .join()
+                .unwrap();
+                doc2.get_map("m").insert("revision", 1).unwrap();
+                doc2.commit();
+            }
+        }));
+        undo.redo().unwrap();
+        assert_eq!(undo.undo_count(), 3);
+        undo.undo().unwrap();
+        assert_eq!(doc.get_text("t").to_string(), "yxa");
+        assert!(doc.get_map("m").get("revision").is_some());
+    });
+}
+
+/// An event that waits for a callback on another thread goes to those who were subscribed when
+/// `commit` returned, not to those who are when it is delivered.
+#[test]
+fn a_late_event_reaches_the_subscribers_of_its_commit() {
+    must_return("late event", || {
+        let doc = LoroDoc::new();
+        let release = hold_a_callback(&doc, "");
+        let count = || {
+            let count = Arc::new(AtomicUsize::new(0));
+            let count2 = count.clone();
+            let id = loro::ContainerTrait::id(&doc.get_text("t"));
+            let sub = doc.subscribe(
+                &id,
+                Arc::new(move |_| {
+                    count2.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            (count, sub)
+        };
+        let (before, sub) = count();
+        edit(&doc, "a");
+        drop(sub);
+        // It reads the text with the edit, so the event would apply it a second time.
+        let (after, _sub) = count();
+        release();
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        assert_eq!(after.load(Ordering::SeqCst), 0);
+        edit(&doc, "b");
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A reply that comes after an import must not make the step count the import twice.
+#[test]
+fn a_reply_after_an_import_keeps_the_positions_of_the_step() {
+    let doc = LoroDoc::new();
+    let undo = InnerUndoManager::new(doc.inner());
+    edit(&doc, "0123456789");
+    undo.record_new_checkpoint().unwrap();
+    doc.get_text("t").insert(5, "ab").unwrap();
+    doc.commit();
+    let (doc2, first) = (doc.clone(), once());
+    let _sub = doc.subscribe_root(Arc::new(move |_| {
+        if first() {
+            let remote = LoroDoc::new();
+            remote
+                .import(&doc2.export(ExportMode::all_updates()).unwrap())
+                .unwrap();
+            edit(&remote, "RRR");
+            doc2.import(&remote.export(ExportMode::all_updates()).unwrap())
+                .unwrap();
+            doc2.get_map("m").insert("revision", 1).unwrap();
+            doc2.commit();
+        }
+    }));
+    undo.undo().unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "RRR0123456789");
+    undo.redo().unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "RRR01234ab56789");
+    undo.undo().unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "RRR0123456789");
+    assert_replica(&doc);
+}

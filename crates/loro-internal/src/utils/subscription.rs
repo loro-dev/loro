@@ -270,6 +270,23 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
 
 type SubscriberList<Callback> = Vec<(usize, Arc<Subscriber<Callback>>)>;
 
+/// The subscribers at one moment, see [`SubscriberSet::snapshot`]. Dropping it can run user
+/// code: the destructor of a callback that was unsubscribed meanwhile.
+pub(crate) struct SubscriberSnapshot<Callback>(SmallVec<[Arc<Subscriber<Callback>>; 2]>);
+
+impl<Callback> SubscriberSnapshot<Callback> {
+    /// Every subscriber is called even if one panics. The first panic is raised at the end.
+    pub(crate) fn call(&self, f: &mut dyn FnMut(&Callback)) {
+        let mut panic = DeferredPanic::default();
+        for subscriber in &self.0 {
+            if subscriber.active.load(Ordering::Relaxed) {
+                panic.run(|| f(&subscriber.callback));
+            }
+        }
+        panic.resume();
+    }
+}
+
 struct SubscriberSetState<EmitterKey, Callback> {
     subscribers: FxHashMap<EmitterKey, SubscriberList<Callback>>,
     /// The emitters being delivered, each with the thread that delivers it. It only
@@ -465,6 +482,15 @@ where
         panic.run(|| drop((removed, subscribers)));
         panic.resume();
         Ok(())
+    }
+
+    pub(crate) fn snapshot(&self, emitter: &EmitterKey) -> SubscriberSnapshot<Callback> {
+        if self.is_empty_fast() {
+            return SubscriberSnapshot(Default::default());
+        }
+        let state = self.0.state.lock();
+        let list = state.subscribers.get(emitter).into_iter().flatten();
+        SubscriberSnapshot(list.map(|(_, subscriber)| subscriber.clone()).collect())
     }
 
     #[inline]

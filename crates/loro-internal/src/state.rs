@@ -2164,7 +2164,7 @@ impl DocState {
                     diff: unknown_diffs.into(),
                     new_version: Cow::Owned(frontiers.clone()),
                     local_inverse: None,
-                    writer: 0,
+                    undone_by: crate::undo::reply::replying_to(),
                 },
                 DiffMode::Checkout,
             )?;
@@ -2200,7 +2200,7 @@ impl DocState {
                     diff: diff.into(),
                     new_version: Cow::Borrowed(&frontiers),
                     local_inverse: None,
-                    writer: 0,
+                    undone_by: crate::undo::reply::replying_to(),
                 },
                 before,
             );
@@ -3092,7 +3092,7 @@ impl DocState {
                     }],
                     hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
-                    writer: diff0.writer,
+                    undone_by: diff0.undone_by,
                     undo_turn: Default::default(),
                     public_turn: Default::default(),
                     next_id: None,
@@ -3113,12 +3113,8 @@ impl DocState {
         let origin = diffs[0].origin.clone();
         // Several local commits in one event: their inverses chain only if each
         // continues right after the previous one.
-        let writer = diffs[0].writer;
-        let writer = if diffs.iter().all(|x| x.writer == writer) {
-            writer
-        } else {
-            0
-        };
+        let mut undone_by = crate::undo::reply::CommonCause::default();
+        diffs.iter().for_each(|x| undone_by.add(x.undone_by));
         let mut local_inverse = diffs[0].local_inverse.clone();
         for next in diffs[1..].iter() {
             local_inverse =
@@ -3205,7 +3201,7 @@ impl DocState {
             diff,
             hidden_changes,
             local_inverse,
-            writer,
+            undone_by: undone_by.get(),
             undo_turn: Default::default(),
             public_turn: Default::default(),
             next_id: None,

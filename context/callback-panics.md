@@ -61,7 +61,9 @@ Four rules keep that from deadlocking:
      must take no lock it could wait for and run no user code. That is why a barrier renews
      the transaction with the lock it already has.
    - `PublicOrder`, for the public subscribers. Nobody waits for them: a thread that is not
-     next leaves its event for the thread that is delivering. If more than `MAX_LEFT` events
+     next leaves its event, with the subscribers of that moment, for the thread that is
+     delivering. So whoever unsubscribes after `commit()` still gets the event, and whoever
+     subscribes after it does not. If more than `MAX_LEFT` events
      are left, the threads that add to them pause (at most `MAX_PAUSE` each) and take over
      the delivery, so one thread is not stuck with the events of the others.
 
@@ -74,16 +76,23 @@ Every call on the manager that reads or changes its history (`undo`, `can_undo`,
 ran while another thread's commit was applied but not recorded failed with `OutOfBound` or
 `UndoInvalidIdSpan`.
 
-What the subscribers of an undo's event write joins the redo step
-(`UndoManagerInner::undone_steps`), or an app that keeps a derived value would lose its redo
-stack. Threads share the implicit transaction, so the thread that commits may not be the one
-that wrote: `DocDiff::writer` says who wrote, and only the edits of the undoing thread
-join. Taking in another thread's edit would make it impossible to undo.
+What subscribers write in reply to an undo is not a new edit, or an app that keeps a
+derived value would lose its redo stack on each undo. A thread or a time span cannot tell a
+reply from an edit: another thread can deliver the event, commit the reply or edit
+meanwhile. So the event of an undo is marked with its manager (`undo/reply.rs`,
+`DocDiff::undone_by`), and what a thread writes or imports while it delivers a marked event
+is marked too. A transaction that also has other edits is an ordinary edit.
+`UndoManagerInner::record_reply` adds a reply to the step that the last undo pushed. If
+another change in between touches a container of the step or of the reply, the step would be
+rebased over that change twice. Then the reply is taken like a commit with an excluded
+origin. Either way it never becomes a step and never clears the redo stack. A step whose
+values such a reply overwrote has no effect, so its undo or redo returns `false`.
 
 What follows for users:
 
 - `commit()` can return before its event is delivered, if another thread is in a callback
-  of this document. That thread delivers the event.
+  of this document. That thread delivers the event. The callback can then run after its
+  `Subscription` was dropped.
 - Two threads can run the same local-update, peer-id or pre-commit callback at the same
   time, which `Send + Sync` allows. One that returns `false` may still be running on
   another thread.
@@ -131,7 +140,7 @@ excluded origins before committing to skip an edit. Doing either in the
 callback affects later commits. Calling `clear()` there also removes the
 current step.
 
-Public subscribers are selected at delivery. For example, if a text
+Public subscribers are selected at delivery, unless the event is left for another thread. For example, if a text
 callback subscribes to the map, commits to it and drops the subscription
 before returning, the temporary subscriber misses the queued map event.
 A subscriber added after that commit but before delivery can receive it.

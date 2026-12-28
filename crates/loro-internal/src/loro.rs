@@ -1167,7 +1167,7 @@ impl LoroDoc {
                 by: EventTriggerKind::Import,
                 new_version: Cow::Owned(oplog.frontiers().clone()),
                 local_inverse: None,
-                writer: 0,
+                undone_by: crate::undo::reply::replying_to(),
             },
             diff_mode,
         );
@@ -2791,7 +2791,7 @@ impl LoroDoc {
                         diff: Cow::Owned(diff),
                         new_version: Cow::Owned(before_batch.clone()),
                         local_inverse: None,
-                        writer: 0,
+                        undone_by: crate::undo::reply::replying_to(),
                     },
                     diff_mode,
                 )
@@ -4467,7 +4467,7 @@ impl LoroDoc {
                 by: triggered_by,
                 new_version: Cow::Owned(frontiers.clone()),
                 local_inverse: None,
-                writer: 0,
+                undone_by: crate::undo::reply::replying_to(),
             },
             diff_mode,
         )?;

@@ -33,6 +33,7 @@ pub(crate) mod movable_list;
 pub(crate) mod ownership;
 pub(crate) mod provenance;
 pub(crate) mod remap;
+pub(crate) mod reply;
 #[cfg(test)]
 mod split_span_tests;
 pub(crate) mod text_styles;
@@ -739,6 +740,15 @@ pub type OnPush = Box<
 /// by an undo/redo call because it would change nothing (`dead_steps`).
 pub type OnPop = Box<dyn Fn(UndoOrRedo, CounterSpan, UndoItemMeta) + Send + Sync>;
 
+/// The item for the opposite direction that an undo/redo pushed. What its subscribers write
+/// joins it.
+#[derive(Debug, Clone, Copy)]
+struct UndoneStep {
+    kind: UndoOrRedo,
+    start: Counter,
+    peer_changes: usize,
+}
+
 pub(crate) struct UndoManagerInner {
     /// End counter of the current peer's last processed op in the oplog.
     /// Kept valid across checkouts and peer changes so the next local edit or
@@ -759,11 +769,8 @@ pub(crate) struct UndoManagerInner {
     /// own ops, whose inverse is the opposite stack's item. `None` once one
     /// was missing.
     processing_inverses: Option<Vec<Arc<LocalInverse>>>,
-    /// One entry per undo/redo whose subscribers are being called: the thread, the stack that
-    /// got the opposite step, and the start of the step. What the subscribers commit in reply
-    /// joins the step ([`Self::extend_undone_step`]). Several threads can be at it, and one
-    /// thread several times (an undo in a callback of an undo).
-    undone_steps: Vec<(usize, UndoOrRedo, Counter)>,
+    /// The item that the last undo/redo pushed.
+    undone_step: Option<UndoneStep>,
     paused: bool,
     /// The document state's version that the stacks are in sync with: every
     /// change of the state up to it reached them as an event (a local commit,
@@ -2617,7 +2624,7 @@ impl UndoManagerInner {
             provenance_removed: provenance::RemovedSpans::None,
             processing_undo: false,
             processing_inverses: None,
-            undone_steps: Vec::new(),
+            undone_step: None,
             paused: false,
             in_sync_with: None,
             merge_interval_in_ms: 0,
@@ -2806,35 +2813,58 @@ impl UndoManagerInner {
         has_on_push.then_some(span)
     }
 
-    /// Add a commit to the step that an undo/redo on this thread just pushed, if a
-    /// subscriber of that undo/redo made it. An app that writes a revision or a derived
-    /// value whenever the document changes would otherwise lose the redo stack on each undo.
-    fn extend_undone_step(&mut self, event: &DiffEvent, latest_counter: Counter) -> bool {
-        // Not the edits of another thread that this one happened to commit: they are a step
-        // of their own.
-        let writer = event.event_meta.writer;
-        let own = self.undone_steps.iter().rev().find(|x| x.0 == writer);
-        let Some(&(_, kind, start)) = own else {
-            return false;
-        };
-        let span = CounterSpan::new(self.next_counter, latest_counter);
-        if span.start >= span.end
-            || self.stack(kind).peek_top_span().map(|top| top.start) != Some(start)
-        {
-            return false;
-        }
+    /// Add a commit that replies to an undo/redo (see [`reply`]) to the step it pushed, or to
+    /// that of a later call. If that is not possible, take it like a commit with an excluded
+    /// origin: a reply is never a step of its own and never clears the redo stack.
+    fn record_reply(&mut self, event: &DiffEvent, latest_counter: Counter) {
         let changes = event.event_meta;
-        let inverse = match &changes.local_inverse {
-            Some(inverse) if inverse.span.counter == span => StepInverse::Recorded(inverse.clone()),
-            _ => StepInverse::Checkout(text_styles_from_diff(Some(changes))),
-        };
-        let is_merged = self
-            .stack_mut(kind)
-            .try_merge_top_from_events(span, changes, &inverse, None);
+        let span = CounterSpan::new(self.next_counter, latest_counter);
+        let step = self.undone_step.filter(|step| {
+            step.peer_changes == self.peer_changes
+                && span.start < span.end
+                && self.stack(step.kind).peek_top_span().map(|top| top.start) == Some(step.start)
+        });
+        let is_merged = step.is_some_and(|step| {
+            let inverse = match &changes.local_inverse {
+                Some(inverse) if inverse.span.counter == span => {
+                    StepInverse::Recorded(inverse.clone())
+                }
+                _ => StepInverse::Checkout(text_styles_from_diff(Some(changes))),
+            };
+            // Other changes may have come in between. The reply still joins the step if they
+            // touch no container of either. Otherwise they would be between two spans of one
+            // step and after it, and the step would be rebased over them twice.
+            let mut group = UndoGroup::new(span.start);
+            if let Some(item) = self.stack(step.kind).top_item() {
+                group
+                    .affected_cids
+                    .extend(item.affected_cids.iter().cloned());
+            }
+            group
+                .affected_cids
+                .extend(changes.changes_for_undo().map(|x| x.id.clone()));
+            self.stack_mut(step.kind).try_merge_top_from_events(
+                span,
+                changes,
+                &inverse,
+                Some(&group),
+            )
+        });
         if is_merged {
             self.next_counter = latest_counter;
+        } else {
+            self.record_excluded(changes, latest_counter);
         }
-        is_merged
+    }
+
+    /// Paused and excluded-origin edits are not recorded as undo steps, but their effects must
+    /// be composed into both stacks so transforms stay correct, and `next_counter` must advance
+    /// so the next recorded item does not fold these edits into its span.
+    fn record_excluded(&mut self, changes: &DocDiff, latest_counter: Counter) {
+        self.compose_remote_event(changes, None);
+        self.shrink_to_fit();
+        // Lower: see `record_checkpoint_at`.
+        self.next_counter = self.next_counter.max(latest_counter);
     }
 
     fn collect_live_spans(&self) -> SmallVec<[provenance::NonEmptySpan; 16]> {
@@ -3396,6 +3426,10 @@ impl UndoManager {
         unreachable!()
     }
 
+    fn id(&self) -> reply::UndoneBy {
+        reply::UndoneBy(Arc::as_ptr(&self.inner) as usize)
+    }
+
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
         MarkedUndoGuard::lock(&self.inner, &self.doc.stats_dirty)
     }
@@ -3473,22 +3507,19 @@ impl UndoManager {
                             .exclude_origin_prefixes
                             .iter()
                             .any(|x| event.event_meta.origin.starts_with(&**x));
+                        let latest_counter = id.counter + 1;
+                        let id = reply::UndoneBy(Arc::as_ptr(&inner_clone) as usize);
+                        let is_reply = event.event_meta.undone_by == Some(id);
                         if is_paused || should_exclude {
-                            // Paused and excluded-origin edits are not recorded as
-                            // undo steps, but their effects must be composed into
-                            // both stacks so transforms stay correct, and
-                            // next_counter must advance so the next recorded item
-                            // does not fold these edits into its span.
-                            let mut inner = lock.borrow_mut();
-                            inner.compose_remote_event(event.event_meta, None);
-                            inner.shrink_to_fit();
-                            // Lower: see `record_checkpoint_at`.
-                            inner.next_counter = inner.next_counter.max(id.counter + 1);
-                        } else if !lock.borrow_mut().extend_undone_step(&event, id.counter + 1) {
+                            lock.borrow_mut()
+                                .record_excluded(event.event_meta, latest_counter);
+                        } else if is_reply {
+                            lock.borrow_mut().record_reply(&event, latest_counter);
+                        } else {
                             return record_checkpoint(
                                 &inner_clone,
                                 &dirty,
-                                id.counter + 1,
+                                latest_counter,
                                 Some(&event),
                             );
                         }
@@ -3712,6 +3743,8 @@ impl UndoManager {
         }
         let doc = &self.doc.clone();
         let exclusive = self.lock_exclusive(true)?;
+        // Marks the commit of this step, and with that the replies of its subscribers.
+        let reply = reply::reply_scope(Some(self.id()));
         // When in the undo/redo loop, the new undo/redo stack item should restore the selection
         // to the state it was in before the item that was popped two steps ago from the stack.
         //
@@ -3993,6 +4026,11 @@ impl UndoManager {
                     loop_cursors,
                     inner.peer_changes,
                 );
+                inner.undone_step = Some(UndoneStep {
+                    kind: kind.opposite(),
+                    start: end_counter,
+                    peer_changes: inner.peer_changes,
+                });
                 hooks = Some((on_pop.zip(popped), Some(pushed)));
             } else {
                 let inner = self.lock_inner();
@@ -4009,25 +4047,8 @@ impl UndoManager {
         }
 
         // The subscribers of the step first, so that `on_pop` can restore a selection.
-        let undone_step = hooks.as_ref().and_then(|(_, pushed)| {
-            let (start, ..) = pushed.as_ref()?;
-            Some((crate::sync::thread_mark(), kind.opposite(), *start))
-        });
-        if let Some(step) = undone_step {
-            self.lock_inner().borrow_mut().undone_steps.push(step);
-        }
+        drop(reply);
         panic.run(|| drop(exclusive));
-        if hooks.is_some() && self.doc.has_own_pending_edits() {
-            // A subscriber wrote without a commit. That belongs to the step as well.
-            panic.run(|| self.doc.with_barrier(|| {}));
-        }
-        if let Some((thread, ..)) = undone_step {
-            // The last one of this thread: nested calls have removed theirs.
-            let inner = self.lock_inner();
-            let steps = &mut inner.borrow_mut().undone_steps;
-            let index = steps.iter().rposition(|x| x.0 == thread);
-            steps.remove(index.expect("only this thread removes its steps"));
-        }
         if let Some((popped, pushed)) = hooks {
             // What the hooks commit is delivered after both of them.
             let running = doc.observer.run_hooks();

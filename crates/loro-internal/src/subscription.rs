@@ -5,7 +5,8 @@ use super::{
 use crate::{
     container::idx::ContainerIdx,
     undo::delivery::{PublicOrder, Turn, UndoOrder},
-    utils::subscription::{DeferredPanic, SubscriberSet},
+    undo::reply::reply_scope,
+    utils::subscription::{DeferredPanic, SubscriberSet, SubscriberSnapshot},
     ContainerDiff, LoroDoc, Subscription,
 };
 use loro_common::FxHashMap;
@@ -84,8 +85,23 @@ pub(crate) type HookCall = Box<dyn for<'a> FnOnce(Option<DiffEvent<'a>>) + Send>
 /// Updates a manager. It must not run user code: that goes into the [`HookCall`].
 pub(crate) type ManagerCallback =
     Box<dyn for<'a> Fn(ManagerNotice<'a>) -> Option<HookCall> + Send + Sync>;
-/// The hooks to call for an event, by its index in the events of the same delivery.
-pub(crate) type HookCalls = Vec<(usize, HookCall)>;
+/// The hooks to call for some events.
+#[derive(Default)]
+pub(crate) struct HookCalls {
+    /// Each with the index of its event.
+    calls: Vec<(usize, HookCall)>,
+    /// The managers that were updated. If one was dropped meanwhile, these are the last
+    /// references to its hooks, whose destructors must not run where others wait for it.
+    _managers: SmallVec<[SubscriberSnapshot<ManagerCallback>; 1]>,
+}
+
+type EventIndexes = SmallVec<[usize; 1]>;
+
+/// The public subscribers of an event at one moment, each container with its changes.
+pub(crate) struct Recipients {
+    containers: Vec<(ContainerIdx, EventIndexes, SubscriberSnapshot<Subscriber>)>,
+    root: SubscriberSnapshot<Subscriber>,
+}
 
 #[derive(Default)]
 struct ObserverInner {
@@ -221,7 +237,7 @@ impl Observer {
         events: &mut [DocDiff],
         peers: &mut [(ID, Turn<UndoOrder>)],
     ) -> HookCalls {
-        let mut hooks = HookCalls::new();
+        let mut hooks = HookCalls::default();
         let order = &self.inner.undo_order;
         // All turns of this thread, in order: a later one would wait for an earlier one.
         let mut peers = peers.iter_mut().peekable();
@@ -258,13 +274,12 @@ impl Observer {
         event: usize,
         hooks: &mut HookCalls,
     ) {
-        self.inner
-            .managers
-            .retain(&(), &mut |callback| {
-                hooks.extend(callback(notice()).map(|hook| (event, hook)));
-                true
-            })
-            .expect("a manager does not emit events");
+        let managers = self.inner.managers.snapshot(&());
+        managers.call(&mut |callback| {
+            let hook = callback(notice());
+            hooks.calls.extend(hook.map(|hook| (event, hook)));
+        });
+        hooks._managers.push(managers);
     }
 
     /// Deliver events in order. The undo managers get all of them before the first
@@ -298,8 +313,9 @@ impl Observer {
     }
 
     fn call_hooks(events: &[DocDiff], hooks: HookCalls, panic: &mut DeferredPanic) {
-        for (i, hook) in hooks {
+        for (i, hook) in hooks.calls {
             let event = &events[i];
+            let _reply = reply_scope(event.undone_by);
             let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
             panic.run(|| {
                 hook(Some(DiffEvent {
@@ -361,75 +377,115 @@ impl Observer {
     }
 
     fn deliver_public(&self, event: DocDiff, panic: &mut DeferredPanic) {
-        self.inner
-            .public_order
-            .deliver(event, &mut |event| self.emit_inner(event, panic));
+        self.inner.public_order.deliver(
+            event,
+            &|event| self.recipients(event),
+            &mut |event, recipients| {
+                match &recipients {
+                    Some(recipients) => self.emit_to(&event, recipients, panic),
+                    None => self.emit_inner(&event, panic),
+                }
+                // It may hold the last reference to a callback.
+                panic.run(|| drop(recipients));
+            },
+        );
     }
 
-    /// Run without the queue lock. A subscriber panic is raised after draining.
-    fn emit_inner(&self, doc_diff: &DocDiff, panic: &mut DeferredPanic) {
-        let inner = &self.inner;
-        if self.has_no_public_subscriber() {
-            return;
+    /// The changes of `event` for each subscribed container.
+    fn container_changes(&self, event: &DocDiff) -> FxHashMap<ContainerIdx, EventIndexes> {
+        let mut changes: FxHashMap<ContainerIdx, EventIndexes> = Default::default();
+        if self.inner.container_subs.is_empty_fast() {
+            return changes;
         }
-        let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
-            Default::default();
-        if !inner.container_subs.is_empty_fast() {
-            // Resolve ancestors BEFORE locking `container_subs` so `container_subs`'s mutex
-            // stays a leaf lock and never nests over `arena` / `kv` / `change_store`.
-            let mut candidates: SmallVec<[(usize, ContainerIdx); 8]> = SmallVec::new();
-            for (diff_idx, container_diff) in doc_diff.diff.iter().enumerate() {
-                self.arena
-                    .with_ancestors(container_diff.idx, |ancestor, _| {
-                        candidates.push((diff_idx, ancestor));
-                    });
-            }
-            if !candidates.is_empty() {
-                inner.container_subs.with_included_checker(|may_include| {
+        // Resolve ancestors BEFORE locking `container_subs` so `container_subs`'s mutex
+        // stays a leaf lock and never nests over `arena` / `kv` / `change_store`.
+        let mut candidates: SmallVec<[(usize, ContainerIdx); 8]> = SmallVec::new();
+        for (diff_idx, container_diff) in event.diff.iter().enumerate() {
+            self.arena
+                .with_ancestors(container_diff.idx, |ancestor, _| {
+                    candidates.push((diff_idx, ancestor));
+                });
+        }
+        if !candidates.is_empty() {
+            self.inner
+                .container_subs
+                .with_included_checker(|may_include| {
                     for (diff_idx, ancestor) in candidates {
                         if may_include(&ancestor) {
-                            container_events_map
-                                .entry(ancestor)
-                                .or_default()
-                                .push(&doc_diff.diff[diff_idx]);
+                            changes.entry(ancestor).or_default().push(diff_idx);
                         }
                     }
                 });
-            }
         }
+        changes
+    }
 
-        for (container_idx, container_diffs) in container_events_map {
+    fn recipients(&self, event: &DocDiff) -> Recipients {
+        let changes = self.container_changes(event).into_iter();
+        Recipients {
+            containers: changes
+                .map(|(idx, diffs)| (idx, diffs, self.inner.container_subs.snapshot(&idx)))
+                .collect(),
+            root: self.inner.root_subs.snapshot(&()),
+        }
+    }
+
+    fn call_container(
+        &self,
+        callback: &Subscriber,
+        idx: ContainerIdx,
+        at: &[usize],
+        event: &DocDiff,
+    ) {
+        let changes: SmallVec<[&ContainerDiff; 1]> = at.iter().map(|i| &event.diff[*i]).collect();
+        callback(DiffEvent {
+            current_target: Some(self.arena.get_container_id(idx).unwrap()),
+            events: &changes,
+            event_meta: event,
+        });
+    }
+
+    fn call_root(callback: &Subscriber, event: &DocDiff) {
+        let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
+        callback(DiffEvent {
+            current_target: None,
+            events: &changes,
+            event_meta: event,
+        });
+    }
+
+    /// Deliver an event that was left for this thread. A subscriber panic is raised after
+    /// draining.
+    fn emit_to(&self, event: &DocDiff, recipients: &Recipients, panic: &mut DeferredPanic) {
+        let _reply = reply_scope(event.undone_by);
+        for (idx, at, subscribers) in &recipients.containers {
+            panic.run(|| subscribers.call(&mut |x| self.call_container(x, *idx, at, event)));
+        }
+        panic.run(|| recipients.root.call(&mut |x| Self::call_root(x, event)));
+    }
+
+    /// Run without the queue lock. A subscriber panic is raised after draining.
+    fn emit_inner(&self, event: &DocDiff, panic: &mut DeferredPanic) {
+        if self.has_no_public_subscriber() {
+            return;
+        }
+        let _reply = reply_scope(event.undone_by);
+        for (idx, at) in self.container_changes(event) {
             panic.run(|| {
-                inner
+                self.inner
                     .container_subs
-                    .retain(&container_idx, &mut |callback| {
-                        (callback)(DiffEvent {
-                            current_target: Some(
-                                self.arena.get_container_id(container_idx).unwrap(),
-                            ),
-                            events: &container_diffs,
-                            event_meta: doc_diff,
-                        });
+                    .retain(&idx, &mut |callback| {
+                        self.call_container(callback, idx, &at, event);
                         true
                     })
                     .unwrap()
             });
         }
-
-        let diff = doc_diff;
-        if self.inner.root_subs.is_empty_fast() {
-            return;
-        }
-        let mut events: Option<SmallVec<[&ContainerDiff; 4]>> = None;
         panic.run(|| {
             self.inner
                 .root_subs
                 .retain(&(), &mut |callback| {
-                    callback(DiffEvent {
-                        current_target: None,
-                        events: events.get_or_insert_with(|| diff.diff.iter().collect()),
-                        event_meta: diff,
-                    });
+                    Self::call_root(callback, event);
                     true
                 })
                 .unwrap()

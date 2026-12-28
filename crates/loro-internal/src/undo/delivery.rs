@@ -11,13 +11,15 @@
 //!   returns. Between taking a turn and delivering it, a thread must not wait for the
 //!   transaction lock and must not run user code, or this wait could deadlock.
 //! - [`PublicOrder`], for the public subscribers. They can do anything, so nobody waits for
-//!   them. A thread that is not next leaves its event for the thread that is.
+//!   them. A thread that is not next leaves its event for the thread that is, with the
+//!   subscribers of that moment: whoever subscribes later already sees the change.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::event::DocDiff;
+use crate::subscription::Recipients;
 use crate::sync::{thread_mark, Condvar, Mutex, MutexGuard};
 
 pub(crate) trait Order {
@@ -137,17 +139,19 @@ const MAX_LEFT: usize = 16;
 /// They slow down by at most this per event: the callback may need a lock they hold.
 const MAX_PAUSE: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct PublicOrder {
     state: Mutex<PublicTurns>,
     changed: Condvar,
 }
 
-#[derive(Debug, Default)]
+type Left = Box<(DocDiff, Recipients)>;
+
+#[derive(Default)]
 struct PublicTurns {
     next: u64,
     /// The open turns, each with its event once its thread has left it for another one.
-    open: VecDeque<(u64, Option<Box<DocDiff>>)>,
+    open: VecDeque<(u64, Option<Left>)>,
     left: usize,
     is_delivering: bool,
     /// Threads that slow down. They can take over.
@@ -155,8 +159,12 @@ struct PublicTurns {
 }
 
 impl PublicTurns {
+    fn is_next(&self, id: u64) -> bool {
+        !self.is_delivering && self.open.front().is_some_and(|(front, _)| *front == id)
+    }
+
     /// Start the front turn if its event was left for another thread.
-    fn start_left(&mut self) -> Option<(u64, Box<DocDiff>)> {
+    fn start_left(&mut self) -> Option<(u64, Left)> {
         if self.is_delivering {
             return None;
         }
@@ -166,6 +174,12 @@ impl PublicTurns {
         self.left -= 1;
         self.is_delivering = true;
         Some((id, event))
+    }
+}
+
+impl std::fmt::Debug for PublicOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicOrder").finish_non_exhaustive()
     }
 }
 
@@ -180,26 +194,39 @@ impl PublicOrder {
     }
 
     /// Deliver `event` with `f` if it is next, and then the events left for this thread.
-    /// Otherwise leave it. `f` must not panic.
-    pub(crate) fn deliver(&self, mut event: DocDiff, f: &mut dyn FnMut(&DocDiff)) {
+    /// Otherwise leave it for its `recipients`. `f` must not panic.
+    pub(crate) fn deliver(
+        &self,
+        mut event: DocDiff,
+        recipients: &dyn Fn(&DocDiff) -> Recipients,
+        f: &mut dyn FnMut(DocDiff, Option<Recipients>),
+    ) {
         let mut turn = event.public_turn.take();
         let Some((_, id)) = turn.0.take() else {
-            f(&event);
+            f(event, None);
             return;
         };
         let mut state = self.state.lock();
-        if state.is_delivering || state.open.front().is_none_or(|(front, _)| *front != id) {
-            if let Some((_, left)) = state.open.iter_mut().find(|(open, _)| *open == id) {
-                *left = Some(Box::new(event));
-                state.left += 1;
+        let mut found = None;
+        if !state.is_next(id) {
+            drop(state);
+            // It takes other locks.
+            let recipients = recipients(&event);
+            state = self.state.lock();
+            if !state.is_next(id) {
+                if let Some((_, left)) = state.open.iter_mut().find(|(open, _)| *open == id) {
+                    *left = Some(Box::new((event, recipients)));
+                    state.left += 1;
+                }
+                let state = self.pause(state);
+                self.deliver_left(state, f);
+                return;
             }
-            let state = self.pause(state);
-            self.deliver_left(state, f);
-            return;
+            found = Some(recipients);
         }
         state.is_delivering = true;
         drop(state);
-        f(&event);
+        f(event, found);
         let state = self.finish(id);
         if state.paused == 0 {
             self.deliver_left(state, f);
@@ -229,11 +256,12 @@ impl PublicOrder {
     fn deliver_left<'a>(
         &'a self,
         mut state: MutexGuard<'a, PublicTurns>,
-        f: &mut dyn FnMut(&DocDiff),
+        f: &mut dyn FnMut(DocDiff, Option<Recipients>),
     ) {
-        while let Some((id, event)) = state.start_left() {
+        while let Some((id, left)) = state.start_left() {
             drop(state);
-            f(&event);
+            let (event, recipients) = *left;
+            f(event, Some(recipients));
             state = self.finish(id);
             if state.paused > 0 {
                 // `finish` woke a thread that takes over. So no thread delivers the events

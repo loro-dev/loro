@@ -154,9 +154,8 @@ pub struct DocDiff {
     /// The inverse of the local commits in this event, when an undo manager
     /// asked for it and they are contiguous. See [`crate::undo::LocalInverse`].
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,
-    /// The thread that wrote all local edits in this event (`thread_mark`), 0 if unknown
-    /// or several did.
-    pub(crate) writer: usize,
+    /// Set if an undo/redo made this change or it is a reply to one, see `undo::reply`.
+    pub(crate) undone_by: Option<crate::undo::reply::UndoneBy>,
     /// This event's place in the order the undo managers get events.
     pub(crate) undo_turn: crate::undo::delivery::Turn<crate::undo::delivery::UndoOrder>,
     /// This event's place in the order the public subscribers get events.
@@ -200,9 +199,8 @@ pub(crate) struct InternalDocDiff<'a> {
     pub(crate) new_version: Cow<'a, Frontiers>,
     /// For a local commit with an undo manager attached: its inverse.
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,
-    /// The thread that wrote all local edits in this event (`thread_mark`), 0 if unknown
-    /// or several did.
-    pub(crate) writer: usize,
+    /// Set if an undo/redo made this change or it is a reply to one, see `undo::reply`.
+    pub(crate) undone_by: Option<crate::undo::reply::UndoneBy>,
 }
 
 impl InternalDocDiff<'_> {
@@ -213,7 +211,7 @@ impl InternalDocDiff<'_> {
             diff: Cow::Owned((*self.diff).to_owned()),
             new_version: Cow::Owned((*self.new_version).to_owned()),
             local_inverse: self.local_inverse,
-            writer: self.writer,
+            undone_by: self.undone_by,
         }
     }
 

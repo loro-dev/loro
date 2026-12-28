@@ -106,14 +106,6 @@ impl crate::LoroDoc {
         self.txn.lock().as_ref().is_some_and(|txn| !txn.is_empty())
     }
 
-    /// Whether this thread wrote all of the edits that are not committed yet.
-    pub(crate) fn has_own_pending_edits(&self) -> bool {
-        self.txn
-            .lock()
-            .as_ref()
-            .is_some_and(|txn| !txn.is_empty() && txn.writer.mark() == crate::sync::thread_mark())
-    }
-
     pub(crate) fn has_post_commit_work(&self, events: &[DocDiff], id_span: IdSpan) -> bool {
         !events.is_empty()
             || (id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast())
@@ -147,12 +139,14 @@ impl crate::LoroDoc {
         // A panicking subscriber must not drop the other events, nor the
         // local update of this commit, which apps send to their peers.
         let mut panic = DeferredPanic::default();
+        let undone_by = post_commit.events.last().and_then(|x| x.undone_by);
         panic.run(|| self.observer.emit_notified(post_commit.events, hooks));
 
         if id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast() {
             let bytes = post_commit
                 .local_update
                 .unwrap_or_else(|| export_fast_updates_in_range(&self.oplog.lock(), &[id_span]));
+            let _reply = crate::undo::reply::reply_scope(undone_by);
             panic.run(|| self.local_update_subs.emit(&(), bytes));
         }
         panic.resume();
@@ -297,34 +291,8 @@ pub struct Transaction {
     /// Set while an undo/redo step writes into this transaction; see
     /// [`RestoreRecorder`].
     restores: Option<Box<RestoreRecorder>>,
-    writer: Writer,
-}
-
-/// Which threads wrote the ops of a transaction. Threads share the implicit transaction of
-/// a document, so the one that commits may not have written them.
-#[derive(Debug, Clone, Copy)]
-enum Writer {
-    None,
-    One(usize),
-    Several,
-}
-
-impl Writer {
-    fn add(&mut self, thread: usize) {
-        *self = match *self {
-            Writer::None => Writer::One(thread),
-            Writer::One(other) if other == thread => return,
-            _ => Writer::Several,
-        };
-    }
-
-    /// `thread_mark` of the only writer, 0 if there is none.
-    fn mark(self) -> usize {
-        match self {
-            Writer::One(thread) => thread,
-            Writer::None | Writer::Several => 0,
-        }
-    }
+    /// Whether all ops are made by an undo/redo or in reply to it.
+    undone_by: crate::undo::reply::CommonCause,
 }
 
 /// In-container target of a restoring value write (`Restores::value`), paired
@@ -1006,7 +974,7 @@ impl Transaction {
             budget_scope_linear_bytes: crate::memory::wasm_linear_memory_bytes(),
             local_inverse: LocalInverseRecorder::Unknown,
             restores: None,
-            writer: Writer::None,
+            undone_by: Default::default(),
         })
     }
 
@@ -1386,7 +1354,7 @@ impl Transaction {
             Frontiers::from_id(last_id),
             diff.map(|arr| InternalDocDiff {
                 local_inverse,
-                writer: self.writer.mark(),
+                undone_by: self.undone_by.get(),
                 by: crate::event::EventTriggerKind::Local,
                 origin: self.origin.clone(),
                 diff: Cow::Owned(
@@ -1789,7 +1757,7 @@ impl Transaction {
             .local_ops_payload_bytes
             .saturating_add(op.payload_heap_bytes());
         self.local_ops.push(op);
-        self.writer.add(crate::sync::thread_mark());
+        self.undone_by.add(crate::undo::reply::replying_to());
         Ok(())
     }
 
