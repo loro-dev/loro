@@ -81,7 +81,9 @@ derived value would lose its redo stack on each undo. A thread or a time span ca
 reply from an edit: another thread can deliver the event, commit the reply or edit
 meanwhile. So the event of an undo is marked with its manager (`undo/reply.rs`,
 `DocDiff::undone_by`), and what a thread writes or imports while it delivers a marked event
-is marked too. A transaction that also has other edits is an ordinary edit.
+is marked too. A transaction that also has other edits is an ordinary edit, so `perform`
+commits a reply that its subscribers left pending. (One that another thread writes later,
+because it delivers the event, can still join the next edit.)
 `UndoManagerInner::record_reply` adds a reply to the step that the last undo pushed. If
 another change in between touches a container of the step or of the reply, the step would be
 rebased over that change twice. Then the reply is taken like a commit with an excluded

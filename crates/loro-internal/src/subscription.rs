@@ -92,7 +92,7 @@ pub(crate) struct HookCalls {
     calls: Vec<(usize, HookCall)>,
     /// The managers that were updated. If one was dropped meanwhile, these are the last
     /// references to its hooks, whose destructors must not run where others wait for it.
-    _managers: SmallVec<[SubscriberSnapshot<ManagerCallback>; 1]>,
+    managers: SmallVec<[SubscriberSnapshot<ManagerCallback>; 1]>,
 }
 
 type EventIndexes = SmallVec<[usize; 1]>;
@@ -279,7 +279,7 @@ impl Observer {
             let hook = callback(notice());
             hooks.calls.extend(hook.map(|hook| (event, hook)));
         });
-        hooks._managers.push(managers);
+        hooks.managers.push(managers);
     }
 
     /// Deliver events in order. The undo managers get all of them before the first
@@ -313,7 +313,8 @@ impl Observer {
     }
 
     fn call_hooks(events: &[DocDiff], hooks: HookCalls, panic: &mut DeferredPanic) {
-        for (i, hook) in hooks.calls {
+        let HookCalls { calls, managers } = hooks;
+        for (i, hook) in calls {
             let event = &events[i];
             let _reply = reply_scope(event.undone_by);
             let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
@@ -325,6 +326,8 @@ impl Observer {
                 }))
             });
         }
+        // It may hold the last reference to a hook.
+        panic.run(|| drop(managers));
     }
 
     /// Call hooks while the returned guard lives. `None` if this thread is in one already.

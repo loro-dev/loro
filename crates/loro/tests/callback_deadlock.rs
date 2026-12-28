@@ -1166,3 +1166,71 @@ fn a_reply_after_an_import_keeps_the_positions_of_the_step() {
     assert_eq!(doc.get_text("t").to_string(), "RRR0123456789");
     assert_replica(&doc);
 }
+
+/// A reply that is not committed must not become a part of the next edit, or undoing that edit
+/// would revert the derived value too.
+#[test]
+fn a_pending_reply_is_not_mixed_with_the_next_edit() {
+    let doc = LoroDoc::new();
+    let undo = InnerUndoManager::new(doc.inner());
+    let doc2 = doc.clone();
+    let id = loro::ContainerTrait::id(&doc.get_text("t"));
+    let _sub = doc.subscribe(
+        &id,
+        Arc::new(move |_| {
+            let len = doc2.get_text("t").len_unicode() as i64;
+            doc2.get_map("m").insert("len", len).unwrap();
+        }),
+    );
+    for _ in 0..5 {
+        edit(&doc, "abc");
+    }
+    for _ in 0..3 {
+        undo.undo().unwrap();
+    }
+    doc.get_map("other").insert("title", "x").unwrap();
+    doc.commit();
+    undo.undo().unwrap();
+    assert!(doc.get_map("other").get("title").is_none());
+    let len = doc.get_map("m").get("len").unwrap().into_value().unwrap();
+    assert_eq!(len, (doc.get_text("t").len_unicode() as i64).into());
+}
+
+/// While a thread delivers the event of an undo, it may also deliver what another thread wrote
+/// to a second document. That is no reply to the undo.
+#[test]
+fn an_edit_of_another_document_is_no_reply() {
+    must_return("two documents", || {
+        let docs = [LoroDoc::new(), LoroDoc::new()];
+        let undo = InnerUndoManager::new(docs[0].inner());
+        edit(&docs[0], "a");
+        let [doc, doc2] = docs.clone();
+        // Copy "copied" from the second document to the first.
+        let _copy = docs[1].subscribe_root(Arc::new(move |_| {
+            let value = doc2.get_map("m").get("copied");
+            if value.is_some() && doc.get_map("m").get("copied").is_none() {
+                doc.get_map("m").insert("copied", 1).unwrap();
+                doc.commit();
+            }
+        }));
+        let (doc2, first) = (docs[1].clone(), once());
+        // In the event that the undo causes there, let another thread edit it.
+        let _slow = docs[1].subscribe_root(Arc::new(move |_| {
+            if first() {
+                let doc3 = doc2.clone();
+                std::thread::spawn(move || {
+                    doc3.get_map("m").insert("copied", 1).unwrap();
+                    doc3.commit();
+                })
+                .join()
+                .unwrap();
+            }
+        }));
+        let doc2 = docs[1].clone();
+        let id = loro::ContainerTrait::id(&docs[0].get_text("t"));
+        let _reply = docs[0].subscribe(&id, Arc::new(move |_| edit(&doc2, "reply")));
+        undo.undo().unwrap();
+        assert!(docs[0].get_map("m").get("copied").is_some());
+        assert_eq!(undo.undo_count(), 1);
+    });
+}

@@ -106,6 +106,14 @@ impl crate::LoroDoc {
         self.txn.lock().as_ref().is_some_and(|txn| !txn.is_empty())
     }
 
+    /// Whether all edits that are not committed yet reply to an undo/redo of this manager.
+    pub(crate) fn has_pending_reply(&self, manager: crate::undo::reply::UndoneBy) -> bool {
+        self.txn
+            .lock()
+            .as_ref()
+            .is_some_and(|txn| txn.undone_by.get() == Some(manager))
+    }
+
     pub(crate) fn has_post_commit_work(&self, events: &[DocDiff], id_span: IdSpan) -> bool {
         !events.is_empty()
             || (id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast())
@@ -139,7 +147,11 @@ impl crate::LoroDoc {
         // A panicking subscriber must not drop the other events, nor the
         // local update of this commit, which apps send to their peers.
         let mut panic = DeferredPanic::default();
-        let undone_by = post_commit.events.last().and_then(|x| x.undone_by);
+        // Without an event, the edits are from this thread.
+        let undone_by = match post_commit.events.last() {
+            Some(event) => event.undone_by,
+            None => crate::undo::reply::replying_to(),
+        };
         panic.run(|| self.observer.emit_notified(post_commit.events, hooks));
 
         if id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast() {

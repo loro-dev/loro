@@ -29,12 +29,12 @@ pub(crate) fn replying_to() -> Option<UndoneBy> {
 /// Sets back what it replaced.
 pub(crate) struct ReplyScope(Option<UndoneBy>);
 
-/// Without a manager, an outer scope stays: its subscriber caused what happens now.
+/// For the time of a delivery, with the mark of the event. An event without one is no reply,
+/// even inside an outer scope: it can be the edit of another thread to another document. What
+/// the outer subscriber caused has the mark already.
 #[must_use]
 pub(crate) fn reply_scope(undone_by: Option<UndoneBy>) -> ReplyScope {
-    let outer = replying_to();
-    REPLYING_TO.with(|x| x.set(undone_by.or(outer)));
-    ReplyScope(outer)
+    ReplyScope(REPLYING_TO.with(|x| x.replace(undone_by)))
 }
 
 impl Drop for ReplyScope {

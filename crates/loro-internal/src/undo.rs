@@ -4049,6 +4049,10 @@ impl UndoManager {
         // The subscribers of the step first, so that `on_pop` can restore a selection.
         drop(reply);
         panic.run(|| drop(exclusive));
+        if self.doc.has_pending_reply(self.id()) {
+            // Otherwise it would become a part of the next edit, and of its undo.
+            panic.run(|| self.doc.with_barrier(|| {}));
+        }
         if let Some((popped, pushed)) = hooks {
             // What the hooks commit is delivered after both of them.
             let running = doc.observer.run_hooks();
