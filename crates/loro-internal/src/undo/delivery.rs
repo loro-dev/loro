@@ -19,7 +19,7 @@ use std::sync::Arc;
 use loro_common::ID;
 
 use crate::event::DocDiff;
-use crate::sync::{thread_mark, Condvar, Mutex};
+use crate::sync::{thread_mark, Condvar, Mutex, MutexGuard};
 use crate::utils::subscription::DeferredPanic;
 
 pub(crate) enum Notice<'a> {
@@ -66,6 +66,9 @@ struct OrderState {
     turns: VecDeque<OpenTurn>,
     /// The thread that is running the callbacks of the front turn.
     delivering: Option<usize>,
+    /// Threads in [`DeliveryOrder::settle`]. A wake-up costs a system call, so it is only
+    /// done for them.
+    waiting: usize,
 }
 
 struct OpenTurn {
@@ -165,9 +168,16 @@ impl DeliveryOrder {
         state.remove(id);
         state.delivering = None;
         let next = state.start_parked();
-        drop(state);
-        self.changed.notify_all();
+        self.wake(state);
         next
+    }
+
+    fn wake(&self, state: MutexGuard<'_, OrderState>) {
+        let has_waiting = state.waiting > 0;
+        drop(state);
+        if has_waiting {
+            self.changed.notify_all();
+        }
     }
 
     fn deliver_parked(
@@ -196,7 +206,9 @@ impl DeliveryOrder {
                     continue;
                 }
             }
+            state.waiting += 1;
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.waiting -= 1;
         }
         drop(state);
         panic.resume();
@@ -253,8 +265,9 @@ impl std::fmt::Debug for Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         if let Some((order, id)) = self.0.take() {
-            order.state.lock().remove(id);
-            order.changed.notify_all();
+            let mut state = order.state.lock();
+            state.remove(id);
+            order.wake(state);
         }
     }
 }
