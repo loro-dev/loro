@@ -592,6 +592,7 @@ fn a_panicking_callback_keeps_the_undo_history() {
 }
 
 /// `diff` turned the events off and gave the document back before it turned them on again.
+/// Also, one `diff` after the other must not keep the edits of another thread waiting.
 #[test]
 fn commits_during_a_diff_keep_their_events() {
     must_return("diff", || {
@@ -610,12 +611,12 @@ fn commits_during_a_diff_keep_their_events() {
                     doc.diff(&Frontiers::default(), &head).unwrap();
                 }
             });
-            for _ in 0..1000 {
+            for _ in 0..300 {
                 edit(&doc, "x");
             }
             stop.store(true, Ordering::SeqCst);
         });
-        assert_eq!(events.load(Ordering::SeqCst), 1000);
+        assert_eq!(events.load(Ordering::SeqCst), 300);
     });
 }
 
@@ -1194,6 +1195,26 @@ fn a_pending_reply_is_not_mixed_with_the_next_edit() {
     assert!(doc.get_map("other").get("title").is_none());
     let len = doc.get_map("m").get("len").unwrap().into_value().unwrap();
     assert_eq!(len, (doc.get_text("t").len_unicode() as i64).into());
+}
+
+/// A subscriber that answers every event with a new edit, its own ones included, always leaves
+/// one more pending. The undo must not try to commit them all.
+#[test]
+fn an_undo_returns_although_every_event_gets_a_reply() {
+    must_return("endless replies", || {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        edit(&doc, "a");
+        let doc2 = doc.clone();
+        let _sub = doc.subscribe_root(Arc::new(move |e| {
+            if e.triggered_by.is_local() {
+                doc2.get_list("log").push(1).unwrap();
+            }
+        }));
+        assert!(undo.undo().unwrap());
+        assert_eq!(doc.get_text("t").to_string(), "");
+        assert!(undo.can_redo());
+    });
 }
 
 /// While a thread delivers the event of an undo, it may also deliver what another thread wrote

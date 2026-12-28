@@ -12,7 +12,8 @@ the native bindings; JavaScript runs on one thread).
   callback of the document. The event goes to those who were subscribed when it returned.
 - `undo()` no longer fails when another thread commits or changes the peer id at the same moment.
 - A callback that panics during an undo no longer loses the redo step.
-- Commits made while another thread runs `diff()` no longer lose their events.
+- Commits made while another thread runs `diff()` no longer lose their events, and no longer wait
+  for seconds if that thread calls it in a loop.
 - `pause()`, grouping and the other undo settings apply to exactly the edits made before or after
   them, also with several threads.
 - `set_peer_id()` commits pending edits first. What a subscriber writes in reply to that commit

@@ -454,6 +454,7 @@ impl LoroDoc {
         Option<CommitOptions>,
         LoroMutexGuard<'_, Option<Transaction>>,
     ) {
+        self.txn.let_waiters_first();
         // Implicit commit: preserve options on empty commit
         let (a, b) = self.commit_internal(CommitOptions::new().immediate_renew(false), true);
         (a, b.unwrap())
@@ -468,6 +469,12 @@ impl LoroDoc {
         // Explicit commit: swallow options on empty commit
         self.commit_internal(CommitOptions::new().immediate_renew(true), false)
             .0
+    }
+
+    /// Implicitly commit what is pending now. What its subscribers write stays pending, unlike
+    /// with [`Self::implicit_commit_then_stop`].
+    pub(crate) fn commit_pending_once(&self) {
+        let _ = self.commit_internal(CommitOptions::new().immediate_renew(true), true);
     }
 
     /// This method is called before the commit.

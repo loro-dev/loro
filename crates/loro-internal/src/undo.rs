@@ -687,6 +687,10 @@ impl UndoTables {
     }
 }
 
+/// How many uncommitted replies in a row an undo/redo commits, if committing one makes a
+/// subscriber write the next.
+const MAX_REPLY_COMMITS: usize = 4;
+
 /// UndoManager is responsible for managing undo/redo from the current peer's perspective.
 ///
 /// Undo/local is local: it cannot be used to undone the changes made by other peers.
@@ -4049,9 +4053,14 @@ impl UndoManager {
         // The subscribers of the step first, so that `on_pop` can restore a selection.
         drop(reply);
         panic.run(|| drop(exclusive));
-        if self.doc.has_pending_reply(self.id()) {
-            // Otherwise it would become a part of the next edit, and of its undo.
-            panic.run(|| self.doc.with_barrier(|| {}));
+        for _ in 0..MAX_REPLY_COMMITS {
+            if !self.doc.has_pending_reply(self.id()) {
+                break;
+            }
+            // Otherwise it would become a part of the next edit, and of its undo. Not
+            // `with_barrier`: that commits until nothing is pending, which never happens if a
+            // subscriber answers every event with an edit.
+            panic.run(|| self.doc.commit_pending_once());
         }
         if let Some((popped, pushed)) = hooks {
             // What the hooks commit is delivered after both of them.

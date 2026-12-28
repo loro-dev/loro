@@ -82,7 +82,8 @@ reply from an edit: another thread can deliver the event, commit the reply or ed
 meanwhile. So the event of an undo is marked with its manager (`undo/reply.rs`,
 `DocDiff::undone_by`), and what a thread writes or imports while it delivers a marked event
 is marked too. A transaction that also has other edits is an ordinary edit, so `perform`
-commits a reply that its subscribers left pending. (One that another thread writes later,
+commits a reply that its subscribers left pending, at most `MAX_REPLY_COMMITS` times: a
+subscriber that answers every event always leaves another one. (One that another thread writes later,
 because it delivers the event, can still join the next edit.)
 `UndoManagerInner::record_reply` adds a reply to the step that the last undo pushed. If
 another change in between touches a container of the step or of the reply, the step would be
@@ -105,6 +106,14 @@ What follows for users:
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
 there returns an error or panics; it used to hang in release builds. `undo` and `redo`
 return `DuplicatedTransactionError`.
+
+### A busy thread must not starve the others
+
+The mutex is not fair. A thread that called `diff()` in a loop took the transaction lock back
+before a waiting thread woke up, and an edit waited for up to seconds. So a thread that finds
+the lock taken waits for it in the `turnstile` (`lock.rs`), and a barrier
+(`implicit_commit_then_stop`) passes through the turnstile before it locks. A thread in it
+waits for nothing but the lock, so it adds no new way to deadlock.
 
 ### Locks of the application
 
