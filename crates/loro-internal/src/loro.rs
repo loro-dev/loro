@@ -210,8 +210,10 @@ impl LoroDoc {
         // renewal panic too; `DeferredPanic` keeps the first one.
         let mut panic = DeferredPanic::default();
         let result = panic.run(f);
+        let notifications = self.take_deferred_notifications();
         drop(guard);
         panic.run(|| self.renew_txn_if_auto_commit(options));
+        panic.run(|| self.notify_deferred(notifications));
         panic.resume();
         result.unwrap()
     }
@@ -264,6 +266,7 @@ impl LoroDoc {
                 peer_id_change_subs: SubscriberSetWithQueue::new(),
                 pre_commit_subs: SubscriberSetWithQueue::new(),
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
+                deferred_notifications: Default::default(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
                 memory_budget: crate::sync::Mutex::new(MemoryBudget::default()),
@@ -386,7 +389,9 @@ impl LoroDoc {
         let auto_commit = self.auto_commit.load(Acquire);
         let doc_state = self.state.lock();
         let in_txn = doc_state.is_in_txn();
-        if !auto_commit && in_txn {
+        // A pre-commit callback cannot commit the transaction it runs in.
+        let is_locked_here = self.txn.is_held_by_current_thread();
+        if in_txn && (!auto_commit || is_locked_here) {
             return Err(LoroError::TransactionError(
                 "Cannot change peer id during transaction"
                     .to_string()
@@ -401,7 +406,11 @@ impl LoroDoc {
             // Use implicit-style barrier to avoid swallowing next-commit options
             self.with_barrier(|| {});
         }
-        self.peer_id_change_subs.emit(&(), next_id);
+        if is_locked_here {
+            self.deferred_notifications.lock().peer_ids.push(next_id);
+        } else {
+            self.peer_id_change_subs.emit(&(), next_id);
+        }
         Ok(())
     }
 
@@ -1597,15 +1606,37 @@ impl LoroDoc {
         Self::finish_decoded_changes_import(&mut oplog, rollback_enabled, result)
     }
 
+    /// Take the recorded events for the subscribers. They run now if this thread does
+    /// not hold the transaction lock. Otherwise they run when the operation that holds
+    /// it has released it ([`Self::take_deferred_notifications`]): a callback may edit,
+    /// commit, export or check out this document, and another thread's callback may
+    /// wait for the lock. See context/callback-panics.md.
     fn emit_events(&self) {
         // we should not hold the lock when emitting events
         let events = {
             let mut state = self.state.lock();
             state.take_events()
         };
+        if self.txn.is_held_by_current_thread() {
+            self.deferred_notifications.lock().events.extend(events);
+        } else {
+            self.observer.emit_all(events);
+        }
+    }
+
+    /// What this thread's operation has to tell subscribers. Call it right before
+    /// releasing the transaction lock and pass the result to [`Self::notify_deferred`]
+    /// once the lock is released and the transaction renewed.
+    #[must_use]
+    fn take_deferred_notifications(&self) -> DeferredNotifications {
+        std::mem::take(&mut *self.deferred_notifications.lock())
+    }
+
+    fn notify_deferred(&self, notifications: DeferredNotifications) {
         let mut panic = DeferredPanic::default();
-        for event in events {
-            panic.run(|| self.observer.emit(event));
+        panic.run(|| self.observer.emit_all(notifications.events));
+        for id in notifications.peer_ids {
+            panic.run(|| self.peer_id_change_subs.emit(&(), id));
         }
         panic.resume();
     }
@@ -4265,6 +4296,7 @@ impl LoroDoc {
         if result.is_ok() {
             self.emit_events();
         }
+        let notifications = self.take_deferred_notifications();
         drop(guard);
         if self.config.detached_editing() {
             if result.is_ok() {
@@ -4279,6 +4311,7 @@ impl LoroDoc {
             self.renew_txn_if_auto_commit(options);
         }
 
+        self.notify_deferred(notifications);
         result
     }
 
@@ -5812,7 +5845,9 @@ impl BatchImportGuard<'_> {
             doc.refresh_cached_doc_bytes_unlocked();
         }
         let pending = doc.oplog.lock().pending_changes.version_range();
+        let notifications = doc.take_deferred_notifications();
         doc._renew_txn_if_auto_commit_with_guard(options, txn);
+        doc.notify_deferred(notifications);
         (checkout.err(), pending)
     }
 }
@@ -8403,6 +8438,15 @@ fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet
         ),
         _ => {}
     }
+}
+
+/// What an operation has to tell subscribers once it has released the transaction
+/// lock. See [`LoroDoc::emit_events`].
+#[derive(Default)]
+pub(crate) struct DeferredNotifications {
+    events: Vec<DocDiff>,
+    /// Peer ids set under the lock.
+    peer_ids: Vec<ID>,
 }
 
 /// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):

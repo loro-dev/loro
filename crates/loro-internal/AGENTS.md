@@ -124,7 +124,9 @@ over graceful degradation.
   trackers use `diff_calc/tracker_texts.rs` and `tracker_values.rs`:
   [../../context/text-arena-growth.md](../../context/text-arena-growth.md).
 - `src/utils/subscription.rs`, `src/subscription.rs`, `src/txn.rs` commit:
-  user callbacks that panic must not poison locks or drop events:
+  user callbacks may use the document from any thread, and one that panics must not poison
+  locks or drop events. Never wait for a delivery, never call back under the transaction
+  lock; `src/undo/delivery.rs` orders the events for undo managers:
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and

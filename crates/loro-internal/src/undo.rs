@@ -26,6 +26,7 @@ mod atomicity_tests;
 pub(crate) mod dead_steps;
 #[cfg(test)]
 mod dead_steps_tests;
+pub(crate) mod delivery;
 pub(crate) mod movable_list;
 pub(crate) mod ownership;
 pub(crate) mod provenance;
@@ -2613,7 +2614,9 @@ impl UndoManagerInner {
     ) {
         let previous = this.borrow().next_counter;
 
-        if latest_counter == previous {
+        // Lower: a commit from before this manager existed or before its peer changed,
+        // whose event arrives now. The manager already starts after it.
+        if latest_counter <= previous {
             return;
         }
 
@@ -3220,6 +3223,38 @@ impl UndoManager {
         self.lock_inner().borrow().skipped_dead_steps
     }
 
+    /// Wait for the events of commits and imports that other threads already applied:
+    /// the stacks must not lag behind the document. No wait while this thread holds
+    /// the transaction lock or runs an undo, since a hook on another thread may need
+    /// either to finish; `lock_exclusive` settled before an undo started.
+    fn settle(&self) {
+        if !self.doc.txn.is_held_by_current_thread()
+            && !self.doc.txn.is_exclusive_to_current_thread()
+        {
+            self.doc.observer.settle_undo();
+        }
+    }
+
+    /// Keep other threads' writers out, with every event of theirs recorded. An event is
+    /// delivered after its commit released the transaction lock, so taking the gate
+    /// alone could undo a step while a later edit is still missing from the stacks, and
+    /// that edit's event would then arrive in the middle of the undo.
+    fn lock_exclusive(&self) -> crate::lock::TxnExclusiveGuard<'_> {
+        let txn = &self.doc.txn;
+        if txn.is_held_by_current_thread() || txn.is_exclusive_to_current_thread() {
+            return txn.lock_exclusive();
+        }
+        loop {
+            self.doc.observer.settle_undo();
+            let exclusive = txn.lock_exclusive();
+            // A writer that passed the gate before it closed finishes first.
+            drop(txn.lock());
+            if self.doc.observer.is_undo_settled() {
+                return exclusive;
+            }
+        }
+    }
+
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
         MarkedUndoGuard::lock(&self.inner, &self.doc.stats_dirty)
     }
@@ -3433,6 +3468,7 @@ impl UndoManager {
             return Err(LoroError::EditWhenDetached);
         }
 
+        self.settle();
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
 
@@ -3446,6 +3482,7 @@ impl UndoManager {
     }
 
     pub fn group_end(&self) {
+        self.settle();
         self.lock_inner().borrow_mut().group = None;
     }
 
@@ -3475,6 +3512,7 @@ impl UndoManager {
     pub fn record_new_checkpoint(&self) -> LoroResult<()> {
         // Use implicit-style barrier to preserve next-commit options across
         // an empty commit before undo/redo processing.
+        let _exclusive = self.lock_exclusive();
         self.doc.with_barrier(|| {});
         let counter = get_counter_end(&self.doc, self.peer());
         UndoManagerInner::record_checkpoint(&self.lock_inner(), counter, None);
@@ -3521,7 +3559,7 @@ impl UndoManager {
             return Ok(false);
         }
         let doc = &self.doc.clone();
-        let _exclusive = doc.txn.lock_exclusive();
+        let _exclusive = self.lock_exclusive();
         // When in the undo/redo loop, the new undo/redo stack item should restore the selection
         // to the state it was in before the item that was popped two steps ago from the stack.
         //
@@ -3853,10 +3891,12 @@ impl UndoManager {
     }
 
     fn with_stack<R>(&self, kind: UndoOrRedo, f: impl FnOnce(&Stack) -> R) -> R {
+        self.settle();
         f(self.lock_inner().borrow().stack(kind))
     }
 
     fn with_stack_mut<R>(&self, kind: UndoOrRedo, f: impl FnOnce(&mut Stack) -> R) -> R {
+        self.settle();
         f(self.lock_inner().borrow_mut().stack_mut(kind))
     }
 
@@ -3956,11 +3996,13 @@ impl UndoManager {
     ///
     /// Call [`Self::resume`] after returning the document to its original state.
     pub fn pause(&self) {
+        self.settle();
         self.lock_inner().borrow_mut().paused = true;
     }
 
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
+        self.settle();
         self.lock_inner().borrow_mut().paused = false;
         // Reading what was missed checks the document out and back
         // (`LoroDoc::diff_events`), so other threads' writers are kept out
@@ -3968,7 +4010,7 @@ impl UndoManager {
         // two threads could leave the document detached: the second read
         // started between the first one's release of the transaction lock
         // and its re-attaching, and took the document for a detached one.
-        let _exclusive = self.doc.txn.lock_exclusive();
+        let _exclusive = self.lock_exclusive();
         // What moved the state while paused and reached the stacks through no
         // event. If it cannot be read now, the next undo/redo tries again.
         let _ = self.catch_up();

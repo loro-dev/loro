@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     container::idx::ContainerIdx,
+    undo::delivery::UndoOrder,
     utils::subscription::{DeferredPanic, SubscriberSet},
     ContainerDiff, LoroDoc, Subscription,
 };
@@ -34,6 +35,7 @@ impl LoroDoc {
 pub(crate) struct ObserverActivity {
     root_non_empty: Arc<crate::sync::AtomicBool>,
     container_non_empty: Arc<crate::sync::AtomicBool>,
+    pub(crate) undo_order: Arc<UndoOrder>,
 }
 
 impl ObserverActivity {
@@ -60,6 +62,7 @@ struct ObserverInner {
     // Each thread drains its own recursive emits and receives its own
     // callback panics. Most documents have just one emitter at a time.
     emitting: Mutex<SmallVec<[Emission; 1]>>,
+    undo_order: Arc<UndoOrder>,
 }
 
 struct Emission {
@@ -156,6 +159,7 @@ impl Observer {
         ObserverActivity {
             root_non_empty: self.inner.root_subs.non_empty_flag(),
             container_non_empty: self.inner.container_subs.non_empty_flag(),
+            undo_order: self.inner.undo_order.clone(),
         }
     }
 
@@ -171,7 +175,22 @@ impl Observer {
     }
 
     pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+        self.inner.undo_order.enable();
         self.subscribe_group(RootGroup::Undo, callback)
+    }
+
+    /// Wait until the undo managers have every event of the commits and imports that
+    /// other threads already applied. Call it without a document lock or the undo gate:
+    /// an undo hook on another thread may need them to finish.
+    pub(crate) fn settle_undo(&self) {
+        self.inner
+            .undo_order
+            .settle(&mut |event, panic| self.emit_root(RootGroup::Undo, event, panic));
+    }
+
+    /// Whether [`Self::settle_undo`] would return at once.
+    pub(crate) fn is_undo_settled(&self) -> bool {
+        self.inner.undo_order.is_settled()
     }
 
     fn subscribe_group(&self, group: RootGroup, callback: Subscriber) -> Subscription {
@@ -195,16 +214,30 @@ impl Observer {
         })
     }
 
-    pub(crate) fn emit(&self, event: DocDiff) {
+    /// Deliver events in order. The undo managers get all of them before the first
+    /// public subscriber runs.
+    pub(crate) fn emit_all(&self, events: impl IntoIterator<Item = DocDiff>) {
+        let mut events = events.into_iter();
+        let Some(first) = events.next() else {
+            return;
+        };
         let thread = crate::sync::thread_mark();
-        let outer = match Emission::begin(&mut self.inner.emitting.lock(), thread) {
-            Ok(outer) => outer,
-            Err(queue) => {
-                queue.push_back(event);
-                return;
+        let outer = {
+            let mut emitting = self.inner.emitting.lock();
+            match Emission::begin(&mut emitting, thread) {
+                Ok(outer) => {
+                    let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
+                    active.from_hooks.extend(events);
+                    outer
+                }
+                Err(queue) => {
+                    queue.push_back(first);
+                    queue.extend(events);
+                    return;
+                }
             }
         };
-        self.dispatch(thread, outer, event);
+        self.dispatch(thread, outer, first);
     }
 
     fn dispatch(&self, thread: usize, outer: bool, mut event: DocDiff) {
@@ -214,7 +247,11 @@ impl Observer {
         let mut panic = DeferredPanic::default();
         let mut next_public = None;
         loop {
-            self.emit_root(RootGroup::Undo, &event, &mut panic);
+            self.inner
+                .undo_order
+                .deliver(&event, &mut panic, &mut |event, panic| {
+                    self.emit_root(RootGroup::Undo, event, panic)
+                });
             let mut emitting = self.inner.emitting.lock();
             let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
             if outer && next_public.is_none() {

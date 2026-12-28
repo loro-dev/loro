@@ -1166,7 +1166,12 @@ impl DocState {
         }
 
         self.convert_current_batch_diff_into_event();
-        std::mem::take(&mut self.event_recorder.events)
+        let mut events = std::mem::take(&mut self.event_recorder.events);
+        // Under the state lock, so the turns follow the order of the changes.
+        if let Some(activity) = &self.observer_activity {
+            activity.undo_order.assign_turns(&mut events);
+        }
+        events
     }
 
     /// Record the next diff.
@@ -3078,6 +3083,7 @@ impl DocState {
                     }],
                     hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
+                    undo_turn: Default::default(),
                 };
             }
         }
@@ -3181,6 +3187,7 @@ impl DocState {
             diff,
             hidden_changes,
             local_inverse,
+            undo_turn: Default::default(),
         }
     }
 

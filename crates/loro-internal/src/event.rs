@@ -154,6 +154,8 @@ pub struct DocDiff {
     /// The inverse of the local commits in this event, when an undo manager
     /// asked for it and they are contiguous. See [`crate::undo::LocalInverse`].
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,
+    /// This event's place in the order the undo managers see events.
+    pub(crate) undo_turn: crate::undo::delivery::UndoTurn,
 }
 
 #[derive(Debug, Clone)]

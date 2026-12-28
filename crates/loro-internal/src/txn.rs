@@ -111,9 +111,7 @@ impl crate::LoroDoc {
         // A panicking subscriber must not drop the other events, nor the
         // local update of this commit, which apps send to their peers.
         let mut panic = DeferredPanic::default();
-        for event in post_commit.events {
-            panic.run(|| self.observer.emit(event));
-        }
+        panic.run(|| self.observer.emit_all(post_commit.events));
 
         if id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast() {
             let bytes = post_commit

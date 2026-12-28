@@ -166,8 +166,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/unknown-containers.md](context/unknown-containers.md).
 - Why parsed change blocks keep text and list values out of doc-wide arenas
   (`ValueSlice`, tracker tables): [context/text-arena-growth.md](context/text-arena-growth.md).
-- User callbacks that panic (subscribers, pre-commit, local updates): no poisoned
-  locks, lost events or hangs: [context/callback-panics.md](context/callback-panics.md).
+- User callbacks (subscribers, pre-commit, local updates, undo hooks): which locks they
+  run under, why a delivery never waits for another thread, the order undo managers see
+  events, and panics: [context/callback-panics.md](context/callback-panics.md).
 - Where a long-lived `LoroDoc`'s memory goes, which operations expand lazy history,
   release paths, the ranked optimization list, and what has landed:
   [context/memory-analysis.md](context/memory-analysis.md).

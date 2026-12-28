@@ -1,6 +1,6 @@
-# User Callbacks That Panic
+# User Callbacks: Panics And Deadlocks
 
-Verified against code 2026-12-24.
+Verified against code 2026-12-28.
 
 Subscribers, pre-commit callbacks, and local-update callbacks are user code. A
 panic in one of them reaches the caller of the Loro method that ran it. It must
@@ -10,15 +10,12 @@ applies where panics unwind. Under `panic = "abort"` (WASM) nothing is caught.
 
 ## Where each guard is
 
-- `SubscriberSet::retain` (`utils/subscription.rs`) checks an emitter's
-  subscribers out and leaves a thread-id marker in their place. It runs every
-  callback under `DeferredPanic`, puts the subscribers back, and only then raises
-  the first panic again. Before this, the subscribers were dropped with the
-  marker left behind. Later emits on the same thread then queued their events
-  forever, and emits on other threads slept in the `retain` loop forever.
+- `SubscriberSet::retain` (`utils/subscription.rs`) calls a snapshot of the subscribers
+  under `DeferredPanic` and raises the first panic after it has ended the delivery
+  (`emitting`). An entry left there would make later emits on this thread queue forever.
 - `DeferredPanic` runs steps that must all happen even if one panics, and raises
   the first panic at the end. It is used by `SubscriberSetWithQueue::emit`
-  (queued payloads), `Observer::emit` (container-level sets, the root set, and
+  (queued payloads), `Observer::emit_all` (container-level sets, the root set, and
   queued events), `LoroDoc::emit_events`, and the commit's `on_commit`
   (`txn.rs:txn_with_origin`). There the events are already taken out of the
   state, and the local update is what apps send to their peers.
@@ -29,14 +26,48 @@ applies where panics unwind. Under `panic = "abort"` (WASM) nothing is caught.
   `commit_internal` raises it after it has released the txn guard, and `Drop`
   raises it only if the thread is not already unwinding.
 - `LoroDoc::with_barrier` runs its closure under `catch_unwind`, releases the txn
-  guard, renews the txn, and raises the panic again. Import events are emitted
-  inside the barrier, so a subscriber that panicked during `import` used to
-  poison the txn lock.
+  guard, renews the txn, and raises the panic again.
+
+## Which locks a callback runs under
+
+A callback may use its document, and other threads may be in callbacks at the same time.
+Three rules keep that from deadlocking:
+
+1. **A delivery never waits for another thread's delivery.** `SubscriberSet::retain` used
+   to check the subscribers out and make other threads sleep until they were back. The
+   waiting thread could hold what the running callback needed: the transaction lock (an
+   import), the undo gate, or a delivery on another document. Now two threads can run the
+   same callback at the same time, which `Send + Sync` allows. Recursive payloads are
+   queued per thread.
+2. **Event, local-update and peer-id callbacks run without the transaction lock.** Inside
+   `with_barrier`, `checkout` and `BatchImportGuard::finish`, `emit_events` only stores
+   the events (`deferred_notifications`). They are delivered once the lock is released
+   and the transaction renewed. A new operation that holds the lock and can record events
+   must do the same.
+3. **Undo managers get events in commit order without anyone waiting**
+   (`undo/delivery.rs`). Events take a turn under the state lock. A thread that is not
+   next leaves a copy for the one that is. Only calls on the manager wait (`settle`),
+   and they hold no document lock while they do. Before, an undo could run while a
+   commit of another thread was applied but not recorded. It failed with `OutOfBound` or
+   `UndoInvalidIdSpan`, or took that commit's event for its own inverse
+   (`processing_undo`).
+
+Pre-commit callbacks still run under the transaction lock (see below). Using the document
+there returns an error or panics; it used to hang in release builds.
+
+### Locks of the application
+
+An undo or redo keeps other threads' writers out (`TxnGate`) until it returns, also while
+it calls `on_pop`, `on_push` and the subscribers of its own event. The order "event, then
+`on_pop`" is what lets an editor restore a selection, so the event cannot move after the
+gate. So do not edit, commit, import or export while holding a lock that one of these
+callbacks takes. In Rust 2021, `if let Some(x) = lock.lock().unwrap().take() { .. }` holds
+the lock for the whole body.
 
 ## Nested document events
 
 A Rust or native subscriber can call back into the document synchronously.
-In `src/subscription.rs`, `Observer::emit` handles each event in two stages
+In `src/subscription.rs`, `Observer::emit_all` handles each event in two stages
 on the emitting thread.
 
 1. `RootGroup::Undo` receives it at commit or import time, before any public
@@ -105,6 +136,10 @@ lock poisoned. It prevents a second panic during unwinding and does not make
 the document usable again. The normal handle release still runs.
 
 ## Tests
+
+`crates/loro/tests/callback_deadlock.rs`: every document operation in every callback kind,
+callbacks that edit while another thread delivers, two documents that sync in callbacks,
+undo racing with edits, and the commit order the manager sees.
 
 `loro::test::dropping_a_doc_with_a_poisoned_lock_does_not_panic` exercises
 each of the five locks with a pending edit, both on ordinary drop and during

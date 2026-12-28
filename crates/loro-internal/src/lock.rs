@@ -282,11 +282,30 @@ impl<T> LoroMutex<T> {
         }
     }
 
+    /// Whether this thread runs a compound operation, see [`Self::lock_exclusive`].
+    pub(crate) fn is_exclusive_to_current_thread(&self) -> bool {
+        self.txn_gate.active.load(Ordering::SeqCst) && self.txn_gate.is_owned_by_current_thread()
+    }
+
     /// Acquire the underlying mutex. Transaction writers wait while another
     /// thread runs a compound operation (see [`Self::lock_exclusive`]).
     #[inline]
     fn acquire(&self) -> MutexGuard<'_, T> {
-        let guard = self.lock.lock_with_kind("LoroMutex");
+        // Only a contended `Txn` lock pays for the check. Debug builds also find it
+        // in `begin_order_check`.
+        let guard = match self.lock.try_lock() {
+            Some(guard) => guard,
+            None => {
+                if self.kind == LockKind::Txn as u8 && self.is_held_by_current_thread() {
+                    panic!(
+                        "This document is in the middle of a commit, import or export on \
+                         this thread, so the call would wait for itself. A pre-commit \
+                         callback must not edit, commit, export or check out its document."
+                    );
+                }
+                self.lock.lock_with_kind("LoroMutex")
+            }
+        };
         if self.kind != LockKind::Txn as u8 || !self.txn_gate.must_wait() {
             return guard;
         }
