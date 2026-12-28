@@ -1167,6 +1167,7 @@ impl LoroDoc {
                 by: EventTriggerKind::Import,
                 new_version: Cow::Owned(oplog.frontiers().clone()),
                 local_inverse: None,
+                writer: 0,
             },
             diff_mode,
         );
@@ -1626,8 +1627,17 @@ impl LoroDoc {
     fn emit_events(&self) {
         // we should not hold the lock when emitting events
         let events = {
+            let oplog = self.oplog.lock();
             let mut state = self.state.lock();
-            state.take_events_to_deliver()
+            let mut events = state.take_events_to_deliver();
+            if !events.is_empty() {
+                let peer = state.peer.load(std::sync::atomic::Ordering::Relaxed);
+                let next_id = oplog.next_id(peer);
+                for event in &mut events {
+                    event.next_id = Some(next_id);
+                }
+            }
+            events
         };
         if self.txn.is_held_by_current_thread() {
             self.deferred_notifications.lock().events.extend(events);
@@ -1651,11 +1661,10 @@ impl LoroDoc {
         let mut panic = DeferredPanic::default();
         // A public callback may already write with the new peer id, so the undo managers
         // must know it.
-        panic.run(|| {
-            self.observer
-                .notify_managers(&mut notifications.events, &mut notifications.peer_ids)
-        });
-        panic.run(|| self.observer.emit_all(notifications.events));
+        let hooks = self
+            .observer
+            .notify_managers(&mut notifications.events, &mut notifications.peer_ids);
+        panic.run(|| self.observer.emit_notified(notifications.events, hooks));
         for (id, _) in notifications.peer_ids {
             panic.run(|| self.peer_id_change_subs.emit(&(), id));
         }
@@ -2782,6 +2791,7 @@ impl LoroDoc {
                         diff: Cow::Owned(diff),
                         new_version: Cow::Owned(before_batch.clone()),
                         local_inverse: None,
+                        writer: 0,
                     },
                     diff_mode,
                 )
@@ -3539,9 +3549,12 @@ impl LoroDoc {
         self.observer.subscribe_root(callback)
     }
 
-    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+    pub(crate) fn subscribe_undo(
+        &self,
+        callback: crate::subscription::ManagerCallback,
+    ) -> Subscription {
         let _state = self.start_observer_recording();
-        self.observer.subscribe_undo(callback)
+        self.observer.subscribe_manager(callback)
     }
 
     pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription {
@@ -4454,6 +4467,7 @@ impl LoroDoc {
                 by: triggered_by,
                 new_version: Cow::Owned(frontiers.clone()),
                 local_inverse: None,
+                writer: 0,
             },
             diff_mode,
         )?;
@@ -8472,7 +8486,10 @@ fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet
 pub(crate) struct DeferredNotifications {
     events: Vec<DocDiff>,
     /// Peer ids set under the lock.
-    peer_ids: Vec<(ID, crate::undo::delivery::Turn)>,
+    peer_ids: Vec<(
+        ID,
+        crate::undo::delivery::Turn<crate::undo::delivery::UndoOrder>,
+    )>,
 }
 
 /// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):

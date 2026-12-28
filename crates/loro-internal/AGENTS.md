@@ -125,8 +125,9 @@ over graceful degradation.
   [../../context/text-arena-growth.md](../../context/text-arena-growth.md).
 - `src/utils/subscription.rs`, `src/subscription.rs`, `src/txn.rs` commit:
   user callbacks may use the document from any thread, and one that panics must not poison
-  locks or drop events. Never wait for a delivery, never call back under the transaction
-  lock, the undo gate or a manager's lock; `src/undo/delivery.rs` orders the events:
+  locks or drop events. Never wait for a public delivery, never call back under the
+  transaction lock, the undo gate or a manager's lock; updating the undo managers runs no
+  user code. `src/undo/delivery.rs` orders the events:
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and

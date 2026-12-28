@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
+use crate::subscription::{HookCall, HookCalls, ManagerNotice};
 use crate::sync::{AtomicU64, Mutex};
 use crate::utils::subscription::DeferredPanic;
 use loro_common::{
@@ -695,7 +696,6 @@ pub struct UndoManager {
     peer: Arc<AtomicU64>,
     tables: Arc<Mutex<UndoTables>>,
     inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
-    _peer_id_change_sub: Subscription,
     _undo_sub: Subscription,
     doc: LoroDoc,
     /// Dropped last, after every reference to `inner`: the document's undo bytes
@@ -757,6 +757,11 @@ pub(crate) struct UndoManagerInner {
     /// own ops, whose inverse is the opposite stack's item. `None` once one
     /// was missing.
     processing_inverses: Option<Vec<Arc<LocalInverse>>>,
+    /// One entry per undo/redo whose subscribers are being called: the thread, the stack that
+    /// got the opposite step, and the start of the step. What the subscribers commit in reply
+    /// joins the step ([`Self::extend_undone_step`]). Several threads can be at it, and one
+    /// thread several times (an undo in a callback of an undo).
+    undone_steps: Vec<(usize, UndoOrRedo, Counter)>,
     paused: bool,
     /// The document state's version that the stacks are in sync with: every
     /// change of the state up to it reached them as an event (a local commit,
@@ -1580,9 +1585,9 @@ impl Drop for StatsMarkOnDrop {
 /// What waits for the end of the undo gate.
 #[derive(Default)]
 pub(crate) struct HeldDeliveries {
-    pub(crate) post_commits: Vec<(crate::txn::PostCommit, IdSpan)>,
-    /// `on_push` calls of the document's other undo managers.
-    hooks: Vec<Box<dyn FnOnce() + Send>>,
+    pub(crate) post_commits: Vec<(crate::txn::PostCommit, IdSpan, HookCalls)>,
+    /// `on_push` for a step that no event recorded.
+    checkpoint: Option<HookCall>,
 }
 
 /// The undo gate. Releasing it calls the subscribers of the commits made under it.
@@ -1596,14 +1601,16 @@ impl Drop for UndoExclusive<'_> {
         let held = self.doc.held_deliveries.lock().take().unwrap_or_default();
         self.gate.take();
         let mut panic = DeferredPanic::default();
-        // As for any commit, the managers' hooks come before the public subscribers.
-        let hook_events = self.doc.observer.defer_undo_hooks();
-        for hook in held.hooks {
-            panic.run(hook);
+        if let Some(hook) = held.checkpoint {
+            let running = self.doc.observer.run_hooks();
+            panic.run(|| hook(None));
+            panic.run(|| drop(running));
         }
-        panic.run(|| drop(hook_events));
-        for (post_commit, id_span) in held.post_commits {
-            panic.run(|| self.doc.emit_post_commit(post_commit, id_span));
+        for (post_commit, id_span, hooks) in held.post_commits {
+            panic.run(|| {
+                self.doc
+                    .emit_notified_post_commit(post_commit, id_span, hooks)
+            });
         }
         if !std::thread::panicking() {
             panic.resume();
@@ -1613,47 +1620,20 @@ impl Drop for UndoExclusive<'_> {
 
 type SharedInner = Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>;
 
+/// Returns the call of `on_push`, for when no lock is held.
 fn record_checkpoint(
     inner: &SharedInner,
-    doc: &LoroDoc,
+    dirty: &Arc<crate::loro::DocStatsDirty>,
     latest_counter: Counter,
-    event: Option<DiffEvent>,
-) {
-    let (span, on_push) = {
-        let lock = MarkedUndoGuard::lock(inner, &doc.stats_dirty);
-        let span =
-            UndoManagerInner::record_checkpoint_at(&lock, latest_counter, event.as_ref(), None);
-        let on_push = lock.borrow().on_push.clone();
-        (span, on_push)
-    };
-    let (Some(span), Some(on_push)) = (span, on_push) else {
-        return;
-    };
-    if doc.txn.is_exclusive_to_current_thread() {
-        if let Some(held) = doc.held_deliveries.lock().as_mut() {
-            // No user code under the undo gate.
-            let (inner, dirty) = (inner.clone(), doc.stats_dirty.clone());
-            let event = event.map(|event| Box::new(event.event_meta.clone()));
-            held.hooks.push(Box::new(move || {
-                let events: Vec<_> = event.iter().flat_map(|e| e.diff.iter()).collect();
-                let event = event.as_deref().map(|event_meta| DiffEvent {
-                    current_target: None,
-                    events: &events,
-                    event_meta,
-                });
-                push_meta(&inner, &dirty, UndoOrRedo::Undo, span, &on_push, event);
-            }));
-            return;
-        }
-    }
-    push_meta(
-        inner,
-        &doc.stats_dirty,
-        UndoOrRedo::Undo,
-        span,
-        &on_push,
-        event,
-    );
+    event: Option<&DiffEvent>,
+) -> Option<HookCall> {
+    let lock = MarkedUndoGuard::lock(inner, dirty);
+    let span = UndoManagerInner::record_checkpoint_at(&lock, latest_counter, event, None)?;
+    let on_push = lock.borrow().on_push.clone()?;
+    let (inner, dirty) = (inner.clone(), dirty.clone());
+    Some(Box::new(move |event| {
+        push_meta(&inner, &dirty, UndoOrRedo::Undo, span, &on_push, event)
+    }))
 }
 
 /// Call `on_push` for the item of `span` and store what it returns.
@@ -2118,6 +2098,12 @@ impl Stack {
     /// Peek the top-most StackItem's counter span without modifying the stack.
     ///
     /// Returns None if the stack is empty.
+    /// The span of the item that starts at `start`.
+    fn span_from(&self, start: Counter) -> Option<CounterSpan> {
+        let mut items = self.stack.iter().rev().flat_map(|row| row.0.iter().rev());
+        items.find(|item| item.span.start == start).map(|i| i.span)
+    }
+
     fn peek_top_span(&self) -> Option<CounterSpan> {
         self.top_item().map(|item| item.span)
     }
@@ -2505,8 +2491,8 @@ impl Stack {
         self.set_meta(meta, None);
     }
 
-    /// Set the metadata of the item of `span`, or of the top item. Nothing happens if the
-    /// item is gone.
+    /// Set the metadata of the item that `span` started, or of the top item. A later commit
+    /// may have extended the item. Nothing happens if it is gone.
     fn set_meta(&mut self, meta: UndoItemMeta, span: Option<CounterSpan>) {
         let Self {
             stack,
@@ -2519,7 +2505,7 @@ impl Stack {
             .rev()
             .flat_map(|row| row.0.iter_mut().rev());
         let item = match span {
-            Some(span) => items.find(|item| item.span == span),
+            Some(span) => items.find(|item| item.span.start == span.start),
             None => items.next(),
         };
         let Some(last) = item else {
@@ -2623,6 +2609,7 @@ impl UndoManagerInner {
             provenance_removed: provenance::RemovedSpans::None,
             processing_undo: false,
             processing_inverses: None,
+            undone_steps: Vec::new(),
             paused: false,
             in_sync_with: None,
             merge_interval_in_ms: 0,
@@ -2809,6 +2796,37 @@ impl UndoManagerInner {
 
         this.finish_checkpoint(latest_counter);
         has_on_push.then_some(span)
+    }
+
+    /// Add a commit to the step that an undo/redo on this thread just pushed, if a
+    /// subscriber of that undo/redo made it. An app that writes a revision or a derived
+    /// value whenever the document changes would otherwise lose the redo stack on each undo.
+    fn extend_undone_step(&mut self, event: &DiffEvent, latest_counter: Counter) -> bool {
+        // Not the edits of another thread that this one happened to commit: they are a step
+        // of their own.
+        let writer = event.event_meta.writer;
+        let own = self.undone_steps.iter().rev().find(|x| x.0 == writer);
+        let Some(&(_, kind, start)) = own else {
+            return false;
+        };
+        let span = CounterSpan::new(self.next_counter, latest_counter);
+        if span.start >= span.end
+            || self.stack(kind).peek_top_span().map(|top| top.start) != Some(start)
+        {
+            return false;
+        }
+        let changes = event.event_meta;
+        let inverse = match &changes.local_inverse {
+            Some(inverse) if inverse.span.counter == span => StepInverse::Recorded(inverse.clone()),
+            _ => StepInverse::Checkout(text_styles_from_diff(Some(changes))),
+        };
+        let is_merged = self
+            .stack_mut(kind)
+            .try_merge_top_from_events(span, changes, &inverse, None);
+        if is_merged {
+            self.next_counter = latest_counter;
+        }
+        is_merged
     }
 
     fn collect_live_spans(&self) -> SmallVec<[provenance::NonEmptySpan; 16]> {
@@ -3327,13 +3345,9 @@ impl UndoManager {
         self.lock_inner().borrow().skipped_dead_steps
     }
 
-    /// Give the stacks the events that are ready, without waiting for a hook that runs on
-    /// another thread. Not under the transaction lock: a hook may edit.
-    fn drain(&self) {
-        let txn = &self.doc.txn;
-        if !txn.is_held_by_current_thread() && !txn.is_exclusive_to_current_thread() {
-            self.doc.observer.drain_undo();
-        }
+    /// Wait until the stacks have every change that other threads applied.
+    fn settle(&self) {
+        self.doc.observer.settle_undo();
     }
 
     /// Keep other threads' writers out, with every event of theirs recorded and, with
@@ -3358,10 +3372,10 @@ impl UndoManager {
                 // An implicit commit preserves next-commit options across an empty commit.
                 self.doc.with_barrier(|| {});
             }
-            self.doc.observer.settle_undo();
+            self.settle();
             let gate = txn.lock_exclusive();
             // A writer that passed the gate before it closed finishes first.
-            let is_pending = txn.lock().as_ref().is_some_and(|txn| !txn.is_empty());
+            let is_pending = self.doc.has_pending_edits();
             if self.doc.observer.is_undo_settled() && !(commit_pending && is_pending && attempt < 8)
             {
                 *self.doc.held_deliveries.lock() = Some(HeldDeliveries::default());
@@ -3381,7 +3395,6 @@ impl UndoManager {
     pub fn new(doc: &LoroDoc) -> Self {
         let peer = Arc::new(AtomicU64::new(doc.peer_id()));
         let peer_clone = peer.clone();
-        let peer_clone2 = peer.clone();
         let doc_weak = Arc::downgrade(&doc.inner);
         let tables = Arc::new(Mutex::new(UndoTables::default()));
         let inner = Arc::new(ReentrantMutex::new(RefCell::new({
@@ -3392,144 +3405,144 @@ impl UndoManager {
             u
         })));
         let inner_clone = inner.clone();
-        let inner_clone2 = inner.clone();
         let dirty = doc.stats_dirty.clone();
-        let dirty2 = doc.stats_dirty.clone();
-        let undo_sub = doc.subscribe_undo(Arc::new(move |event| match event.event_meta.by {
-            EventTriggerKind::Local => {
-                // DocState::commit_txn sets the state to this commit's last
-                // op. The log can have extra heads during detached editing,
-                // and the live state may have changed before delivery.
-                let local_head = event
-                    .event_meta
-                    .to
-                    .iter()
-                    .find(|x| x.peer == peer_clone.load(std::sync::atomic::Ordering::Relaxed));
-                let state_after = local_head
-                    .map(Frontiers::from_id)
-                    .unwrap_or_else(|| event.event_meta.to.clone());
-                let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
-                lock.borrow_mut().observe(
-                    &event.event_meta.state_from,
-                    state_after,
-                    |seen, from| missed_changes(&doc_weak, seen, from),
-                );
-                if lock.borrow().processing_undo {
-                    // The undo/redo's own commit: its inverse is the opposite
-                    // stack's next item (see `perform`).
-                    let mut inner = lock.borrow_mut();
-                    let inverse = event.event_meta.local_inverse.clone();
-                    inner.processing_inverses = match (inner.processing_inverses.take(), inverse) {
-                        (Some(mut v), Some(inv)) => {
-                            v.push(inv);
-                            Some(v)
-                        }
-                        _ => None,
-                    };
-                    return;
-                }
-                if let Some(id) = local_head {
-                    let is_paused = lock.borrow().paused;
-                    let should_exclude = lock
-                        .borrow()
-                        .exclude_origin_prefixes
-                        .iter()
-                        .any(|x| event.event_meta.origin.starts_with(&**x));
-                    if is_paused || should_exclude {
-                        // Paused and excluded-origin edits are not recorded as
-                        // undo steps, but their effects must be composed into
-                        // both stacks so transforms stay correct, and
-                        // next_counter must advance so the next recorded item
-                        // does not fold these edits into its span.
-                        let mut inner = lock.borrow_mut();
-                        inner.compose_remote_event(event.event_meta, None);
-                        inner.shrink_to_fit();
-                        // Lower: see `record_checkpoint_at`.
-                        inner.next_counter = inner.next_counter.max(id.counter + 1);
-                    } else {
-                        // `on_push` runs without the manager's lock.
-                        drop(lock);
-                        if let Some(doc) = doc_weak.upgrade() {
-                            let doc = LoroDoc::borrow_from_inner(&doc);
-                            record_checkpoint(&inner_clone, doc, id.counter + 1, Some(event));
-                        }
-                    }
-                }
-            }
-            EventTriggerKind::Import => {
-                // An import may bring back a container or element an earlier
-                // step recreated. Nothing is done about that here: each step
-                // follows a remap only while its original is dead
-                // (`undo::remap`).
-                {
+        let undo_sub = doc.subscribe_undo(Box::new(move |notice| {
+            let event = match notice {
+                ManagerNotice::Event(event) => event,
+                ManagerNotice::Peer(id) => {
                     let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                     let mut inner = lock.borrow_mut();
-                    // An import records the version applied to the state even
-                    // if a subscriber has since detached the document.
-                    let event = event.event_meta;
-                    // A container subscriber can commit before this root callback.
-                    // Observing that newer commit already put the intervening
-                    // import on the stacks as a missed stretch.
-                    let already_observed = inner.in_sync_with.as_ref().is_some_and(|seen| {
-                        seen != &event.state_from && is_ahead(&doc_weak, seen, &event.to)
-                    });
-                    let is_import_disjoint = inner.is_disjoint_with_group(event);
-                    if !already_observed {
-                        inner.observe(&event.state_from, event.to.clone(), |seen, from| {
-                            missed_changes(&doc_weak, seen, from)
+                    inner.in_sync_with = None;
+                    inner.next_counter = id.counter;
+                    if inner.group.is_some() {
+                        // The stacks were cleared, so an active group starts over from
+                        // the new peer's counter, like a group started now.
+                        inner.group = Some(UndoGroup::new(id.counter));
+                    }
+                    inner.clear_all_stacks();
+                    peer_clone.store(id.peer, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+            };
+            match event.event_meta.by {
+                EventTriggerKind::Local => {
+                    // DocState::commit_txn sets the state to this commit's last
+                    // op. The log can have extra heads during detached editing,
+                    // and the live state may have changed before delivery.
+                    let local_head =
+                        event.event_meta.to.iter().find(|x| {
+                            x.peer == peer_clone.load(std::sync::atomic::Ordering::Relaxed)
                         });
-                        inner.compose_remote_event(event, Some(&doc_weak));
-                    }
-                    inner.supersede_provenance_from_remote_diff(event);
-
-                    // If the import is not disjoint, we end the active group
-                    // all subsequent changes will be new undo items
-                    if !is_import_disjoint {
-                        inner.group = None;
-                    }
-                    inner.shrink_to_fit();
-                }
-            }
-            EventTriggerKind::Checkout => {
-                let next_counter = doc_weak.upgrade().map(|doc| {
-                    let peer = peer_clone.load(std::sync::atomic::Ordering::Relaxed);
-                    doc.oplog.lock().vv().get(&peer).cloned().unwrap_or(0)
-                });
-                {
+                    let state_after = local_head
+                        .map(Frontiers::from_id)
+                        .unwrap_or_else(|| event.event_meta.to.clone());
                     let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
-                    if lock.borrow().paused {
-                        // The stacks stay, and the checkout is not composed
-                        // into them (a round trip would not cancel out).
-                        // Where the state ends up is compared with
-                        // `in_sync_with` later.
-                        return;
-                    } else {
+                    lock.borrow_mut().observe(
+                        &event.event_meta.state_from,
+                        state_after,
+                        |seen, from| missed_changes(&doc_weak, seen, from),
+                    );
+                    if lock.borrow().processing_undo {
+                        // The undo/redo's own commit: its inverse is the opposite
+                        // stack's next item (see `perform`).
                         let mut inner = lock.borrow_mut();
-                        inner.in_sync_with = None;
-                        inner.group = None;
-                        if let Some(next_counter) = next_counter {
-                            inner.next_counter = next_counter;
+                        let inverse = event.event_meta.local_inverse.clone();
+                        inner.processing_inverses =
+                            match (inner.processing_inverses.take(), inverse) {
+                                (Some(mut v), Some(inv)) => {
+                                    v.push(inv);
+                                    Some(v)
+                                }
+                                _ => None,
+                            };
+                        return None;
+                    }
+                    if let Some(id) = local_head {
+                        let is_paused = lock.borrow().paused;
+                        let should_exclude = lock
+                            .borrow()
+                            .exclude_origin_prefixes
+                            .iter()
+                            .any(|x| event.event_meta.origin.starts_with(&**x));
+                        if is_paused || should_exclude {
+                            // Paused and excluded-origin edits are not recorded as
+                            // undo steps, but their effects must be composed into
+                            // both stacks so transforms stay correct, and
+                            // next_counter must advance so the next recorded item
+                            // does not fold these edits into its span.
+                            let mut inner = lock.borrow_mut();
+                            inner.compose_remote_event(event.event_meta, None);
+                            inner.shrink_to_fit();
+                            // Lower: see `record_checkpoint_at`.
+                            inner.next_counter = inner.next_counter.max(id.counter + 1);
+                        } else if !lock.borrow_mut().extend_undone_step(&event, id.counter + 1) {
+                            return record_checkpoint(
+                                &inner_clone,
+                                &dirty,
+                                id.counter + 1,
+                                Some(&event),
+                            );
                         }
-                        inner.clear_all_stacks();
+                    }
+                }
+                EventTriggerKind::Import => {
+                    // An import may bring back a container or element an earlier
+                    // step recreated. Nothing is done about that here: each step
+                    // follows a remap only while its original is dead
+                    // (`undo::remap`).
+                    {
+                        let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
+                        let mut inner = lock.borrow_mut();
+                        // An import records the version applied to the state even
+                        // if a subscriber has since detached the document.
+                        let event = event.event_meta;
+                        // A container subscriber can commit before this root callback.
+                        // Observing that newer commit already put the intervening
+                        // import on the stacks as a missed stretch.
+                        let already_observed = inner.in_sync_with.as_ref().is_some_and(|seen| {
+                            seen != &event.state_from && is_ahead(&doc_weak, seen, &event.to)
+                        });
+                        let is_import_disjoint = inner.is_disjoint_with_group(event);
+                        if !already_observed {
+                            inner.observe(&event.state_from, event.to.clone(), |seen, from| {
+                                missed_changes(&doc_weak, seen, from)
+                            });
+                            inner.compose_remote_event(event, Some(&doc_weak));
+                        }
+                        inner.supersede_provenance_from_remote_diff(event);
+
+                        // If the import is not disjoint, we end the active group
+                        // all subsequent changes will be new undo items
+                        if !is_import_disjoint {
+                            inner.group = None;
+                        }
+                        inner.shrink_to_fit();
+                    }
+                }
+                EventTriggerKind::Checkout => {
+                    // Read when the checkout ended: by now there may be later edits.
+                    let next_id = event.event_meta.next_id;
+                    {
+                        let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
+                        if lock.borrow().paused {
+                            // The stacks stay, and the checkout is not composed
+                            // into them (a round trip would not cancel out).
+                            // Where the state ends up is compared with
+                            // `in_sync_with` later.
+                            return None;
+                        } else {
+                            let mut inner = lock.borrow_mut();
+                            inner.in_sync_with = None;
+                            inner.group = None;
+                            if let Some(next_id) = next_id {
+                                inner.next_counter = next_id.counter;
+                            }
+                            inner.clear_all_stacks();
+                        }
                     }
                 }
             }
-        }));
-
-        let sub = doc.observer.subscribe_manager_peer(Box::new(move |id| {
-            {
-                let lock = MarkedUndoGuard::lock(&inner_clone2, &dirty2);
-                let mut inner = lock.borrow_mut();
-                inner.in_sync_with = None;
-                inner.next_counter = id.counter;
-                if inner.group.is_some() {
-                    // The stacks were cleared, so an active group starts over from
-                    // the new peer's counter, like a group started now.
-                    inner.group = Some(UndoGroup::new(id.counter));
-                }
-                inner.clear_all_stacks();
-                peer_clone2.store(id.peer, std::sync::atomic::Ordering::Relaxed);
-            }
+            None
         }));
 
         {
@@ -3544,7 +3557,6 @@ impl UndoManager {
             peer,
             tables,
             inner,
-            _peer_id_change_sub: sub,
             _undo_sub: undo_sub,
             doc: doc.clone(),
             _stats_mark: StatsMarkOnDrop {
@@ -3592,7 +3604,7 @@ impl UndoManager {
             return Err(LoroError::EditWhenDetached);
         }
 
-        self.drain();
+        self.settle();
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
 
@@ -3606,7 +3618,7 @@ impl UndoManager {
     }
 
     pub fn group_end(&self) {
-        self.drain();
+        self.settle();
         self.lock_inner().borrow_mut().group = None;
     }
 
@@ -3615,6 +3627,7 @@ impl UndoManager {
     }
 
     pub fn set_merge_interval(&self, interval: i64) {
+        self.settle();
         self.lock_inner().borrow_mut().merge_interval_in_ms = interval;
     }
 
@@ -3626,6 +3639,7 @@ impl UndoManager {
     }
 
     pub fn add_exclude_origin_prefix(&self, prefix: &str) {
+        self.settle();
         self.inner
             .lock()
             .borrow_mut()
@@ -3642,7 +3656,10 @@ impl UndoManager {
     fn record_checkpoint_under_gate(&self) {
         self.doc.with_barrier(|| {});
         let counter = get_counter_end(&self.doc, self.peer());
-        record_checkpoint(&self.inner, &self.doc, counter, None);
+        let hook = record_checkpoint(&self.inner, &self.doc.stats_dirty, counter, None);
+        if let Some(held) = self.doc.held_deliveries.lock().as_mut() {
+            held.checkpoint = hook;
+        }
     }
 
     /// Perform at most one undo item, even if its transformed inverse is a no-op.
@@ -3960,11 +3977,13 @@ impl UndoManager {
                 inner.trim_undo_stack();
                 inner.next_counter = new_counter;
                 executed = true;
-                let pushed = inner.on_push.clone().map(|on_push| {
-                    let span = CounterSpan::new(end_counter, new_counter);
-                    (on_push, span, loop_cursors)
-                });
-                hooks = Some((on_pop.zip(popped), pushed));
+                let pushed = (
+                    end_counter,
+                    new_counter,
+                    inner.on_push.clone(),
+                    loop_cursors,
+                );
+                hooks = Some((on_pop.zip(popped), Some(pushed)));
             } else {
                 let inner = self.lock_inner();
                 let mut inner = inner.borrow_mut();
@@ -3980,14 +3999,40 @@ impl UndoManager {
         }
 
         // The subscribers of the step first, so that `on_pop` can restore a selection.
+        let undone_step = hooks.as_ref().and_then(|(_, pushed)| {
+            let (start, ..) = pushed.as_ref()?;
+            Some((crate::sync::thread_mark(), kind.opposite(), *start))
+        });
+        if let Some(step) = undone_step {
+            self.lock_inner().borrow_mut().undone_steps.push(step);
+        }
         panic.run(|| drop(exclusive));
+        if hooks.is_some() && self.doc.has_own_pending_edits() {
+            // A subscriber wrote without a commit. That belongs to the step as well.
+            panic.run(|| self.doc.with_barrier(|| {}));
+        }
+        if let Some((thread, ..)) = undone_step {
+            // The last one of this thread: nested calls have removed theirs.
+            let inner = self.lock_inner();
+            let steps = &mut inner.borrow_mut().undone_steps;
+            let index = steps.iter().rposition(|x| x.0 == thread);
+            steps.remove(index.expect("only this thread removes its steps"));
+        }
         if let Some((popped, pushed)) = hooks {
             // What the hooks commit is delivered after both of them.
-            let hook_events = doc.observer.defer_undo_hooks();
+            let running = doc.observer.run_hooks();
             if let Some((on_pop, (span, meta))) = popped {
                 panic.run(|| on_pop(kind, span, meta));
             }
-            if let Some((on_push, span, loop_cursors)) = pushed {
+            if let Some((start, end, Some(on_push), loop_cursors)) = pushed {
+                // The subscribers may have extended the step, or undone it.
+                let opposite = kind.opposite();
+                let span = self
+                    .lock_inner()
+                    .borrow()
+                    .stack(opposite)
+                    .span_from(start)
+                    .unwrap_or(CounterSpan::new(start, end));
                 panic.run(|| {
                     let on_push: OnPush = Box::new(move |kind, span, event| {
                         let mut meta = on_push(kind, span, event);
@@ -3997,10 +4042,10 @@ impl UndoManager {
                         meta
                     });
                     let dirty = &doc.stats_dirty;
-                    push_meta(&self.inner, dirty, kind.opposite(), span, &on_push, None);
+                    push_meta(&self.inner, dirty, opposite, span, &on_push, None);
                 });
             }
-            panic.run(|| drop(hook_events));
+            panic.run(|| drop(running));
         }
         panic.resume();
         Ok(executed)
@@ -4043,12 +4088,12 @@ impl UndoManager {
     }
 
     fn with_stack<R>(&self, kind: UndoOrRedo, f: impl FnOnce(&Stack) -> R) -> R {
-        self.drain();
+        self.settle();
         f(self.lock_inner().borrow().stack(kind))
     }
 
     fn with_stack_mut<R>(&self, kind: UndoOrRedo, f: impl FnOnce(&mut Stack) -> R) -> R {
-        self.drain();
+        self.settle();
         f(self.lock_inner().borrow_mut().stack_mut(kind))
     }
 
@@ -4128,18 +4173,13 @@ impl UndoManager {
     }
 
     pub fn clear(&self) {
-        self.drain();
-        // An edit whose event is still on its way was made before this call.
-        let counter = get_counter_end(&self.doc, self.peer());
-        let lock = self.lock_inner();
-        let mut inner = lock.borrow_mut();
-        inner.next_counter = inner.next_counter.max(counter);
-        inner.clear_all_stacks();
+        self.settle();
+        self.lock_inner().borrow_mut().clear_all_stacks();
     }
 
     /// Clear only the redo stack, preserving the undo stack.
     pub fn clear_redo(&self) {
-        self.drain();
+        self.settle();
         self.lock_inner()
             .borrow_mut()
             .clear_stack(UndoOrRedo::Redo, true);
@@ -4147,7 +4187,7 @@ impl UndoManager {
 
     /// Clear only the undo stack, preserving the redo stack.
     pub fn clear_undo(&self) {
-        self.drain();
+        self.settle();
         self.lock_inner()
             .borrow_mut()
             .clear_stack(UndoOrRedo::Undo, true);
@@ -4166,13 +4206,13 @@ impl UndoManager {
     ///
     /// Call [`Self::resume`] after returning the document to its original state.
     pub fn pause(&self) {
-        self.drain();
+        self.settle();
         self.lock_inner().borrow_mut().paused = true;
     }
 
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
-        self.drain();
+        self.settle();
         self.lock_inner().borrow_mut().paused = false;
         // Reading what was missed checks the document out and back
         // (`LoroDoc::diff_events`), so other threads' writers are kept out

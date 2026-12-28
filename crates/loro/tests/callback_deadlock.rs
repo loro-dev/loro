@@ -289,7 +289,9 @@ fn undo_manager_gets_events_in_commit_order() {
         let spans2 = spans.clone();
         undo.set_on_push(Some(Box::new(move |_, span, _| {
             spans2.lock().unwrap().push((span.start, span.end));
-            if let Some(entered) = entered.lock().unwrap().take() {
+            // Not under the lock: the hook of the other thread runs meanwhile.
+            let first = entered.lock().unwrap().take();
+            if let Some(entered) = first {
                 entered.send(()).unwrap();
                 wait_release.lock().unwrap().recv().unwrap();
             }
@@ -713,4 +715,163 @@ fn hooks_can_use_their_manager() {
         undo.set_on_push(None);
         assert_eq!(undo.undo_count(), 2);
     });
+}
+
+/// While another thread is in a hook or keeps importing, the calls on the manager must act on
+/// the edits made before and after them, not on whatever was delivered so far.
+#[test]
+fn manager_settings_apply_to_the_right_edits() {
+    must_return("settings", || {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        let other = InnerUndoManager::new(doc.inner());
+        let (entered, wait_entered) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel::<()>();
+        let (entered, wait_release) = (Mutex::new(entered), Mutex::new(wait_release));
+        let first = once();
+        other.set_on_push(Some(Box::new(move |_, _, _| {
+            if first() {
+                entered.lock().unwrap().send(()).unwrap();
+                wait_release.lock().unwrap().recv().unwrap();
+            }
+            Default::default()
+        })));
+        let doc2 = doc.clone();
+        let thread = std::thread::spawn(move || {
+            doc2.get_map("m").insert("k", 1).unwrap();
+            doc2.commit();
+        });
+        wait_entered.recv().unwrap();
+        assert_eq!(undo.undo_count(), 1);
+        undo.pause();
+        edit(&doc, "paused");
+        undo.resume();
+        assert_eq!(undo.undo_count(), 1);
+        edit(&doc, "a");
+        assert_eq!(undo.undo_count(), 2);
+        undo.group_start().unwrap();
+        edit(&doc, "b");
+        edit(&doc, "c");
+        undo.group_end();
+        assert_eq!(undo.undo_count(), 3);
+        undo.undo().unwrap();
+        assert_eq!(doc.get_text("t").to_string(), "apaused");
+        release.send(()).unwrap();
+        thread.join().unwrap();
+    });
+}
+
+/// An app that writes a derived value whenever the text changes keeps its redo steps.
+#[test]
+fn a_subscriber_that_writes_after_an_undo_keeps_the_redo_step() {
+    for commit in [true, false] {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        let doc2 = doc.clone();
+        let _sub = doc.subscribe(
+            &loro::ContainerTrait::id(&doc.get_text("t")),
+            Arc::new(move |_| {
+                let len = doc2.get_text("t").len_unicode() as i64;
+                doc2.get_map("m").insert("len", len).unwrap();
+                if commit {
+                    doc2.commit();
+                }
+            }),
+        );
+        edit(&doc, "a");
+        edit(&doc, "b");
+        while undo.undo().unwrap() {}
+        assert_eq!(doc.get_text("t").to_string(), "");
+        while undo.redo().unwrap() {}
+        assert_eq!(doc.get_text("t").to_string(), "ba");
+        assert_replica(&doc);
+    }
+}
+
+/// The thread that is first in a slow callback must not deliver the events of a busy thread
+/// for as long as that one goes on.
+#[test]
+fn a_thread_is_not_stuck_with_the_events_of_others() {
+    must_return("stuck", || {
+        let doc = LoroDoc::new();
+        let (entered, wait_entered) = signal();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen2 = seen.clone();
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            entered();
+            std::thread::sleep(Duration::from_millis(1));
+            seen2.fetch_add(1, Ordering::SeqCst);
+        }));
+        let doc2 = doc.clone();
+        let first = std::thread::spawn(move || edit(&doc2, "a"));
+        wait_entered.recv().unwrap();
+        let mut commits = 1;
+        while !first.is_finished() {
+            edit(&doc, "b");
+            commits += 1;
+            assert!(commits < 5000, "the first commit does not return");
+        }
+        first.join().unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), commits);
+    });
+}
+
+/// Undo in a hook sees what the hook and the document did before.
+#[test]
+fn undo_in_a_hook_uses_the_current_history() {
+    must_return("undo in a hook", || {
+        let doc = LoroDoc::new();
+        let undo = Arc::new(InnerUndoManager::new(doc.inner()));
+        for text in ["c", "b", "a"] {
+            edit(&doc, text);
+        }
+        let (undo2, doc2, first) = (undo.clone(), doc.clone(), once());
+        undo.set_on_push(Some(Box::new(move |_, _, _| {
+            if first() {
+                edit(&doc2, "hook");
+                for _ in 0..3 {
+                    undo2.undo().unwrap();
+                }
+                undo2.redo().unwrap();
+            }
+            Default::default()
+        })));
+        edit(&doc, "x");
+        assert_eq!(doc.get_text("t").to_string(), "abc");
+        while undo.redo().unwrap() {}
+        assert_eq!(doc.get_text("t").to_string(), "hookxabc");
+        while undo.undo().unwrap() {}
+        assert_eq!(doc.get_text("t").to_string(), "");
+    });
+}
+
+/// The thread that undoes may commit what another thread has just written. That is a step of
+/// its own, not a part of the undo.
+#[test]
+fn an_undo_does_not_take_in_the_edits_of_another_thread() {
+    for commit in [true, false] {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        edit(&doc, "a");
+        let doc2 = doc.clone();
+        let first = once();
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            if first() {
+                let doc3 = doc2.clone();
+                std::thread::spawn(move || doc3.get_text("t").insert(0, "x").unwrap())
+                    .join()
+                    .unwrap();
+                if commit {
+                    doc2.commit();
+                }
+            }
+        }));
+        assert!(undo.undo().unwrap());
+        assert_eq!(doc.get_text("t").to_string(), "x");
+        doc.commit();
+        assert_eq!(undo.undo_count(), 1, "commit in the callback: {commit}");
+        assert!(undo.undo().unwrap());
+        assert_eq!(doc.get_text("t").to_string(), "");
+        assert_replica(&doc);
+    }
 }
