@@ -571,6 +571,10 @@ impl Drop for InnerSubscription {
     }
 }
 
+/// What a callback emitted for the emitter it is called for, by thread: a thread delivers
+/// its own recursive payloads.
+type RecursivePayloads<EmitterKey, Payload> = Mutex<FxHashMap<(EmitterKey, usize), Vec<Payload>>>;
+
 /// A wrapper around `SubscriberSet` that automatically handles recursive event emission.
 ///
 /// This struct differs from `SubscriberSet` in the following ways:
@@ -583,9 +587,7 @@ impl Drop for InnerSubscription {
 #[derive(Clone)]
 pub struct SubscriberSetWithQueue<EmitterKey, Callback, Payload> {
     subscriber_set: SubscriberSet<EmitterKey, Callback>,
-    /// What a callback emitted for the emitter it is called for, by thread: a thread
-    /// delivers its own recursive payloads.
-    queue: Arc<Mutex<FxHashMap<(EmitterKey, usize), Vec<Payload>>>>,
+    queue: Arc<RecursivePayloads<EmitterKey, Payload>>,
 }
 
 impl<EmitterKey, Callback, Payload> Debug
@@ -610,7 +612,7 @@ where
 
 pub struct WeakSubscriberSetWithQueue<EmitterKey, Callback, Payload> {
     subscriber_set: Weak<SubscriberSetInner<EmitterKey, Callback>>,
-    queue: Weak<Mutex<FxHashMap<(EmitterKey, usize), Vec<Payload>>>>,
+    queue: Weak<RecursivePayloads<EmitterKey, Payload>>,
 }
 
 impl<EmitterKey, Callback, Payload> Debug
