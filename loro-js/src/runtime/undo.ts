@@ -20,6 +20,7 @@ import {
   LocalInverse,
   UndoDiffBatch,
   type InternalUndoEvent,
+  type UndoDiff,
   type SealedInverse,
   type TreePlacement,
   type IdLp,
@@ -380,9 +381,8 @@ class UndoStack {
       readonly stateFrom: readonly CodecId[];
       readonly to: readonly CodecId[];
     },
-    originalOnly?: ReadonlySet<ContainerID>,
   ): void {
-    if (this.#size === 0 || diff.isEmpty) return;
+    if (this.#size === 0 || diff.recordsNothing) return;
     const row = this.#rows.at(-1)!;
     const hasAnyMark = diff.order.some((cid) => {
       const d = diff.entries.get(cid);
@@ -393,8 +393,7 @@ class UndoStack {
         row.remoteDiff.trackLocalMarks();
       }
       row.remoteDiff.recordChanges(
-        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-        originalOnly,
+        diff,
         row.remoteDiff.tracksLocalMarks
           ? (_cid, d) =>
               d.type === "text" && hasTextMark(d)
@@ -407,10 +406,7 @@ class UndoStack {
     }
     if (source === "import" && context !== undefined) {
       if (!row.remoteDiff.tracksLocalMarks || !hasAnyMark) {
-        row.remoteDiff.recordChanges(
-          diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-          originalOnly,
-        );
+        row.remoteDiff.recordChanges(diff);
         this.#invalidateBytes();
         return;
       }
@@ -419,22 +415,15 @@ class UndoStack {
         this.sealMissedChanges(context.stateFrom, context.to);
         return;
       }
-      row.remoteDiff.recordChanges(
-        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-        originalOnly,
-        (cid, d) => {
-          if (d.type !== "text" || !hasTextMark(d)) return d;
-          const c = context.doc.getContainerById(cid);
-          return importedMarks(d, c instanceof LoroText ? c : undefined, context.peer);
-        },
-      );
+      row.remoteDiff.recordChanges(diff, (cid, d) => {
+        if (d.type !== "text" || !hasTextMark(d)) return d;
+        const c = context.doc.getContainerById(cid);
+        return importedMarks(d, c instanceof LoroText ? c : undefined, context.peer);
+      });
       this.#invalidateBytes();
       return;
     }
-    row.remoteDiff.recordChanges(
-      diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-      originalOnly,
-    );
+    row.remoteDiff.recordChanges(diff);
     this.#invalidateBytes();
   }
 
@@ -448,11 +437,14 @@ class UndoStack {
 
   copyRecordedChanges(
     pairs: readonly (readonly [ContainerID, ContainerID])[],
-    extra?: UndoDiffBatch,
+    performing?: UndoDiffBatch,
   ): void {
     if (pairs.length === 0) return;
     for (const row of this.#rows) {
-      row.remoteDiff.copyRecordedChanges(pairs, extra);
+      row.remoteDiff.copyRecordedChanges(
+        pairs,
+        performing !== undefined && row.remoteDiff !== performing,
+      );
     }
     this.#invalidateBytes();
   }
@@ -549,6 +541,11 @@ class UndoStack {
     return dropped;
   }
 
+  /** Where the oldest step starts. Steps are stacked in the order they were made. */
+  get oldestCounter(): number | undefined {
+    return this.#rows.find((row) => row.items.length > 0)?.items[0]!.span.start;
+  }
+
   allSpans(): CounterSpan[] {
     const spans: CounterSpan[] = [];
     for (const row of this.#rows) {
@@ -601,6 +598,8 @@ export class UndoManager {
   #pendingReplies: InternalUndoEvent[] = [];
   #lastTextCopy = 0;
   #provenanceDirty = false;
+  /** Provenance entries that the last scan kept. */
+  #provenancePrunedTo = 32;
   #destroyed = false;
 
   readonly #unsubscribeUndo: () => void;
@@ -900,9 +899,7 @@ export class UndoManager {
       const found = stretches.find(
         (s) => sameFrontiers(s.from, stretch.from) && sameFrontiers(s.to, stretch.to),
       )!;
-      stretch.row.remoteDiff.recordChanges(
-        found.diff.order.map((cid) => ({ cid, diff: found.diff.entries.get(cid)! })),
-      );
+      stretch.row.remoteDiff.recordChanges(found.diff);
     }
     this.#undo.missed.length = 0;
     this.#redo.missed.length = 0;
@@ -960,18 +957,8 @@ export class UndoManager {
         stateFrom: event.stateFrom,
         to: event.to,
       };
-      this.#undo.composeRemoteEvent(
-        event.changesForUndo,
-        "import",
-        importContext,
-        event.originalOnlyCids,
-      );
-      this.#redo.composeRemoteEvent(
-        event.changesForUndo,
-        "import",
-        importContext,
-        event.originalOnlyCids,
-      );
+      this.#undo.composeRemoteEvent(event.changesForUndo, "import", importContext);
+      this.#redo.composeRemoteEvent(event.changesForUndo, "import", importContext);
       if (!disjoint) {
         this.#group = undefined;
       }
@@ -1080,18 +1067,8 @@ export class UndoManager {
   }
 
   #recordExcluded(event: InternalUndoEvent, latestCounter: number): void {
-    this.#undo.composeRemoteEvent(
-      event.changesForUndo,
-      "skipped",
-      undefined,
-      event.originalOnlyCids,
-    );
-    this.#redo.composeRemoteEvent(
-      event.changesForUndo,
-      "skipped",
-      undefined,
-      event.originalOnlyCids,
-    );
+    this.#undo.composeRemoteEvent(event.changesForUndo, "skipped", undefined);
+    this.#redo.composeRemoteEvent(event.changesForUndo, "skipped", undefined);
     this.#shrinkToFit();
     this.#nextCounter = Math.max(this.#nextCounter, latestCounter);
   }
@@ -1257,7 +1234,7 @@ export class UndoManager {
     try {
       const prepared = this.#prepareStep(peerBig, item, remoteDiff);
       if (prepared !== undefined) {
-        const { decided, view, beforeDiff } = prepared;
+        const { decided, view, beforeDiff, stepDeps } = prepared;
         appliedStepDiff = beforeDiff;
         if (beforeDiff !== undefined) {
           for (const cid of beforeDiff.order) nextAffectedCids.add(cid);
@@ -1282,10 +1259,14 @@ export class UndoManager {
           view.map,
           this.#elementRemap,
           this.#replyToken,
+          stepDeps,
         );
         committed = true;
         callbackError = result.callbackError;
         newCopies = result.newCopies;
+        // For a container the step recreated, the inverse is its whole content:
+        // nothing its earlier recorded changes are rebased over.
+        for (const [original] of newCopies) appliedStepDiff?.delete(original);
         this.#provenance.recordLog(result.restoreLog);
         for (const [k, v] of view.map) {
           this.#containerRemap.set(k, v);
@@ -1456,6 +1437,8 @@ export class UndoManager {
         decided: DecideResult;
         view: ContainerView;
         beforeDiff: UndoDiffBatch | undefined;
+        /** What each run of the step's ops was written on, oldest first. */
+        stepDeps: readonly (readonly CodecId[])[];
       }
     | undefined {
     const stepOps = this.#doc._stepOps(peerBig, item.span);
@@ -1513,7 +1496,7 @@ export class UndoManager {
           item.textStyleCids,
           item.span,
         );
-        return { decided, view, beforeDiff };
+        return { decided, view, beforeDiff, stepDeps: [sealed.deps] };
       }
     }
 
@@ -1562,6 +1545,8 @@ export class UndoManager {
         changesOnly: true,
         ...(captureAtStepEnd !== undefined ? { onAtFrom: captureAtStepEnd } : {}),
       });
+
+      this.#selectChanges(checkoutRes.diff, checkoutRes.kept, view);
 
       // Track texts with styles in this span.
       for (const [cid, d] of checkoutRes.diff.entries) {
@@ -1661,7 +1646,28 @@ export class UndoManager {
       extraStyleCids,
       item.span,
     );
-    return { decided, view, beforeDiff };
+    return { decided, view, beforeDiff, stepDeps: spans.map(({ deps }) => deps) };
+  }
+
+  /**
+   * A child that came back at the step's deps is in `diff` with its full
+   * content. That content belongs only in a copy the step is about to make. A
+   * container that is there now, because a peer's move brought it back or an
+   * earlier undo copied it, receives only its actual change (`kept`). Call it
+   * on the current document, never on the historical one (Rust's
+   * `UndoCheckout::select_changes`).
+   */
+  #selectChanges(
+    diff: UndoDiffBatch,
+    kept: ReadonlyMap<ContainerID, UndoDiff | undefined>,
+    view: ContainerView,
+  ): void {
+    for (const [cid, change] of kept) {
+      view.cover(this.#doc, cid);
+      if (this.#doc._needsMovableCopy(resolveRemap(view.map, cid))) continue;
+      if (change === undefined) diff.delete(cid);
+      else diff.upsert(cid, change);
+    }
   }
 
   #shrinkToFit(): void {
@@ -1695,16 +1701,26 @@ export class UndoManager {
       this.#containerRemap.clear();
       this.#elementRemap.clear();
       this.#provenance.clear();
+      this.#provenancePrunedTo = 32;
       return;
     }
-    let earliestCounter = Infinity;
-    for (const span of [...this.#undo.allSpans(), ...this.#redo.allSpans()]) {
-      if (span.start < earliestCounter) earliestCounter = span.start;
-    }
+    const earliestCounter = Math.min(
+      this.#undo.oldestCounter ?? Infinity,
+      this.#redo.oldestCounter ?? Infinity,
+    );
     if (earliestCounter !== Infinity) {
       const earliestLamport = this.#doc._lamportOf(this.#peer, earliestCounter);
       if (Number.isFinite(earliestLamport) && earliestLamport > 0) {
-        this.#provenance.prune(earliestLamport);
+        // A stale entry costs only memory, so a scan of all entries waits until
+        // they have doubled: a long undo or redo then takes linear time. A byte
+        // limit counts them, so it needs the exact set.
+        if (
+          this.#maxUndoBytes !== Infinity ||
+          this.#provenance.size >= 2 * this.#provenancePrunedTo
+        ) {
+          this.#provenance.prune(earliestLamport);
+          this.#provenancePrunedTo = Math.max(32, this.#provenance.size);
+        }
         // Only expire element/container remaps created strictly before the earliest stacked item.
         this.#elementRemap.expireThrough(earliestLamport - 1);
       }

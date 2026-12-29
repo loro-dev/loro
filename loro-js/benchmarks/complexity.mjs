@@ -184,7 +184,7 @@ for (const size of sizes) {
   });
   measure("map-jsonpath-key-lookup-1000", size, () => {
     let checksum = 0;
-    const path = `$.map.${String(size - 1).padStart(8, "0")}`;
+    const path = `$.map["${String(size - 1).padStart(8, "0")}"]`;
     for (let index = 0; index < 1_000; index += 1) {
       checksum += mapDoc.JSONPath(path)[0];
     }
@@ -202,7 +202,7 @@ for (const size of sizes) {
   });
   measure("root-jsonpath-key-lookup-1000", size, () => {
     let found = 0;
-    const path = `$.root-${size - 1}`;
+    const path = `$["root-${size - 1}"]`;
     for (let index = 0; index < 1_000; index += 1) {
       if (rootsDoc.JSONPath(path).length === 1) found += 1;
     }

@@ -1,6 +1,6 @@
 # loro.js Concurrent Tree Moves
 
-Verified against code 2026-10-17.
+Verified against code 2026-12-29.
 
 ## Effective moves, not independent parent registers
 
@@ -38,6 +38,10 @@ indexes. It captures old event positions for every affected node before changing
 any records, including a previously applied move that the incoming history makes
 ineffective. The existing tree diff sequencing remains responsible for producing
 applicable, parent-first events (see [loro-js-tree-diff.md](loro-js-tree-diff.md)).
+
+An undo step reads the placement each node had at the step's deps
+(`placementAt(node, deps)`), not the one before the step's op in lamport order: a
+peer's concurrent move can sort just before that op, and the undo gives way to it.
 
 `TreeMoves.placementAt` temporarily resolves another version and restores the
 current one. It caches an overlay of only the affected nodes for historical

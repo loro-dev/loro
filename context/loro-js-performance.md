@@ -1,6 +1,6 @@
 # loro-js Performance Architecture
 
-Verified against code 2026-09-30.
+Verified against code 2026-12-29 (undo and snapshot-hydrated marks; the rest 2026-09-30).
 
 The pure TypeScript runtime lives in `loro-js/src/runtime`. Its performance
 target is the asymptotic behavior of the Rust runtime, while accepting a larger
@@ -279,6 +279,10 @@ JavaScript constant factor.
   inserts in an 8k text it took 698 ms on `main` and takes 4.2 ms now
   (`text-scattered-edits-checkout`, 13 → 698 ms from 1k to 8k before, 1.0 →
   4.2 ms now; September 29, Node 22, 1-minute load 6–9).
+- Marks do not stop an incremental transition of snapshot-hydrated Text: completing the
+  sequence restores its anchors and style ops. `#canTransitionRecords` used to refuse
+  them, so undoing a style after loading a snapshot rebuilt the document and reported
+  the whole Text as deleted and inserted, which also broke concurrent edits.
 - First checkout after importing a 262,144-operation single-peer Text snapshot
   takes about 57 ms (medians of 5 alternating runs on a loaded Apple M5 Pro),
   versus about 148 ms for the earlier whole-document replay; 65,536 operations
@@ -306,6 +310,10 @@ JavaScript constant factor.
 When an element's deleted flag, tree parent/position, or map visibility changes,
 mutate it through its owning index helper. Direct mutation leaves subtree or
 ordered-key caches stale.
+
+- Undo of a delete reads the recorded text or values instead of checking out twice, and
+  undo provenance is pruned when it doubles. See
+  [loro-js-undo.md](loro-js-undo.md), "Cost".
 
 ## Benchmarks
 

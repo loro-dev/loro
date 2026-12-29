@@ -121,6 +121,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [skills/loro/SKILL.md](skills/loro/SKILL.md).
 - Pure TypeScript runtime indexes, complexity contracts, benchmarks, and remaining gaps:
   [context/loro-js-performance.md](context/loro-js-performance.md).
+- loro.js undo/redo: recorded inverses and what they leave out, changes that go
+  to a hidden container or its copy, delta order, pruning cost, and how it can
+  differ from Rust: [context/loro-js-undo.md](context/loro-js-undo.md).
 - loro.js vs Rust randomized Text differential tests and the Rust behaviors they
   work around: [context/loro-js-rust-differential.md](context/loro-js-rust-differential.md).
 - loro.js rich-text style anchors, entity positions, and Rust's insert/delete/mark

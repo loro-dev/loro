@@ -72,10 +72,6 @@ export class TreeMoves {
     return this.#replay(entry, this.#version);
   }
 
-  beforeMove(id: Id): Node | undefined {
-    return this.#entries.get(formatTreeId(id))?.previous;
-  }
-
   transition(version: Version): Set<string> {
     this.#query = undefined;
     const first = this.#firstDifference(version);

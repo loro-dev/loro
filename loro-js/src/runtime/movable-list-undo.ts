@@ -7,6 +7,7 @@ import type {
 import { runtimeValuesEqual } from "./movable-list";
 import type { ContainerID } from "./types";
 import {
+  compareIdLp,
   sameIdLp,
   type IdLp,
   type MovableUndoAnchorItem,
@@ -399,9 +400,11 @@ export class MovableListInverse {
       if (!sameIdLp(prev.valueWriter, old.valueWriter)) {
         const valWinner: IdLp = liveElem.valueWriter;
         if (ownership.ownsValue(valWinner)) {
-          valueTargets.set(targetKey(targetCid, resolvedId), {
-            cid: targetCid,
-            elementId: resolvedId,
+          // A peer's concurrent set names the original element, also when this
+          // step writes a copy that an earlier undo made of it.
+          valueTargets.set(targetKey(this.cid, old.id), {
+            cid: this.cid,
+            elementId: old.id,
             winner: valWinner,
             depsWriter: old.valueWriter,
             bestLoser: undefined,
@@ -411,13 +414,18 @@ export class MovableListInverse {
       if (!sameIdLp(prev.position, old.position)) {
         const posWinner: IdLp = container._state.positionWriterOf(liveElem);
         if (ownership.ownsPosition(posWinner)) {
-          moveTargets.set(targetKey(targetCid, resolvedId), {
-            cid: targetCid,
-            elementId: resolvedId,
-            winner: posWinner,
-            depsWriter: old.position,
-            bestLoser: undefined,
-          });
+          for (const [cid, elementId] of [
+            [this.cid, old.id],
+            [targetCid, resolvedId],
+          ] as const) {
+            moveTargets.set(targetKey(cid, elementId), {
+              cid,
+              elementId,
+              winner: posWinner,
+              depsWriter: old.position,
+              bestLoser: undefined,
+            });
+          }
         }
       }
     }
@@ -666,6 +674,13 @@ export class MovableListPlan {
   }
 }
 
+type LosingMove = LoserMovableMoveTarget["bestLoser"];
+
+function latestMove(a: LosingMove, b: LosingMove): LosingMove {
+  if (a === undefined || b === undefined) return a ?? b;
+  return compareIdLp(a.writer, b.writer) >= 0 ? a : b;
+}
+
 export function prepareMovableLists(
   doc: UndoHostDoc,
   diff: UndoDiffBatch,
@@ -790,7 +805,10 @@ export function prepareMovableLists(
           const resolvedId = resolveElem(e.id);
           const losingMove =
             mode === "full"
-              ? moveTargets.get(targetKey(targetCid, resolvedId))?.bestLoser
+              ? latestMove(
+                  moveTargets.get(targetKey(inv.cid, e.id))?.bestLoser,
+                  moveTargets.get(targetKey(targetCid, resolvedId))?.bestLoser,
+                )
               : undefined;
           const losingNeighbors =
             losingMove !== undefined
@@ -827,10 +845,9 @@ export function prepareMovableLists(
         if (elem !== undefined) {
           const valWriter = elem.valueWriter;
           if (ownership.ownsValue(valWriter)) {
-            const resolvedId = resolveElem(e.id);
             const losingVal =
               mode === "full"
-                ? valueTargets.get(targetKey(targetCid, resolvedId))?.bestLoser
+                ? valueTargets.get(targetKey(inv.cid, e.id))?.bestLoser
                 : undefined;
             if (losingVal !== undefined) {
               const child =
@@ -894,14 +911,18 @@ export function hasMissingMovableAnchor(
   return false;
 }
 
-/** Records element aliases when a nested MovableList child container is recreated. */
+/**
+ * Records element aliases when a nested MovableList child container is
+ * recreated. Returns false, and records nothing, if the copy does not have the
+ * values of `sourceElements`.
+ */
 export function recordRecreatedListAliases(
   elementRemap: ElementRemap,
   sourceCid: ContainerID,
   sourceElements: readonly MovableUndoElement[],
   targetList: LoroMovableList,
   containers: ReadonlyMap<ContainerID, LoroContainer>,
-): void {
+): boolean {
   const current = targetList._state.visibleElements();
   if (
     sourceElements.length !== current.length ||
@@ -913,7 +934,7 @@ export function recordRecreatedListAliases(
       return runtimeValuesEqual(value, current[i]!.value);
     })
   ) {
-    return;
+    return false;
   }
   sourceElements.forEach((e, i) => {
     const target = current[i]!;
@@ -924,4 +945,5 @@ export function recordRecreatedListAliases(
       });
     }
   });
+  return true;
 }
