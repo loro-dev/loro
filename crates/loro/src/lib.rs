@@ -762,6 +762,11 @@ impl LoroDoc {
         /// Empty-commit behavior: this method is an explicit commit. If the pending
         /// transaction is empty, any previously set next-commit options (message/timestamp/origin)
         /// are swallowed and will not carry over.
+        ///
+        /// If another thread is in a callback of this document, `commit` does not wait for it:
+        /// it can return before its event is delivered. That thread then delivers the event to
+        /// those who were subscribed at that moment, even if a [`Subscription`] was dropped
+        /// since. Events always arrive in the order of the changes.
         pub fn commit(&self) = commit_then_renew;
         /// Commit the cumulative auto commit transaction with custom options.
         ///
@@ -1127,6 +1132,9 @@ impl LoroDoc {
         ///   PeerIDs can produce conflicting OpIDs and corrupt the document.
         /// - Do not assign a fixed PeerID to a user or device without strict single-ownership locking.
         ///   Prefer the default random PeerID per process/session.
+        ///
+        /// Pending edits are committed first, with the old PeerID. What a subscriber writes in
+        /// reply to that commit keeps the old PeerID too.
         pub fn set_peer_id(&self, peer: PeerID) -> LoroResult<()>;
         /// Subscribe to changes in a container.
         ///
@@ -1203,6 +1211,8 @@ impl LoroDoc {
         /// automatically removed, providing a convenient way to implement one-time or conditional
         /// subscriptions in Rust.
         ///
+        /// If several threads use the document, they can run the callback at the same time.
+        ///
         /// # Parameters
         /// - `callback`: Function that receives `&Vec<u8>` (encoded updates) and returns `bool`
         ///   - Return `true` to keep the subscription active
@@ -1239,6 +1249,8 @@ impl LoroDoc {
         /// **Auto-unsubscription**: If the callback returns `false`, the subscription will be
         /// automatically removed, providing a convenient way to implement one-time or conditional
         /// subscriptions in Rust.
+        ///
+        /// If several threads use the document, they can run the callback at the same time.
         ///
         /// # Parameters
         /// - `callback`: Function that receives `&ID` (the new peer ID) and returns `bool`
@@ -1787,6 +1799,8 @@ impl LoroDoc {
         /// Pitfall: `commit()` can be triggered implicitly by `import`, `export`, and `checkout`.
         /// This hook still runs for those commits, which is helpful for annotating metadata
         /// even for implicit commits.
+        ///
+        /// If several threads use the document, they can run the callback at the same time.
         ///
         /// # Parameters
         /// - `callback`: Function that receives `&PreCommitCallbackPayload` and returns `bool`
@@ -3281,6 +3295,8 @@ impl UndoManager {
     /// They follow normal recording rules and can trigger this hook again.
     /// If the hook edits the document, let it return before calling any
     /// undo manager on the same document, including a different manager.
+    ///
+    /// The item is already on the stack when this runs, with empty metadata until it returns.
     pub fn set_on_push(&mut self, on_push: Option<OnPush>) {
         if let Some(on_push) = on_push {
             self.0.set_on_push(Some(Box::new(move |u, c, e| {

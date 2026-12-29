@@ -224,6 +224,11 @@ pub struct LoroDocInner {
     first_commit_from_peer_subs:
         SubscriberSetWithQueue<(), FirstCommitFromPeerCallback, FirstCommitFromPeerPayload>,
     pre_commit_subs: SubscriberSetWithQueue<(), PreCommitCallback, PreCommitCallbackPayload>,
+    /// Written only by the thread that holds `txn`, which also takes them out.
+    pub(crate) deferred_notifications: crate::sync::Mutex<loro::DeferredNotifications>,
+    /// Commits made while an undo keeps other writers out. Their subscribers are called
+    /// after that, see `undo::UndoExclusive`.
+    pub(crate) held_deliveries: crate::sync::Mutex<Option<undo::HeldDeliveries>>,
     pub(crate) undo_managers: crate::sync::Mutex<
         Vec<
             std::sync::Weak<

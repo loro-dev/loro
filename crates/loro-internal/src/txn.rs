@@ -102,23 +102,63 @@ impl crate::LoroDoc {
     }
 
     #[inline]
+    pub(crate) fn has_pending_edits(&self) -> bool {
+        self.txn.lock().as_ref().is_some_and(|txn| !txn.is_empty())
+    }
+
+    /// Whether all edits that are not committed yet reply to an undo/redo of this manager.
+    pub(crate) fn has_pending_reply(&self, manager: crate::undo::reply::UndoneBy) -> bool {
+        self.txn
+            .lock()
+            .as_ref()
+            .is_some_and(|txn| txn.undone_by.get() == Some(manager))
+    }
+
     pub(crate) fn has_post_commit_work(&self, events: &[DocDiff], id_span: IdSpan) -> bool {
         !events.is_empty()
             || (id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast())
     }
 
-    pub(crate) fn emit_post_commit(&self, post_commit: PostCommit, id_span: IdSpan) {
+    pub(crate) fn emit_post_commit(&self, mut post_commit: PostCommit, id_span: IdSpan) {
+        // Under the undo gate only the undo managers hear of the commit now.
+        if self.txn.is_exclusive_to_current_thread() && self.held_deliveries.lock().is_some() {
+            let hooks = self
+                .observer
+                .notify_managers(&mut post_commit.events, &mut []);
+            if let Some(held) = self.held_deliveries.lock().as_mut() {
+                held.post_commits.push((post_commit, id_span, hooks));
+            }
+            return;
+        }
+
+        let hooks = self
+            .observer
+            .notify_managers(&mut post_commit.events, &mut []);
+        self.emit_notified_post_commit(post_commit, id_span, hooks)
+    }
+
+    /// The part of [`Self::emit_post_commit`] that runs user code.
+    pub(crate) fn emit_notified_post_commit(
+        &self,
+        post_commit: PostCommit,
+        id_span: IdSpan,
+        hooks: crate::subscription::HookCalls,
+    ) {
         // A panicking subscriber must not drop the other events, nor the
         // local update of this commit, which apps send to their peers.
         let mut panic = DeferredPanic::default();
-        for event in post_commit.events {
-            panic.run(|| self.observer.emit(event));
-        }
+        // Without an event, the edits are from this thread.
+        let undone_by = match post_commit.events.last() {
+            Some(event) => event.undone_by,
+            None => crate::undo::reply::replying_to(),
+        };
+        panic.run(|| self.observer.emit_notified(post_commit.events, hooks));
 
         if id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast() {
             let bytes = post_commit
                 .local_update
                 .unwrap_or_else(|| export_fast_updates_in_range(&self.oplog.lock(), &[id_span]));
+            let _reply = crate::undo::reply::reply_scope(undone_by);
             panic.run(|| self.local_update_subs.emit(&(), bytes));
         }
         panic.resume();
@@ -263,6 +303,8 @@ pub struct Transaction {
     /// Set while an undo/redo step writes into this transaction; see
     /// [`RestoreRecorder`].
     restores: Option<Box<RestoreRecorder>>,
+    /// Whether all ops are made by an undo/redo or in reply to it.
+    undone_by: crate::undo::reply::CommonCause,
 }
 
 /// In-container target of a restoring value write (`Restores::value`), paired
@@ -944,6 +986,7 @@ impl Transaction {
             budget_scope_linear_bytes: crate::memory::wasm_linear_memory_bytes(),
             local_inverse: LocalInverseRecorder::Unknown,
             restores: None,
+            undone_by: Default::default(),
         })
     }
 
@@ -1144,7 +1187,7 @@ impl Transaction {
 
     fn take_events_if(state: &mut DocState, take: bool) -> Vec<DocDiff> {
         if take {
-            state.take_events()
+            state.take_events_to_deliver()
         } else {
             Vec::new()
         }
@@ -1323,6 +1366,7 @@ impl Transaction {
             Frontiers::from_id(last_id),
             diff.map(|arr| InternalDocDiff {
                 local_inverse,
+                undone_by: self.undone_by.get(),
                 by: crate::event::EventTriggerKind::Local,
                 origin: self.origin.clone(),
                 diff: Cow::Owned(
@@ -1725,6 +1769,7 @@ impl Transaction {
             .local_ops_payload_bytes
             .saturating_add(op.payload_heap_bytes());
         self.local_ops.push(op);
+        self.undone_by.add(crate::undo::reply::replying_to());
         Ok(())
     }
 

@@ -1169,6 +1169,18 @@ impl DocState {
         std::mem::take(&mut self.event_recorder.events)
     }
 
+    /// [`Self::take_events`] for events that will be delivered. It gives them their turns
+    /// here, under the state lock, so that the turns follow the order of the changes.
+    pub(crate) fn take_events_to_deliver(&mut self) -> Vec<DocDiff> {
+        let mut events = self.take_events();
+        if let Some(activity) = &self.observer_activity {
+            for event in &mut events {
+                activity.assign_turns(event);
+            }
+        }
+        events
+    }
+
     /// Record the next diff.
     /// Caller should call [pre_txn] before calling this.
     ///
@@ -2152,6 +2164,7 @@ impl DocState {
                     diff: unknown_diffs.into(),
                     new_version: Cow::Owned(frontiers.clone()),
                     local_inverse: None,
+                    undone_by: crate::undo::reply::replying_to(),
                 },
                 DiffMode::Checkout,
             )?;
@@ -2187,6 +2200,7 @@ impl DocState {
                     diff: diff.into(),
                     new_version: Cow::Borrowed(&frontiers),
                     local_inverse: None,
+                    undone_by: crate::undo::reply::replying_to(),
                 },
                 before,
             );
@@ -3078,6 +3092,10 @@ impl DocState {
                     }],
                     hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
+                    undone_by: diff0.undone_by,
+                    undo_turn: Default::default(),
+                    public_turn: Default::default(),
+                    next_id: None,
                 };
             }
         }
@@ -3095,6 +3113,8 @@ impl DocState {
         let origin = diffs[0].origin.clone();
         // Several local commits in one event: their inverses chain only if each
         // continues right after the previous one.
+        let mut undone_by = crate::undo::reply::CommonCause::default();
+        diffs.iter().for_each(|x| undone_by.add(x.undone_by));
         let mut local_inverse = diffs[0].local_inverse.clone();
         for next in diffs[1..].iter() {
             local_inverse =
@@ -3181,6 +3201,10 @@ impl DocState {
             diff,
             hidden_changes,
             local_inverse,
+            undone_by: undone_by.get(),
+            undo_turn: Default::default(),
+            public_turn: Default::default(),
+            next_id: None,
         }
     }
 

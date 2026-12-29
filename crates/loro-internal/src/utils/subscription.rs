@@ -1,4 +1,3 @@
-use either::Either;
 /*
 This file is modified from the original file in the following repo:
 https://github.com/zed-industries/zed
@@ -227,42 +226,13 @@ Apache License
    END OF TERMS AND CONDITIONS
 
 */
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-use crate::sync::thread;
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-use thread::ThreadId;
-
-use crate::sync::{AtomicBool, Mutex};
+use crate::sync::{thread_mark, AtomicBool, Mutex};
 use loro_common::FxHashMap;
 use smallvec::SmallVec;
+use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::{fmt::Debug, mem};
-
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EmitLockId;
-
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-impl EmitLockId {
-    #[inline(always)]
-    fn current() -> Self {
-        Self
-    }
-}
-
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EmitLockId(ThreadId);
-
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-impl EmitLockId {
-    #[inline(always)]
-    fn current() -> Self {
-        Self(thread::current().id())
-    }
-}
 
 #[derive(Debug)]
 pub enum SubscriptionError {
@@ -286,7 +256,7 @@ impl<EmitterKey, Callback> SubscriberSetInner<EmitterKey, Callback> {
     #[inline]
     fn update_non_empty(&self, lock: &SubscriberSetState<EmitterKey, Callback>) {
         self.non_empty.store(
-            !lock.subscribers.is_empty() || !lock.pending_subscribers.is_empty(),
+            !lock.subscribers.is_empty(),
             std::sync::atomic::Ordering::Release,
         );
     }
@@ -298,22 +268,30 @@ impl<EmitterKey, Callback> Clone for SubscriberSet<EmitterKey, Callback> {
     }
 }
 
-type SubscriberList<Callback> = Vec<(usize, Subscriber<Callback>)>;
+type SubscriberList<Callback> = Vec<(usize, Arc<Subscriber<Callback>>)>;
+
+/// The subscribers at one moment, see [`SubscriberSet::snapshot`]. Dropping it can run user
+/// code: the destructor of a callback that was unsubscribed meanwhile.
+pub(crate) struct SubscriberSnapshot<Callback>(SmallVec<[Arc<Subscriber<Callback>>; 2]>);
+
+impl<Callback> SubscriberSnapshot<Callback> {
+    /// Every subscriber is called even if one panics. The first panic is raised at the end.
+    pub(crate) fn call(&self, f: &mut dyn FnMut(&Callback)) {
+        let mut panic = DeferredPanic::default();
+        for subscriber in &self.0 {
+            if subscriber.active.load(Ordering::Relaxed) {
+                panic.run(|| f(&subscriber.callback));
+            }
+        }
+        panic.resume();
+    }
+}
 
 struct SubscriberSetState<EmitterKey, Callback> {
-    subscribers: FxHashMap<EmitterKey, Either<SubscriberList<Callback>, EmitLockId>>,
-    /// Subscribers added while their emitter was mid-emit.
-    ///
-    /// `retain` swaps an emitter's map out for an `EmitLockId` marker
-    /// while it invokes callbacks, so during that window there is no
-    /// map to insert into. The marker cannot simply be replaced: it is
-    /// what makes a concurrent `retain` wait instead of emitting the
-    /// same emitter twice, and what lets `is_recursive_calling` spot a
-    /// re-entrant emit. Parking the new subscriber here keeps the
-    /// marker intact, and `retain` folds these back in when it
-    /// restores the map.
-    pending_subscribers: FxHashMap<EmitterKey, SubscriberList<Callback>>,
-    dropped_subscribers: Vec<(EmitterKey, usize)>,
+    subscribers: FxHashMap<EmitterKey, SubscriberList<Callback>>,
+    /// The emitters being delivered, each with the thread that delivers it. It only
+    /// tells a thread that it is inside its own delivery; other threads never wait.
+    emitting: SmallVec<[(EmitterKey, usize); 1]>,
     next_subscriber_id: usize,
 }
 
@@ -333,8 +311,7 @@ where
         Self(Arc::new(SubscriberSetInner {
             state: Mutex::new(SubscriberSetState {
                 subscribers: Default::default(),
-                pending_subscribers: Default::default(),
-                dropped_subscribers: Default::default(),
+                emitting: Default::default(),
                 next_subscriber_id: 0,
             }),
             non_empty: Arc::new(crate::sync::AtomicBool::new(false)),
@@ -342,9 +319,9 @@ where
     }
 
     fn remove_subscriber_by_id(
-        subscribers: &mut Vec<(usize, Subscriber<Callback>)>,
+        subscribers: &mut SubscriberList<Callback>,
         subscriber_id: usize,
-    ) -> Option<Subscriber<Callback>> {
+    ) -> Option<Arc<Subscriber<Callback>>> {
         subscribers
             .binary_search_by_key(&subscriber_id, |(id, _)| *id)
             .ok()
@@ -379,24 +356,16 @@ where
                     return;
                 };
 
-                if let Either::Left(subscribers) = subscribers {
-                    let removed = Self::remove_subscriber_by_id(subscribers, subscriber_id);
-                    if subscribers.is_empty() {
-                        lock.subscribers.remove(&emitter_key);
-                    }
-                    this.update_non_empty(&lock);
-                    // Drop the subscriber only after releasing the lock: its callback
-                    // may own another `Subscription` (or an `UndoManager`) on this set,
-                    // whose drop takes this lock again (loro-dev/loro#1162).
-                    drop(lock);
-                    drop(removed);
-                    return;
+                let removed = Self::remove_subscriber_by_id(subscribers, subscriber_id);
+                if subscribers.is_empty() {
+                    lock.subscribers.remove(&emitter_key);
                 }
-
-                // We didn't manage to remove the subscription, which means it was dropped
-                // while invoking the callback. Mark it as dropped so that we can remove it
-                // later.
-                lock.dropped_subscribers.push((emitter_key, subscriber_id));
+                this.update_non_empty(&lock);
+                // Drop the subscriber only after releasing the lock: its callback
+                // may own another `Subscription` (or an `UndoManager`) on this set,
+                // whose drop takes this lock again (loro-dev/loro#1162).
+                drop(lock);
+                drop(removed);
             })))),
         };
         let subscription = Subscription {
@@ -408,25 +377,10 @@ where
             callback,
             _sub: inner_sub,
         };
-        // Subscribing to an emitter that is mid-emit is legal and
-        // happens whenever one thread adds a listener while another is
-        // delivering events for the same key (or a callback subscribes
-        // re-entrantly). The map is checked out by `retain` in that
-        // window, so park the subscriber instead of unwrapping a
-        // `Left` that is not there.
-        if matches!(lock.subscribers.get(&emitter_key_1), Some(Either::Right(_))) {
-            lock.pending_subscribers
-                .entry(emitter_key_1)
-                .or_default()
-                .push((subscriber_id, subscriber));
-        } else {
-            lock.subscribers
-                .entry(emitter_key_1)
-                .or_insert_with(|| Either::Left(Vec::new()))
-                .as_mut()
-                .unwrap_left()
-                .push((subscriber_id, subscriber));
-        }
+        lock.subscribers
+            .entry(emitter_key_1)
+            .or_default()
+            .push((subscriber_id, Arc::new(subscriber)));
         self.0
             .non_empty
             .store(true, std::sync::atomic::Ordering::Release);
@@ -440,127 +394,103 @@ where
         if self.is_empty_fast() {
             return false;
         }
-        if let Some(Either::Right(lock_id)) = self.0.state.lock().subscribers.get(emitter) {
-            *lock_id == EmitLockId::current()
-        } else {
-            false
-        }
+        let me = thread_mark();
+        self.0
+            .state
+            .lock()
+            .emitting
+            .iter()
+            .any(|(key, thread)| *thread == me && key == emitter)
     }
 
     /// Call the given callback for each subscriber to the given emitter.
     /// If the callback returns false, the subscriber is removed.
+    ///
+    /// This never waits for another thread's delivery. The caller may hold a lock that
+    /// a running callback needs, such as the undo gate, a lock of the user, or a
+    /// delivery on another document, so waiting here would deadlock. Two threads can
+    /// therefore run the same callback at the same time, which `Send + Sync` allows.
+    ///
+    /// The subscribers are those registered when the delivery starts.
     pub fn retain(
         &self,
         emitter: &EmitterKey,
-        f: &mut dyn FnMut(&mut Callback) -> bool,
+        f: &mut dyn FnMut(&Callback) -> bool,
     ) -> Result<(), SubscriptionError> {
         if self.is_empty_fast() {
             return Ok(());
         }
-        let mut subscribers = {
-            #[cfg_attr(
-                all(target_arch = "wasm32", not(target_feature = "atomics")),
-                allow(clippy::never_loop)
-            )]
-            let inner = loop {
-                let mut subscriber_set_state = self.0.state.lock();
-                let Some(set) = subscriber_set_state.subscribers.get_mut(emitter) else {
-                    return Ok(());
-                };
-                match set {
-                    Either::Left(_) => {
-                        break std::mem::replace(set, Either::Right(EmitLockId::current()))
-                            .unwrap_left();
-                    }
-                    Either::Right(lock_thread) => {
-                        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-                        {
-                            let _ = lock_thread;
-                            return Err(SubscriptionError::CannotEmitEventDueToRecursiveCall);
-                        }
-                        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-                        if EmitLockId::current() == *lock_thread {
-                            return Err(SubscriptionError::CannotEmitEventDueToRecursiveCall);
-                        } else {
-                            // return Ok(());
-                            drop(subscriber_set_state);
-                            #[cfg(loom)]
-                            loom::thread::yield_now();
-                            #[cfg(not(loom))]
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                    }
-                }
+        let me = thread_mark();
+        let subscribers: SmallVec<[(usize, Arc<Subscriber<Callback>>); 4]> = {
+            let mut state = self.0.state.lock();
+            let state = &mut *state;
+            if state
+                .emitting
+                .iter()
+                .any(|(key, thread)| *thread == me && key == emitter)
+            {
+                return Err(SubscriptionError::CannotEmitEventDueToRecursiveCall);
+            }
+            let Some(subscribers) = state.subscribers.get(emitter) else {
+                return Ok(());
             };
-            inner
+            state.emitting.push((emitter.clone(), me));
+            subscribers.iter().cloned().collect()
         };
 
-        // A panicking callback must not take the checked-out subscribers with
-        // it: the marker left in their place would make later emits on this
-        // thread queue forever and emits on other threads wait forever. The
-        // other subscribers still get the event, the map is put back, and the
-        // first panic is raised again at the end.
+        // Every subscriber gets the event even if one panics, and the delivery is
+        // always ended: the first panic is raised again at the end.
         let mut panic = DeferredPanic::default();
-        subscribers.retain_mut(|(_, subscriber)| {
+        let mut rejected: SmallVec<[usize; 1]> = SmallVec::new();
+        for (id, subscriber) in &subscribers {
             if !subscriber.active.load(Ordering::Relaxed) {
-                return true;
+                continue;
             }
-            panic.run(|| f(&mut subscriber.callback)).unwrap_or(true)
-        });
+            if !panic.run(|| f(&subscriber.callback)).unwrap_or(true) {
+                // Not again on a thread that has yet to reach this subscriber.
+                subscriber.active.store(false, Ordering::Relaxed);
+                rejected.push(*id);
+            }
+        }
 
         let mut lock = self.0.state.lock();
-
-        let extend_sorted =
-            |dst: &mut Vec<(usize, Subscriber<Callback>)>,
-             mut extra: Vec<(usize, Subscriber<Callback>)>| {
-                let needs_sort = dst
-                    .last()
-                    .zip(extra.first())
-                    .is_some_and(|((a, _), (b, _))| a >= b);
-                dst.append(&mut extra);
-                if needs_sort {
-                    loro_common::compact_sort::sort_unstable_by_key(dst, |(id, _)| *id);
-                }
-            };
-
-        // Add any new subscribers that were added while invoking the callback.
-        if let Some(Either::Left(new_subscribers)) = lock.subscribers.remove(emitter) {
-            extend_sorted(&mut subscribers, new_subscribers);
+        let state = &mut *lock;
+        if let Some(i) = state
+            .emitting
+            .iter()
+            .position(|(key, thread)| *thread == me && key == emitter)
+        {
+            state.emitting.swap_remove(i);
         }
-        // …including those parked because this emitter was checked
-        // out. Folded in BEFORE the dropped sweep below, so one that
-        // was unsubscribed again mid-emit is still dropped.
-        if let Some(parked) = lock.pending_subscribers.remove(emitter) {
-            extend_sorted(&mut subscribers, parked);
-        }
-
-        // Remove any dropped subscriptions that were dropped while invoking the callback.
-        let mut removed = Vec::new();
-        for (dropped_emitter, dropped_subscription_id) in mem::take(&mut lock.dropped_subscribers) {
-            if *emitter == dropped_emitter {
-                if let Some(sub) =
-                    Self::remove_subscriber_by_id(&mut subscribers, dropped_subscription_id)
-                {
-                    removed.push(sub);
+        let mut removed: SmallVec<[Arc<Subscriber<Callback>>; 1]> = SmallVec::new();
+        if !rejected.is_empty() {
+            if let Some(list) = state.subscribers.get_mut(emitter) {
+                removed.extend(
+                    rejected
+                        .iter()
+                        .filter_map(|id| Self::remove_subscriber_by_id(list, *id)),
+                );
+                if list.is_empty() {
+                    state.subscribers.remove(emitter);
                 }
-            } else {
-                lock.dropped_subscribers
-                    .push((dropped_emitter, dropped_subscription_id));
             }
+            self.0.update_non_empty(state);
         }
-
-        if subscribers.is_empty() {
-            lock.subscribers.remove(emitter);
-        } else {
-            lock.subscribers
-                .insert(emitter.clone(), Either::Left(subscribers));
-        }
-        self.0.update_non_empty(&lock);
         // Drop callbacks outside the lock; see the unsubscribe closure in `insert`.
+        // Dropping one can run user code, which may panic as well.
         drop(lock);
-        drop(removed);
+        panic.run(|| drop((removed, subscribers)));
         panic.resume();
         Ok(())
+    }
+
+    pub(crate) fn snapshot(&self, emitter: &EmitterKey) -> SubscriberSnapshot<Callback> {
+        if self.is_empty_fast() {
+            return SubscriberSnapshot(Default::default());
+        }
+        let state = self.0.state.lock();
+        let list = state.subscribers.get(emitter).into_iter().flatten();
+        SubscriberSnapshot(list.map(|(_, subscriber)| subscriber.clone()).collect())
     }
 
     #[inline]
@@ -578,9 +508,7 @@ where
     #[inline]
     pub fn with_included_checker<R>(&self, f: impl FnOnce(&dyn Fn(&EmitterKey) -> bool) -> R) -> R {
         let lock = self.0.state.lock();
-        let may_include = |key: &EmitterKey| {
-            lock.subscribers.contains_key(key) || lock.pending_subscribers.contains_key(key)
-        };
+        let may_include = |key: &EmitterKey| lock.subscribers.contains_key(key);
         f(&may_include)
     }
 
@@ -608,7 +536,6 @@ where
         let lock = self.0.state.lock();
         f.debug_struct("SubscriberSet")
             .field("subscriber_count", &lock.subscribers.len())
-            .field("dropped_subscribers_count", &lock.dropped_subscribers.len())
             .field("next_subscriber_id", &lock.next_subscriber_id)
             .finish()
     }
@@ -672,6 +599,10 @@ impl Drop for InnerSubscription {
     }
 }
 
+/// What a callback emitted for the emitter it is called for, by thread: a thread delivers
+/// its own recursive payloads.
+type RecursivePayloads<EmitterKey, Payload> = Mutex<FxHashMap<(EmitterKey, usize), Vec<Payload>>>;
+
 /// A wrapper around `SubscriberSet` that automatically handles recursive event emission.
 ///
 /// This struct differs from `SubscriberSet` in the following ways:
@@ -684,7 +615,7 @@ impl Drop for InnerSubscription {
 #[derive(Clone)]
 pub struct SubscriberSetWithQueue<EmitterKey, Callback, Payload> {
     subscriber_set: SubscriberSet<EmitterKey, Callback>,
-    queue: Arc<Mutex<FxHashMap<EmitterKey, Vec<Payload>>>>,
+    queue: Arc<RecursivePayloads<EmitterKey, Payload>>,
 }
 
 impl<EmitterKey, Callback, Payload> Debug
@@ -699,7 +630,7 @@ impl<EmitterKey, Callback, Payload> Default
     for SubscriberSetWithQueue<EmitterKey, Callback, Payload>
 where
     EmitterKey: 'static + Eq + Hash + Clone + Debug + Send + Sync,
-    Callback: 'static + Send + Sync + for<'a> FnMut(&'a Payload) -> bool,
+    Callback: 'static + Send + Sync + for<'a> Fn(&'a Payload) -> bool,
     Payload: Send + Sync + Debug,
 {
     fn default() -> Self {
@@ -709,7 +640,7 @@ where
 
 pub struct WeakSubscriberSetWithQueue<EmitterKey, Callback, Payload> {
     subscriber_set: Weak<SubscriberSetInner<EmitterKey, Callback>>,
-    queue: Weak<Mutex<FxHashMap<EmitterKey, Vec<Payload>>>>,
+    queue: Weak<RecursivePayloads<EmitterKey, Payload>>,
 }
 
 impl<EmitterKey, Callback, Payload> Debug
@@ -794,7 +725,7 @@ impl DeferredPanic {
 impl<EmitterKey, Callback, Payload> SubscriberSetWithQueue<EmitterKey, Callback, Payload>
 where
     EmitterKey: 'static + Eq + Hash + Clone + Debug + Send + Sync,
-    Callback: 'static + Send + Sync + for<'a> FnMut(&'a Payload) -> bool,
+    Callback: 'static + Send + Sync + for<'a> Fn(&'a Payload) -> bool,
     Payload: Send + Sync + Debug,
 {
     pub fn new() -> Self {
@@ -823,9 +754,9 @@ where
 
     pub fn emit(&self, key: &EmitterKey, payload: Payload) {
         let mut panic = DeferredPanic::default();
-        let mut pending_events: SmallVec<[Payload; 1]> = SmallVec::new();
-        pending_events.push(payload);
-        while let Some(payload) = pending_events.pop() {
+        let mut next = Some(payload);
+        let mut pending_events = std::collections::VecDeque::new();
+        while let Some(payload) = next.take().or_else(|| pending_events.pop_front()) {
             // A subscriber that panicked still had the payload delivered to the others.
             let result = panic
                 .run(|| {
@@ -836,13 +767,16 @@ where
             match result {
                 Ok(_) => {
                     let mut queue = self.queue.lock();
-                    if let Some(new_pending_events) = queue.remove(key) {
+                    if let Some(new_pending_events) = queue.remove(&(key.clone(), thread_mark())) {
                         pending_events.extend(new_pending_events);
                     }
                 }
                 Err(SubscriptionError::CannotEmitEventDueToRecursiveCall) => {
                     let mut queue = self.queue.lock();
-                    queue.entry(key.clone()).or_default().push(payload);
+                    queue
+                        .entry((key.clone(), thread_mark()))
+                        .or_default()
+                        .push(payload);
                 }
             }
         }

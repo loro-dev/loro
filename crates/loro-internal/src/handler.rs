@@ -4185,7 +4185,14 @@ impl MapHandler {
 pub(crate) fn lock_or_start_txn<'a>(
     doc: &'a LoroDoc,
 ) -> LoroResult<crate::lock::LoroMutexGuard<'a, Option<Transaction>>> {
-    let mut txn = doc.txn.lock();
+    let mut txn = match doc.txn.try_lock() {
+        Some(txn) => txn,
+        // A pre-commit callback runs under the lock.
+        None if doc.txn.is_held_by_current_thread() => {
+            return Err(LoroError::DuplicatedTransactionError)
+        }
+        None => doc.txn.lock(),
+    };
     loop {
         if txn.is_some() {
             return Ok(txn);

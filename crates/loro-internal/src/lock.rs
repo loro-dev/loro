@@ -52,6 +52,9 @@ pub struct LoroMutex<T> {
     /// Used only by the `Txn` lock. Stored inline so the writer check reads the
     /// same allocation (usually the same cache line) as the mutex itself.
     txn_gate: TxnGate,
+    /// Held by a thread while it waits for a contended `Txn` lock, and only then. See
+    /// [`Self::let_waiters_first`].
+    turnstile: Mutex<()>,
     /// The [`crate::sync::thread_mark`] of the thread holding the `Txn` lock, or 0.
     /// Kept in release builds too, unlike the order tracking: code that runs under
     /// the lock, such as event and pre-commit callbacks, can call back into the doc,
@@ -221,6 +224,7 @@ impl LoroLockGroup {
             currently_locked_in_this_thread: self.g.clone(),
             kind: kind as u8,
             txn_gate: TxnGate::new(),
+            turnstile: Mutex::new(()),
             holder: std::sync::atomic::AtomicUsize::new(0),
             stats_dirty: std::sync::OnceLock::new(),
         }
@@ -282,15 +286,49 @@ impl<T> LoroMutex<T> {
         }
     }
 
+    /// Whether this thread runs a compound operation, see [`Self::lock_exclusive`].
+    pub(crate) fn is_exclusive_to_current_thread(&self) -> bool {
+        self.txn_gate.active.load(Ordering::SeqCst) && self.txn_gate.is_owned_by_current_thread()
+    }
+
     /// Acquire the underlying mutex. Transaction writers wait while another
     /// thread runs a compound operation (see [`Self::lock_exclusive`]).
     #[inline]
     fn acquire(&self) -> MutexGuard<'_, T> {
-        let guard = self.lock.lock_with_kind("LoroMutex");
+        // Only a contended `Txn` lock pays for the check. Debug builds also find it
+        // in `begin_order_check`.
+        let guard = match self.lock.try_lock() {
+            Some(guard) => guard,
+            None => {
+                if self.kind == LockKind::Txn as u8 && self.is_held_by_current_thread() {
+                    panic!(
+                        "This document is in the middle of a commit, import or export on \
+                         this thread, so the call would wait for itself. A pre-commit \
+                         callback must not edit, commit, export or check out its document."
+                    );
+                }
+                let _turn = (self.kind == LockKind::Txn as u8)
+                    .then(|| self.turnstile.lock_ignoring_poison());
+                self.lock.lock_with_kind("LoroMutex")
+            }
+        };
         if self.kind != LockKind::Txn as u8 || !self.txn_gate.must_wait() {
             return guard;
         }
         self.acquire_after_exclusive(guard)
+    }
+
+    /// Let a thread that already waits for the `Txn` lock have it first. For operations that
+    /// hold the lock for long. The mutex is not fair: a thread that runs them one after the
+    /// other takes the lock back before a waiting thread wakes up, for seconds on end.
+    ///
+    /// Waits for nothing that locking would not wait for: a thread in the turnstile only waits
+    /// for the lock itself.
+    pub(crate) fn let_waiters_first(&self) {
+        // The holder would wait for a thread that waits for it. Locking again reports that.
+        if !self.is_held_by_current_thread() {
+            drop(self.turnstile.lock_ignoring_poison());
+        }
     }
 
     /// Slow path: another thread owns the compound operation. Checking only

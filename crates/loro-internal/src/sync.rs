@@ -6,18 +6,19 @@ pub use std::thread;
 #[cfg(loom)]
 mod raw {
     pub use loom::sync::{
-        LockResult, Mutex as RawMutex, MutexGuard, RwLock as RawRwLock, RwLockReadGuard,
+        Condvar, LockResult, Mutex as RawMutex, MutexGuard, RwLock as RawRwLock, RwLockReadGuard,
         RwLockWriteGuard,
     };
 }
 #[cfg(not(loom))]
 mod raw {
     pub use std::sync::{
-        LockResult, Mutex as RawMutex, MutexGuard, RwLock as RawRwLock, RwLockReadGuard,
+        Condvar, LockResult, Mutex as RawMutex, MutexGuard, RwLock as RawRwLock, RwLockReadGuard,
         RwLockWriteGuard,
     };
 }
 
+pub(crate) use raw::Condvar;
 pub use raw::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(loom)]

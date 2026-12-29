@@ -327,7 +327,7 @@ const REFUSED: &str = "Err(DuplicatedTransactionError) Err(ImportWhenInTxn) Err(
      Err(ImportWhenInTxn) Err(ImportWhenInTxn) Err(ImportWhenInTxn)";
 
 #[test]
-fn event_callbacks_get_errors_instead_of_waiting_for_themselves() {
+fn event_callbacks_can_import() {
     let source = doc(5);
     source.get_map("m").insert("k", 1).unwrap();
     source.commit_then_renew();
@@ -369,10 +369,17 @@ fn event_callbacks_get_errors_instead_of_waiting_for_themselves() {
         doc.import_batch_detailed(&[second.clone(), third.clone()])
             .unwrap();
         counts.push(calls());
-        assert_eq!(counts, [1, 2, 3, 4, 5, 6], "auto_commit={auto_commit}");
+        // The first callback imports `other`, whose own event calls back as well. The batch
+        // in step 5 then brings nothing new.
+        assert_eq!(counts, [2, 3, 4, 5, 5, 6], "auto_commit={auto_commit}");
 
+        // The transaction lock is released before the callbacks run.
         let seen = seen.lock().unwrap();
-        assert!(seen.iter().all(|s| s == REFUSED), "{seen:?}");
+        assert!(
+            seen.iter().all(|s| !s.contains("ImportWhenInTxn")),
+            "{seen:?}"
+        );
+        assert_eq!(deep_json(&doc)["n"]["k"], 1);
         drop(seen);
         doc.import(&other).unwrap();
         assert!(doc.txn().is_ok() || auto_commit);

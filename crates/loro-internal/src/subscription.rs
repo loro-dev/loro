@@ -4,7 +4,9 @@ use super::{
 };
 use crate::{
     container::idx::ContainerIdx,
-    utils::subscription::{DeferredPanic, SubscriberSet},
+    undo::delivery::{PublicOrder, Turn, UndoOrder},
+    undo::reply::reply_scope,
+    utils::subscription::{DeferredPanic, SubscriberSet, SubscriberSnapshot},
     ContainerDiff, LoroDoc, Subscription,
 };
 use loro_common::FxHashMap;
@@ -34,9 +36,32 @@ impl LoroDoc {
 pub(crate) struct ObserverActivity {
     root_non_empty: Arc<crate::sync::AtomicBool>,
     container_non_empty: Arc<crate::sync::AtomicBool>,
+    managers_non_empty: Arc<crate::sync::AtomicBool>,
+    undo_order: Arc<UndoOrder>,
+    public_order: Arc<PublicOrder>,
 }
 
 impl ObserverActivity {
+    /// Call it under the state lock, so that the turns follow the order of the changes.
+    pub(crate) fn assign_turns(&self, event: &mut DocDiff) {
+        event.undo_turn = self.assign_undo_turn();
+        event.public_turn = self.public_order.assign();
+    }
+
+    /// Call it under the state lock.
+    pub(crate) fn assign_undo_turn(&self) -> Turn<UndoOrder> {
+        if self.has_managers() {
+            self.undo_order.assign()
+        } else {
+            Turn::default()
+        }
+    }
+
+    fn has_managers(&self) -> bool {
+        self.managers_non_empty
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     #[inline]
     pub(crate) fn has_subscribers(&self) -> bool {
         self.root_non_empty
@@ -44,89 +69,97 @@ impl ObserverActivity {
             || self
                 .container_non_empty
                 .load(std::sync::atomic::Ordering::Acquire)
+            || self.has_managers()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum RootGroup {
-    Undo,
-    Public,
+/// What an undo manager hears of.
+pub(crate) enum ManagerNotice<'a> {
+    Event(DiffEvent<'a>),
+    /// The document's peer changed. Its next op gets this id.
+    Peer(ID),
+}
+
+/// A call of `on_push`, with the event that pushed the item.
+pub(crate) type HookCall = Box<dyn for<'a> FnOnce(Option<DiffEvent<'a>>) + Send>;
+/// Updates a manager. It must not run user code: that goes into the [`HookCall`].
+pub(crate) type ManagerCallback =
+    Box<dyn for<'a> Fn(ManagerNotice<'a>) -> Option<HookCall> + Send + Sync>;
+/// The hooks to call for some events.
+#[derive(Default)]
+pub(crate) struct HookCalls {
+    /// Each with the index of its event.
+    calls: Vec<(usize, HookCall)>,
+    /// The managers that were updated. If one was dropped meanwhile, these are the last
+    /// references to its hooks, whose destructors must not run where others wait for it.
+    managers: SmallVec<[SubscriberSnapshot<ManagerCallback>; 1]>,
+}
+
+type EventIndexes = SmallVec<[usize; 1]>;
+
+/// The public subscribers of an event at one moment, each container with its changes.
+pub(crate) struct Recipients {
+    containers: Vec<(ContainerIdx, EventIndexes, SubscriberSnapshot<Subscriber>)>,
+    root: SubscriberSnapshot<Subscriber>,
 }
 
 #[derive(Default)]
 struct ObserverInner {
-    root_subs: SubscriberSet<RootGroup, Subscriber>,
+    root_subs: SubscriberSet<(), Subscriber>,
     container_subs: SubscriberSet<ContainerIdx, Subscriber>,
+    managers: SubscriberSet<(), ManagerCallback>,
     // Each thread drains its own recursive emits and receives its own
     // callback panics. Most documents have just one emitter at a time.
     emitting: Mutex<SmallVec<[Emission; 1]>>,
+    undo_order: Arc<UndoOrder>,
+    public_order: Arc<PublicOrder>,
 }
 
+/// A thread that calls hooks or public subscribers. What these commit waits here.
 struct Emission {
     thread: usize,
-    // A commit from an undo hook waits for the current stack change
-    // and any notifications to other managers to finish.
-    notifying_undo: bool,
-    from_hooks: VecDeque<DocDiff>,
+    /// While hooks run: the commits they made, with the `on_push` calls for them. A hook
+    /// returns before the next one starts.
+    from_hooks: Option<VecDeque<(Vec<DocDiff>, HookCalls)>>,
     pending: VecDeque<DocDiff>,
 }
 
-impl Emission {
-    /// Start notifying managers, or provide the active hook queue if a
-    /// manager is already handling a push or pop on this thread.
-    fn begin(
-        emitting: &mut SmallVec<[Emission; 1]>,
-        thread: usize,
-    ) -> Result<bool, &mut VecDeque<DocDiff>> {
-        if let Some(i) = emitting.iter().position(|e| e.thread == thread) {
-            let active = &mut emitting[i];
-            if active.notifying_undo {
-                return Err(&mut active.from_hooks);
-            }
-            active.notifying_undo = true;
-            return Ok(false);
-        }
-        emitting.push(Emission {
-            thread,
-            notifying_undo: true,
-            from_hooks: VecDeque::new(),
-            pending: VecDeque::new(),
-        });
-        Ok(true)
-    }
-}
-
-/// While undo/redo invokes its hooks outside an event, hold any commits
-/// they make until the manager has finished updating the opposite stack.
-pub(crate) struct UndoHookEvents<'a> {
+/// While it lives, what this thread commits comes from a hook, see [`Emission::from_hooks`].
+pub(crate) struct RunningHooks<'a> {
     observer: &'a Observer,
-    thread: usize,
-    outer: bool,
+    /// The events that caused the hooks.
+    events: Vec<DocDiff>,
+    /// Not in another callback, so the public events are delivered at the end.
+    is_outer: bool,
 }
 
-impl Drop for UndoHookEvents<'_> {
+impl Drop for RunningHooks<'_> {
     fn drop(&mut self) {
-        let event = {
-            let mut emitting = self.observer.inner.emitting.lock();
-            let i = emitting
-                .iter()
-                .position(|e| e.thread == self.thread)
-                .unwrap();
-            let Some(event) = emitting[i].from_hooks.pop_front() else {
-                if self.outer {
-                    emitting.swap_remove(i);
-                } else {
-                    emitting[i].notifying_undo = false;
+        let mut panic = DeferredPanic::default();
+        let observer = self.observer;
+        let mut events = std::mem::take(&mut self.events);
+        loop {
+            let next = observer.with_emission(|emission| {
+                let next = emission.from_hooks.as_mut()?.pop_front();
+                if next.is_none() {
+                    emission.from_hooks = None;
+                    emission.pending.extend(events.drain(..));
                 }
-                return;
+                next
+            });
+            let Some((more, hooks)) = next else {
+                break;
             };
-            event
-        };
-
+            Observer::call_hooks(&more, hooks, &mut panic);
+            events.extend(more);
+        }
+        // Public callbacks always finish the current event, including its root
+        // subscribers, before starting another one on this thread.
+        if self.is_outer {
+            observer.deliver_pending(&mut panic);
+        }
         // Even if a hook panicked after committing, deliver the edit
         // without replacing the original panic.
-        let mut panic = DeferredPanic::default();
-        panic.run(|| self.observer.dispatch(self.thread, self.outer, event));
         if !std::thread::panicking() {
             panic.resume();
         }
@@ -156,6 +189,9 @@ impl Observer {
         ObserverActivity {
             root_non_empty: self.inner.root_subs.non_empty_flag(),
             container_non_empty: self.inner.container_subs.non_empty_flag(),
+            managers_non_empty: self.inner.managers.non_empty_flag(),
+            undo_order: self.inner.undo_order.clone(),
+            public_order: self.inner.public_order.clone(),
         }
     }
 
@@ -167,152 +203,292 @@ impl Observer {
     }
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
-        self.subscribe_group(RootGroup::Public, callback)
-    }
-
-    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
-        self.subscribe_group(RootGroup::Undo, callback)
-    }
-
-    fn subscribe_group(&self, group: RootGroup, callback: Subscriber) -> Subscription {
-        let (sub, enable) = self.inner.root_subs.insert(group, callback);
+        let (sub, enable) = self.inner.root_subs.insert((), callback);
         enable();
         sub
     }
 
+    pub(crate) fn subscribe_manager(&self, callback: ManagerCallback) -> Subscription {
+        let (sub, enable) = self.inner.managers.insert((), callback);
+        enable();
+        sub
+    }
+
+    /// Wait until the undo managers have every change that other threads applied. The wait
+    /// is short, because no user code runs in it.
+    pub(crate) fn settle_undo(&self) {
+        self.inner.undo_order.settle();
+    }
+
+    /// Whether [`Self::settle_undo`] would return at once.
+    pub(crate) fn is_undo_settled(&self) -> bool {
+        self.inner.undo_order.is_settled()
+    }
+
     #[inline]
-    pub(crate) fn is_empty_fast(&self) -> bool {
+    fn has_no_public_subscriber(&self) -> bool {
         self.inner.root_subs.is_empty_fast() && self.inner.container_subs.is_empty_fast()
     }
 
-    pub(crate) fn defer_undo_hooks(&self) -> Option<UndoHookEvents<'_>> {
-        let thread = crate::sync::thread_mark();
-        let outer = Emission::begin(&mut self.inner.emitting.lock(), thread).ok()?;
-        Some(UndoHookEvents {
-            observer: self,
-            thread,
-            outer,
-        })
+    /// Update the undo managers. The caller has to run the hooks that this returns, with
+    /// [`Self::emit_notified`]. Later calls skip the managers for these events.
+    pub(crate) fn notify_managers(
+        &self,
+        events: &mut [DocDiff],
+        peers: &mut [(ID, Turn<UndoOrder>)],
+    ) -> HookCalls {
+        let mut hooks = HookCalls::default();
+        let order = &self.inner.undo_order;
+        // All turns of this thread, in order: a later one would wait for an earlier one.
+        let mut peers = peers.iter_mut().peekable();
+        for (i, event) in events.iter_mut().enumerate() {
+            let turn = event.undo_turn.take();
+            while let Some((id, peer_turn)) = peers.next_if(|(_, peer)| peer.id() < turn.id()) {
+                order.deliver(peer_turn.take(), || {
+                    self.update_managers(|| ManagerNotice::Peer(*id), 0, &mut hooks)
+                });
+            }
+            order.deliver(turn, || {
+                let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
+                let notice = || {
+                    ManagerNotice::Event(DiffEvent {
+                        current_target: None,
+                        events: &changes,
+                        event_meta: event,
+                    })
+                };
+                self.update_managers(notice, i, &mut hooks)
+            });
+        }
+        for (id, turn) in peers {
+            order.deliver(turn.take(), || {
+                self.update_managers(|| ManagerNotice::Peer(*id), 0, &mut hooks)
+            });
+        }
+        hooks
     }
 
-    pub(crate) fn emit(&self, event: DocDiff) {
-        let thread = crate::sync::thread_mark();
-        let outer = match Emission::begin(&mut self.inner.emitting.lock(), thread) {
-            Ok(outer) => outer,
-            Err(queue) => {
-                queue.push_back(event);
-                return;
-            }
+    fn update_managers<'a>(
+        &self,
+        notice: impl Fn() -> ManagerNotice<'a>,
+        event: usize,
+        hooks: &mut HookCalls,
+    ) {
+        let managers = self.inner.managers.snapshot(&());
+        managers.call(&mut |callback| {
+            let hook = callback(notice());
+            hooks.calls.extend(hook.map(|hook| (event, hook)));
+        });
+        hooks.managers.push(managers);
+    }
+
+    /// Deliver events in order. The undo managers get all of them before the first
+    /// public subscriber runs.
+    pub(crate) fn emit_all(&self, mut events: Vec<DocDiff>) {
+        if events.is_empty() {
+            return;
+        }
+        let hooks = self.notify_managers(&mut events, &mut []);
+        self.emit_notified(events, hooks);
+    }
+
+    /// The part of [`Self::emit_all`] that runs user code: `on_push`, then the public
+    /// subscribers.
+    pub(crate) fn emit_notified(&self, events: Vec<DocDiff>, hooks: HookCalls) {
+        if events.is_empty() {
+            return;
+        }
+        let Some(mut running) = self.run_hooks() else {
+            self.with_emission(|emission| {
+                let from_hooks = emission.from_hooks.as_mut().expect("hooks are running");
+                from_hooks.push_back((events, hooks));
+            });
+            return;
         };
-        self.dispatch(thread, outer, event);
-    }
-
-    fn dispatch(&self, thread: usize, outer: bool, mut event: DocDiff) {
-        // A public callback can commit and immediately undo, resume or end
-        // a group. Give every manager the commit before returning to it.
-        // Keep the outer event on the stack in the non-recursive case.
         let mut panic = DeferredPanic::default();
-        let mut next_public = None;
-        loop {
-            self.emit_root(RootGroup::Undo, &event, &mut panic);
-            let mut emitting = self.inner.emitting.lock();
-            let active = emitting.iter_mut().find(|e| e.thread == thread).unwrap();
-            if outer && next_public.is_none() {
-                next_public = Some(event);
-            } else {
-                active.pending.push_back(event);
-            }
-            let Some(next) = active.from_hooks.pop_front() else {
-                active.notifying_undo = false;
-                break;
-            };
-            event = next;
-        }
-
-        // Public callbacks always finish the current event, including its
-        // root subscribers, before starting another one on this thread.
-        while let Some(event) = next_public {
-            self.emit_inner(event, &mut panic);
-            let mut emitting = self.inner.emitting.lock();
-            let i = emitting
-                .iter()
-                .position(|e| e.thread == thread)
-                .expect("the outer emit owns this thread's queue");
-            next_public = emitting[i].pending.pop_front();
-            if next_public.is_none() {
-                emitting.swap_remove(i);
-            }
-        }
+        Self::call_hooks(&events, hooks, &mut panic);
+        running.events = events;
+        panic.run(|| drop(running));
         panic.resume();
     }
 
-    /// Run without the queue lock. A subscriber panic is raised after draining.
-    fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) {
-        let inner = &self.inner;
-        if self.is_empty_fast() {
-            return;
+    fn call_hooks(events: &[DocDiff], hooks: HookCalls, panic: &mut DeferredPanic) {
+        let HookCalls { calls, managers } = hooks;
+        for (i, hook) in calls {
+            let event = &events[i];
+            let _reply = reply_scope(event.undone_by);
+            let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
+            panic.run(|| {
+                hook(Some(DiffEvent {
+                    current_target: None,
+                    events: &changes,
+                    event_meta: event,
+                }))
+            });
         }
-        let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
-            Default::default();
-        if !inner.container_subs.is_empty_fast() {
-            // Resolve ancestors BEFORE locking `container_subs` so `container_subs`'s mutex
-            // stays a leaf lock and never nests over `arena` / `kv` / `change_store`.
-            let mut candidates: SmallVec<[(usize, ContainerIdx); 8]> = SmallVec::new();
-            for (diff_idx, container_diff) in doc_diff.diff.iter().enumerate() {
-                self.arena
-                    .with_ancestors(container_diff.idx, |ancestor, _| {
-                        candidates.push((diff_idx, ancestor));
-                    });
-            }
-            if !candidates.is_empty() {
-                inner.container_subs.with_included_checker(|may_include| {
+        // It may hold the last reference to a hook.
+        panic.run(|| drop(managers));
+    }
+
+    /// Call hooks while the returned guard lives. `None` if this thread is in one already.
+    pub(crate) fn run_hooks(&self) -> Option<RunningHooks<'_>> {
+        let thread = crate::sync::thread_mark();
+        let mut emitting = self.inner.emitting.lock();
+        let emission = emitting.iter_mut().find(|e| e.thread == thread);
+        let is_outer = emission.is_none();
+        match emission {
+            Some(emission) if emission.from_hooks.is_some() => return None,
+            Some(emission) => emission.from_hooks = Some(VecDeque::new()),
+            None => emitting.push(Emission {
+                thread,
+                from_hooks: Some(VecDeque::new()),
+                pending: VecDeque::new(),
+            }),
+        }
+        Some(RunningHooks {
+            observer: self,
+            events: Vec::new(),
+            is_outer,
+        })
+    }
+
+    fn with_emission<R>(&self, f: impl FnOnce(&mut Emission) -> R) -> R {
+        let thread = crate::sync::thread_mark();
+        let mut emitting = self.inner.emitting.lock();
+        let emission = emitting.iter_mut().find(|e| e.thread == thread);
+        f(emission.expect("this thread is emitting"))
+    }
+
+    /// Deliver what this thread's callbacks committed, and end the emission.
+    fn deliver_pending(&self, panic: &mut DeferredPanic) {
+        let thread = crate::sync::thread_mark();
+        loop {
+            let event = {
+                let mut emitting = self.inner.emitting.lock();
+                let i = emitting
+                    .iter()
+                    .position(|e| e.thread == thread)
+                    .expect("this thread is emitting");
+                let Some(event) = emitting[i].pending.pop_front() else {
+                    emitting.swap_remove(i);
+                    return;
+                };
+                event
+            };
+            self.deliver_public(event, panic);
+        }
+    }
+
+    fn deliver_public(&self, event: DocDiff, panic: &mut DeferredPanic) {
+        self.inner.public_order.deliver(
+            event,
+            &|event| self.recipients(event),
+            &mut |event, recipients| {
+                match &recipients {
+                    Some(recipients) => self.emit_to(&event, recipients, panic),
+                    None => self.emit_inner(&event, panic),
+                }
+                // It may hold the last reference to a callback.
+                panic.run(|| drop(recipients));
+            },
+        );
+    }
+
+    /// The changes of `event` for each subscribed container.
+    fn container_changes(&self, event: &DocDiff) -> FxHashMap<ContainerIdx, EventIndexes> {
+        let mut changes: FxHashMap<ContainerIdx, EventIndexes> = Default::default();
+        if self.inner.container_subs.is_empty_fast() {
+            return changes;
+        }
+        // Resolve ancestors BEFORE locking `container_subs` so `container_subs`'s mutex
+        // stays a leaf lock and never nests over `arena` / `kv` / `change_store`.
+        let mut candidates: SmallVec<[(usize, ContainerIdx); 8]> = SmallVec::new();
+        for (diff_idx, container_diff) in event.diff.iter().enumerate() {
+            self.arena
+                .with_ancestors(container_diff.idx, |ancestor, _| {
+                    candidates.push((diff_idx, ancestor));
+                });
+        }
+        if !candidates.is_empty() {
+            self.inner
+                .container_subs
+                .with_included_checker(|may_include| {
                     for (diff_idx, ancestor) in candidates {
                         if may_include(&ancestor) {
-                            container_events_map
-                                .entry(ancestor)
-                                .or_default()
-                                .push(&doc_diff.diff[diff_idx]);
+                            changes.entry(ancestor).or_default().push(diff_idx);
                         }
                     }
                 });
-            }
         }
+        changes
+    }
 
-        for (container_idx, container_diffs) in container_events_map {
+    fn recipients(&self, event: &DocDiff) -> Recipients {
+        let changes = self.container_changes(event).into_iter();
+        Recipients {
+            containers: changes
+                .map(|(idx, diffs)| (idx, diffs, self.inner.container_subs.snapshot(&idx)))
+                .collect(),
+            root: self.inner.root_subs.snapshot(&()),
+        }
+    }
+
+    fn call_container(
+        &self,
+        callback: &Subscriber,
+        idx: ContainerIdx,
+        at: &[usize],
+        event: &DocDiff,
+    ) {
+        let changes: SmallVec<[&ContainerDiff; 1]> = at.iter().map(|i| &event.diff[*i]).collect();
+        callback(DiffEvent {
+            current_target: Some(self.arena.get_container_id(idx).unwrap()),
+            events: &changes,
+            event_meta: event,
+        });
+    }
+
+    fn call_root(callback: &Subscriber, event: &DocDiff) {
+        let changes: SmallVec<[&ContainerDiff; 4]> = event.diff.iter().collect();
+        callback(DiffEvent {
+            current_target: None,
+            events: &changes,
+            event_meta: event,
+        });
+    }
+
+    /// Deliver an event that was left for this thread. A subscriber panic is raised after
+    /// draining.
+    fn emit_to(&self, event: &DocDiff, recipients: &Recipients, panic: &mut DeferredPanic) {
+        let _reply = reply_scope(event.undone_by);
+        for (idx, at, subscribers) in &recipients.containers {
+            panic.run(|| subscribers.call(&mut |x| self.call_container(x, *idx, at, event)));
+        }
+        panic.run(|| recipients.root.call(&mut |x| Self::call_root(x, event)));
+    }
+
+    /// Run without the queue lock. A subscriber panic is raised after draining.
+    fn emit_inner(&self, event: &DocDiff, panic: &mut DeferredPanic) {
+        if self.has_no_public_subscriber() {
+            return;
+        }
+        let _reply = reply_scope(event.undone_by);
+        for (idx, at) in self.container_changes(event) {
             panic.run(|| {
-                inner
+                self.inner
                     .container_subs
-                    .retain(&container_idx, &mut |callback| {
-                        (callback)(DiffEvent {
-                            current_target: Some(
-                                self.arena.get_container_id(container_idx).unwrap(),
-                            ),
-                            events: &container_diffs,
-                            event_meta: &doc_diff,
-                        });
+                    .retain(&idx, &mut |callback| {
+                        self.call_container(callback, idx, &at, event);
                         true
                     })
                     .unwrap()
             });
         }
-
-        self.emit_root(RootGroup::Public, &doc_diff, panic);
-    }
-
-    fn emit_root(&self, group: RootGroup, diff: &DocDiff, panic: &mut DeferredPanic) {
-        if self.inner.root_subs.is_empty_fast() {
-            return;
-        }
-        let mut events: Option<SmallVec<[&ContainerDiff; 4]>> = None;
         panic.run(|| {
             self.inner
                 .root_subs
-                .retain(&group, &mut |callback| {
-                    callback(DiffEvent {
-                        current_target: None,
-                        events: events.get_or_insert_with(|| diff.diff.iter().collect()),
-                        event_meta: diff,
-                    });
+                .retain(&(), &mut |callback| {
+                    Self::call_root(callback, event);
                     true
                 })
                 .unwrap()
