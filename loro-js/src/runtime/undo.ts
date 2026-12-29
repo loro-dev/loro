@@ -1,6 +1,7 @@
 import type { Id as CodecId } from "../codec/types";
 import { LoroText, type Cursor, type LoroContainer } from "./containers";
 import type { LoroDoc } from "./document";
+import { parseContainerId } from "./ids";
 import {
   ElementRemap,
   hasMissingMovableAnchor,
@@ -18,8 +19,10 @@ import type {
 import {
   hasTextMark,
   LocalInverse,
+  StepInverse,
   UndoDiffBatch,
   type InternalUndoEvent,
+  type UndoDiff,
   type SealedInverse,
   type TreePlacement,
   type IdLp,
@@ -47,7 +50,7 @@ const MAX_REPLY_COMMITS = 4;
 interface StackItem {
   span: CounterSpan;
   meta: UndoItemValue;
-  inverse: LocalInverse | undefined;
+  inverse: StepInverse | undefined;
   readonly cids: Set<ContainerID>;
   readonly textStyleCids: Set<ContainerID>;
   markedTexts: Map<ContainerID, MarkedText> | undefined;
@@ -162,6 +165,12 @@ function estimateItemBytes(item: StackItem): number {
 class UndoStack {
   readonly #rows: StackRow[] = [{ items: [], remoteDiff: new UndoDiffBatch() }];
   readonly missed: MissedStretch[] = [];
+  /**
+   * Containers that the items touch. Ids of items that are gone can stay until
+   * the set has doubled, so keeping it costs amortized constant time per id.
+   */
+  readonly #touched = new Set<ContainerID>();
+  #touchedLimit = 64;
   #size = 0;
   #cachedBytes: number | undefined;
 
@@ -209,8 +218,34 @@ class UndoStack {
     this.#rows.length = 0;
     this.#rows.push({ items: [], remoteDiff: new UndoDiffBatch() });
     this.missed.length = 0;
+    this.#touched.clear();
+    this.#touchedLimit = 64;
     this.#size = 0;
     this.#cachedBytes = 0;
+  }
+
+  #noteTouched(item: {
+    readonly cids: ReadonlySet<ContainerID>;
+    readonly textStyleCids: ReadonlySet<ContainerID>;
+    readonly meta: UndoItemValue;
+  }): void {
+    const note = ({ cids, textStyleCids, meta }: typeof item): void => {
+      for (const cid of cids) this.#touched.add(cid);
+      for (const cid of textStyleCids) this.#touched.add(cid);
+      for (const cursor of meta.cursors) this.#touched.add(cursor.containerId());
+    };
+    note(item);
+    if (this.#touched.size <= this.#touchedLimit) return;
+    this.#touched.clear();
+    for (const row of this.#rows) {
+      for (const kept of row.items) note(kept);
+    }
+    this.#touchedLimit = Math.max(64, 2 * this.#touched.size);
+  }
+
+  /** Whether an item may touch `cid`, with its edits or a saved cursor. */
+  touches(cid: ContainerID): boolean {
+    return this.#touched.has(cid);
   }
 
   invalidateBytes(): void {
@@ -250,30 +285,20 @@ class UndoStack {
     shouldMerge: boolean,
     mergeGroup: UndoGroup | undefined,
   ): void {
-    const last = this.#rows.at(-1)!;
-    const top = last.items.at(-1);
-    const isDisjointWithMerge =
-      (mergeGroup !== undefined &&
-        [...last.remoteDiff.entries.keys()].every(
-          (cid) => !mergeGroup.affectedCids.has(cid),
-        )) ||
-      (shouldMerge &&
-        top !== undefined &&
-        [...last.remoteDiff.entries.keys()].every(
-          (cid) => !top.cids.has(cid) && !cids.has(cid),
-        ));
-    const shouldStartNewRow = !last.remoteDiff.isEmpty && !isDisjointWithMerge;
     if (
-      !shouldStartNewRow &&
       shouldMerge &&
       this.#tryMergeTop(span, cids, textStyleCids, inverse, mergeGroup)
     ) {
       return;
     }
+    // The items of a row are older than its remote changes, which their undo
+    // crosses. A new item is not, so it never joins a row that has some.
+    const last = this.#rows.at(-1)!;
+    const shouldStartNewRow = !last.remoteDiff.isEmpty;
     const item: StackItem = {
       span: { start: span.start, end: span.end },
       meta,
-      inverse,
+      inverse: StepInverse.of(inverse),
       cids,
       textStyleCids,
       markedTexts: undefined,
@@ -287,6 +312,7 @@ class UndoStack {
       last.items.push(item);
     }
     this.#size += 1;
+    this.#noteTouched(item);
     this.#invalidateBytes();
   }
 
@@ -313,20 +339,21 @@ class UndoStack {
     if (top.span.end !== span.start) return false;
 
     if (!row.remoteDiff.isEmpty) {
+      // As in Rust, only an open group goes on after a peer's change to the
+      // containers of a step, and only if it did not touch the group's own.
+      if (mergeGroup === undefined) return false;
       for (const cid of row.remoteDiff.entries.keys()) {
-        if (top.cids.has(cid) || cids.has(cid) || mergeGroup?.affectedCids.has(cid)) {
+        if (top.cids.has(cid) || cids.has(cid) || mergeGroup.affectedCids.has(cid)) {
           return false;
         }
       }
     }
 
     top.span = { start: top.span.start, end: span.end };
-    top.inverse =
-      top.inverse !== undefined && inverse !== undefined
-        ? top.inverse.chain(inverse)
-        : undefined;
+    top.inverse = top.inverse?.chain(inverse);
     for (const cid of cids) top.cids.add(cid);
     for (const cid of textStyleCids) top.textStyleCids.add(cid);
+    this.#noteTouched({ cids, textStyleCids, meta: emptyMeta() });
     this.#invalidateBytes();
     return true;
   }
@@ -353,6 +380,19 @@ class UndoStack {
     const last = this.#rows.at(-1)!;
     last.items.push(item);
     this.#size += 1;
+    this.#noteTouched(item);
+    this.#invalidateBytes();
+  }
+
+  /**
+   * The popped step of `row` is given up and its `edits` stay in the document,
+   * so the steps before it are rebased over them, like over remote changes.
+   */
+  keepEditsOf(rowRemote: UndoDiffBatch, edits: UndoDiffBatch): void {
+    const row = this.#rows.find((candidate) => candidate.remoteDiff === rowRemote);
+    if (row === undefined) return;
+    edits.composeStackChanges(rowRemote);
+    row.remoteDiff = edits;
     this.#invalidateBytes();
   }
 
@@ -380,9 +420,8 @@ class UndoStack {
       readonly stateFrom: readonly CodecId[];
       readonly to: readonly CodecId[];
     },
-    originalOnly?: ReadonlySet<ContainerID>,
   ): void {
-    if (this.#size === 0 || diff.isEmpty) return;
+    if (this.#size === 0 || diff.recordsNothing) return;
     const row = this.#rows.at(-1)!;
     const hasAnyMark = diff.order.some((cid) => {
       const d = diff.entries.get(cid);
@@ -393,8 +432,7 @@ class UndoStack {
         row.remoteDiff.trackLocalMarks();
       }
       row.remoteDiff.recordChanges(
-        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-        originalOnly,
+        diff,
         row.remoteDiff.tracksLocalMarks
           ? (_cid, d) =>
               d.type === "text" && hasTextMark(d)
@@ -407,10 +445,7 @@ class UndoStack {
     }
     if (source === "import" && context !== undefined) {
       if (!row.remoteDiff.tracksLocalMarks || !hasAnyMark) {
-        row.remoteDiff.recordChanges(
-          diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-          originalOnly,
-        );
+        row.remoteDiff.recordChanges(diff);
         this.#invalidateBytes();
         return;
       }
@@ -419,22 +454,15 @@ class UndoStack {
         this.sealMissedChanges(context.stateFrom, context.to);
         return;
       }
-      row.remoteDiff.recordChanges(
-        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-        originalOnly,
-        (cid, d) => {
-          if (d.type !== "text" || !hasTextMark(d)) return d;
-          const c = context.doc.getContainerById(cid);
-          return importedMarks(d, c instanceof LoroText ? c : undefined, context.peer);
-        },
-      );
+      row.remoteDiff.recordChanges(diff, (cid, d) => {
+        if (d.type !== "text" || !hasTextMark(d)) return d;
+        const c = context.doc.getContainerById(cid);
+        return importedMarks(d, c instanceof LoroText ? c : undefined, context.peer);
+      });
       this.#invalidateBytes();
       return;
     }
-    row.remoteDiff.recordChanges(
-      diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
-      originalOnly,
-    );
+    row.remoteDiff.recordChanges(diff);
     this.#invalidateBytes();
   }
 
@@ -448,11 +476,14 @@ class UndoStack {
 
   copyRecordedChanges(
     pairs: readonly (readonly [ContainerID, ContainerID])[],
-    extra?: UndoDiffBatch,
+    performing?: UndoDiffBatch,
   ): void {
     if (pairs.length === 0) return;
     for (const row of this.#rows) {
-      row.remoteDiff.copyRecordedChanges(pairs, extra);
+      row.remoteDiff.copyRecordedChanges(
+        pairs,
+        performing !== undefined && row.remoteDiff !== performing,
+      );
     }
     this.#invalidateBytes();
   }
@@ -462,6 +493,7 @@ class UndoStack {
     const top = this.topItem;
     if (top !== undefined && top.span.start === span.start) {
       top.meta = meta;
+      this.#noteTouched(top);
       this.#invalidateBytes();
     }
   }
@@ -549,6 +581,11 @@ class UndoStack {
     return dropped;
   }
 
+  /** Where the oldest step starts. Steps are stacked in the order they were made. */
+  get oldestCounter(): number | undefined {
+    return this.#rows.find((row) => row.items.length > 0)?.items[0]!.span.start;
+  }
+
   allSpans(): CounterSpan[] {
     const spans: CounterSpan[] = [];
     for (const row of this.#rows) {
@@ -575,6 +612,8 @@ export class UndoManager {
   #peer: PeerID;
   #nextCounter: number;
   #peerChanges = 0;
+  /** The last step that threw, and the version of the document it threw on. */
+  #failedStep: { readonly item: StackItem; readonly version: CodecId[] } | undefined;
 
   readonly #undo = new UndoStack();
   readonly #redo = new UndoStack();
@@ -601,6 +640,9 @@ export class UndoManager {
   #pendingReplies: InternalUndoEvent[] = [];
   #lastTextCopy = 0;
   #provenanceDirty = false;
+  /** Provenance entries that the last scan kept. */
+  #provenancePrunedTo = 32;
+  #remapPrunedTo = 32;
   #destroyed = false;
 
   readonly #unsubscribeUndo: () => void;
@@ -900,9 +942,7 @@ export class UndoManager {
       const found = stretches.find(
         (s) => sameFrontiers(s.from, stretch.from) && sameFrontiers(s.to, stretch.to),
       )!;
-      stretch.row.remoteDiff.recordChanges(
-        found.diff.order.map((cid) => ({ cid, diff: found.diff.entries.get(cid)! })),
-      );
+      stretch.row.remoteDiff.recordChanges(found.diff);
     }
     this.#undo.missed.length = 0;
     this.#redo.missed.length = 0;
@@ -938,6 +978,32 @@ export class UndoManager {
     return true;
   }
 
+  /**
+   * The changes that a step on a stack has to cross (Rust's
+   * `UndoManagerInner::compose_remote_event`). The rest would only keep the next
+   * local edit from merging into the step it belongs to.
+   */
+  #relevantChanges(changes: UndoDiffBatch): UndoDiffBatch {
+    if (this.#undo.isEmpty && this.#redo.isEmpty) return changes;
+    let copies: Set<ContainerID> | undefined;
+    const isRelevant = (cid: ContainerID, diff: UndoDiff): boolean => {
+      if (
+        diff.type === "tree" ||
+        this.#undo.touches(cid) ||
+        this.#redo.touches(cid) ||
+        this.#group?.affectedCids.has(cid) === true ||
+        this.#containerRemap.has(cid) ||
+        this.#lastPoppedSelection?.some((cursor) => cursor.containerId() === cid) === true
+      ) {
+        return true;
+      }
+      if (this.#containerRemap.size === 0) return false;
+      copies ??= new Set(this.#containerRemap.values());
+      return copies.has(cid);
+    };
+    return changes.filter(isRelevant);
+  }
+
   #onDocEvent(event: InternalUndoEvent): void {
     if (event.by === "checkout") {
       if (this.#paused) {
@@ -960,18 +1026,9 @@ export class UndoManager {
         stateFrom: event.stateFrom,
         to: event.to,
       };
-      this.#undo.composeRemoteEvent(
-        event.changesForUndo,
-        "import",
-        importContext,
-        event.originalOnlyCids,
-      );
-      this.#redo.composeRemoteEvent(
-        event.changesForUndo,
-        "import",
-        importContext,
-        event.originalOnlyCids,
-      );
+      const relevant = this.#relevantChanges(event.changesForUndo);
+      this.#undo.composeRemoteEvent(relevant, "import", importContext);
+      this.#redo.composeRemoteEvent(relevant, "import", importContext);
       if (!disjoint) {
         this.#group = undefined;
       }
@@ -1080,18 +1137,9 @@ export class UndoManager {
   }
 
   #recordExcluded(event: InternalUndoEvent, latestCounter: number): void {
-    this.#undo.composeRemoteEvent(
-      event.changesForUndo,
-      "skipped",
-      undefined,
-      event.originalOnlyCids,
-    );
-    this.#redo.composeRemoteEvent(
-      event.changesForUndo,
-      "skipped",
-      undefined,
-      event.originalOnlyCids,
-    );
+    const relevant = this.#relevantChanges(event.changesForUndo);
+    this.#undo.composeRemoteEvent(relevant, "skipped", undefined);
+    this.#redo.composeRemoteEvent(relevant, "skipped", undefined);
     this.#shrinkToFit();
     this.#nextCounter = Math.max(this.#nextCounter, latestCounter);
   }
@@ -1160,7 +1208,7 @@ export class UndoManager {
     later: UndoDiffBatch,
   ): UndoDiffBatch | undefined {
     const inv = item.inverse;
-    if (inv === undefined || !inv.valid) return undefined;
+    if (inv === undefined) return undefined;
     if (inv.estimatedBytes() > MAX_JUDGED_INVERSE_BYTES) return undefined;
     const spans = this.#doc._splitSpanBasedOnDeps(peerBig, item.span);
     if (spans.length !== 1) return undefined;
@@ -1257,7 +1305,7 @@ export class UndoManager {
     try {
       const prepared = this.#prepareStep(peerBig, item, remoteDiff);
       if (prepared !== undefined) {
-        const { decided, view, beforeDiff } = prepared;
+        const { decided, view, beforeDiff, stepDeps } = prepared;
         appliedStepDiff = beforeDiff;
         if (beforeDiff !== undefined) {
           for (const cid of beforeDiff.order) nextAffectedCids.add(cid);
@@ -1282,10 +1330,14 @@ export class UndoManager {
           view.map,
           this.#elementRemap,
           this.#replyToken,
+          stepDeps,
         );
         committed = true;
         callbackError = result.callbackError;
         newCopies = result.newCopies;
+        // For a container the step recreated, the inverse is its whole content:
+        // nothing its earlier recorded changes are rebased over.
+        for (const [original] of newCopies) appliedStepDiff?.delete(original);
         this.#provenance.recordLog(result.restoreLog);
         for (const [k, v] of view.map) {
           this.#containerRemap.set(k, v);
@@ -1386,7 +1438,18 @@ export class UndoManager {
           error instanceof Error &&
           (error.message.includes("Unknown") ||
             error.message.includes("unknown container"));
-        if (!isUnknownErr) {
+        // Any other step is kept for a retry, as in Rust. If it fails again on
+        // the same document it never succeeds there, and the steps before it
+        // would be out of reach forever, so it is given up as well.
+        const version = this.#doc._frontiersCodec();
+        const failedBefore =
+          this.#failedStep?.item === item &&
+          sameFrontiers(this.#failedStep.version, version);
+        if (isUnknownErr || failedBefore) {
+          this.#failedStep = undefined;
+          this.#giveUpStep(peerBig, source, item, rowRemote);
+        } else {
+          this.#failedStep = { item, version };
           source.restorePopped(item);
         }
       }
@@ -1435,6 +1498,30 @@ export class UndoManager {
     return executed;
   }
 
+  /** Drops a popped step that cannot be undone. The document keeps its edits. */
+  #giveUpStep(
+    peer: bigint,
+    source: UndoStack,
+    item: StackItem,
+    rowRemote: UndoDiffBatch,
+  ): void {
+    this.#provenanceDirty = true;
+    if (source.isEmpty) return;
+    try {
+      const edits = new UndoDiffBatch();
+      for (const { span, deps } of this.#doc._splitSpanBasedOnDeps(peer, item.span)) {
+        const to: CodecId[] = [{ peer, counter: span.end - 1 }];
+        edits.recordChanges(
+          this.#doc._diffUndoRange(deps, to, { changesOnly: false }).diff,
+        );
+      }
+      source.keepEditsOf(rowRemote, edits);
+    } catch {
+      // Without its edits the earlier steps would edit the wrong places.
+      source.clear();
+    }
+  }
+
   #chainProcessingInverses(start: number, end: number): LocalInverse | undefined {
     const list = this.#processingInverses;
     if (list === undefined || list.length === 0) return undefined;
@@ -1456,6 +1543,8 @@ export class UndoManager {
         decided: DecideResult;
         view: ContainerView;
         beforeDiff: UndoDiffBatch | undefined;
+        /** What each run of the step's ops was written on, oldest first. */
+        stepDeps: readonly (readonly CodecId[])[];
       }
     | undefined {
     const stepOps = this.#doc._stepOps(peerBig, item.span);
@@ -1468,7 +1557,7 @@ export class UndoManager {
 
     // Fast path: single-run recorded LocalInverse matching exact span & deps.
     let sealed: SealedInverse | undefined;
-    if (spans.length === 1 && item.inverse !== undefined && item.inverse.valid) {
+    if (spans.length === 1 && item.inverse !== undefined) {
       const candidate = item.inverse.seal();
       const { span, deps } = spans[0]!;
       if (
@@ -1513,7 +1602,7 @@ export class UndoManager {
           item.textStyleCids,
           item.span,
         );
-        return { decided, view, beforeDiff };
+        return { decided, view, beforeDiff, stepDeps: [sealed.deps] };
       }
     }
 
@@ -1562,6 +1651,8 @@ export class UndoManager {
         changesOnly: true,
         ...(captureAtStepEnd !== undefined ? { onAtFrom: captureAtStepEnd } : {}),
       });
+
+      this.#selectChanges(checkoutRes.diff, checkoutRes.kept, view);
 
       // Track texts with styles in this span.
       for (const [cid, d] of checkoutRes.diff.entries) {
@@ -1661,7 +1752,28 @@ export class UndoManager {
       extraStyleCids,
       item.span,
     );
-    return { decided, view, beforeDiff };
+    return { decided, view, beforeDiff, stepDeps: spans.map(({ deps }) => deps) };
+  }
+
+  /**
+   * A child that came back at the step's deps is in `diff` with its full
+   * content. That content belongs only in a copy the step is about to make. A
+   * container that is there now, because a peer's move brought it back or an
+   * earlier undo copied it, receives only its actual change (`kept`). Call it
+   * on the current document, never on the historical one (Rust's
+   * `UndoCheckout::select_changes`).
+   */
+  #selectChanges(
+    diff: UndoDiffBatch,
+    kept: ReadonlyMap<ContainerID, UndoDiff | undefined>,
+    view: ContainerView,
+  ): void {
+    for (const [cid, change] of kept) {
+      view.cover(this.#doc, cid);
+      if (this.#doc._needsCopy(resolveRemap(view.map, cid))) continue;
+      if (change === undefined) diff.delete(cid);
+      else diff.upsert(cid, change);
+    }
   }
 
   #shrinkToFit(): void {
@@ -1685,6 +1797,20 @@ export class UndoManager {
     this.#reconcileTables();
   }
 
+  /**
+   * Forgets copies older than every step on the stacks: only a step older than a
+   * copy looks for it (Rust's `expire_copies_before`). The ID of a mergeable copy
+   * does not tell its age, so it stays until the stacks are empty.
+   */
+  #expireCopiesBefore(counter: number): void {
+    for (const [original, copy] of this.#containerRemap) {
+      const id = parseContainerId(copy);
+      if (id.kind === "normal" && id.counter < counter) {
+        this.#containerRemap.delete(original);
+      }
+    }
+  }
+
   #reconcileTables(): void {
     if (this.#processingUndo) return;
     if (this.#undo.isEmpty) this.#undo.clear();
@@ -1695,16 +1821,34 @@ export class UndoManager {
       this.#containerRemap.clear();
       this.#elementRemap.clear();
       this.#provenance.clear();
+      this.#provenancePrunedTo = 32;
+      this.#remapPrunedTo = 32;
       return;
     }
-    let earliestCounter = Infinity;
-    for (const span of [...this.#undo.allSpans(), ...this.#redo.allSpans()]) {
-      if (span.start < earliestCounter) earliestCounter = span.start;
-    }
+    const earliestCounter = Math.min(
+      this.#undo.oldestCounter ?? Infinity,
+      this.#redo.oldestCounter ?? Infinity,
+    );
     if (earliestCounter !== Infinity) {
       const earliestLamport = this.#doc._lamportOf(this.#peer, earliestCounter);
       if (Number.isFinite(earliestLamport) && earliestLamport > 0) {
-        this.#provenance.prune(earliestLamport);
+        // A stale entry costs only memory, so a scan of all entries waits until
+        // they have doubled: a long undo or redo then takes linear time. A byte
+        // limit counts them, so it needs the exact set.
+        if (
+          this.#maxUndoBytes !== Infinity ||
+          this.#provenance.size >= 2 * this.#provenancePrunedTo
+        ) {
+          this.#provenance.prune(earliestLamport);
+          this.#provenancePrunedTo = Math.max(32, this.#provenance.size);
+        }
+        if (
+          this.#maxUndoBytes !== Infinity ||
+          this.#containerRemap.size >= 2 * this.#remapPrunedTo
+        ) {
+          this.#expireCopiesBefore(earliestCounter);
+          this.#remapPrunedTo = Math.max(32, this.#containerRemap.size);
+        }
         // Only expire element/container remaps created strictly before the earliest stacked item.
         this.#elementRemap.expireThrough(earliestLamport - 1);
       }

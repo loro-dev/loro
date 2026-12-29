@@ -84,7 +84,10 @@ export interface UndoListDeltaItem {
 }
 
 /** Snapshot of a non-mergeable child container for recreation during undo/redo. */
-export type UndoContainerSnapshot =
+export type UndoContainerSnapshot = {
+  /** The container it was taken from, so that older steps can follow the copy. */
+  readonly id: ContainerID;
+} & (
   | {
       readonly kind: "Map";
       readonly entries: readonly (readonly [string, unknown])[];
@@ -117,7 +120,8 @@ export type UndoContainerSnapshot =
         readonly fractionalIndex: string;
         readonly meta: readonly (readonly [string, unknown])[];
       }[];
-    };
+    }
+);
 
 export interface UndoMapEntry {
   /** `undefined` when deleted (unless `value` is literally undefined). */
@@ -355,9 +359,22 @@ function sliceTextItem(
     : { insert: slice };
 }
 
+/**
+ * Appends `item` in the canonical form: at one position, inserts come before
+ * the delete, as in Rust's `DeltaRope`, whose `Replace` item holds both. The
+ * order is a contract, not cosmetics: `transformTextDelta` consumes `theirs`
+ * item by item, so with the delete first, an insert of ours at the end of the
+ * replaced range would be placed before their replacement instead of after it.
+ */
 function pushTextItem(out: UndoTextDeltaItem[], item: UndoTextDeltaItem): void {
   const len = textItemLen(item);
   if (len <= 0) return;
+  if (item.insert !== undefined && out.at(-1)?.delete !== undefined) {
+    const deleted = out.pop()!;
+    pushTextItem(out, item);
+    out.push(deleted);
+    return;
+  }
   const normalized: UndoTextDeltaItem =
     item.attributes !== undefined && !hasAttrs(item.attributes)
       ? item.retain !== undefined
@@ -577,9 +594,16 @@ function sliceListItem(
   return item.fromMove ? { insert: slice, fromMove: true } : { insert: slice };
 }
 
+/** The list counterpart of `pushTextItem`, with the same canonical order. */
 function pushListItem(out: UndoListDeltaItem[], item: UndoListDeltaItem): void {
   const len = listItemLen(item);
   if (len <= 0) return;
+  if (item.insert !== undefined && out.at(-1)?.delete !== undefined) {
+    const deleted = out.pop()!;
+    pushListItem(out, item);
+    out.push(deleted);
+    return;
+  }
   const last = out.at(-1);
   if (last === undefined) {
     out.push(item);
@@ -1043,9 +1067,21 @@ export class UndoDiffBatch {
   changesOnly = false;
   beforeHidden: Map<ContainerID, UndoDiff | undefined> | undefined;
   tracksLocalMarks = false;
+  /**
+   * Containers that came back without any edit of their own. The return still
+   * ends the interval in which only the hidden original received edits.
+   */
+  returned: Set<ContainerID> | undefined;
+  /** Containers with an entry that only a hidden original received. */
+  originalOnly: Set<ContainerID> | undefined;
 
   get isEmpty(): boolean {
     return this.entries.size === 0;
+  }
+
+  /** Nothing to record on a stack row, not even a container that came back. */
+  get recordsNothing(): boolean {
+    return this.entries.size === 0 && this.returned === undefined;
   }
 
   get size(): number {
@@ -1058,6 +1094,8 @@ export class UndoDiffBatch {
     this.changesOnly = false;
     this.beforeHidden = undefined;
     this.tracksLocalMarks = false;
+    this.returned = undefined;
+    this.originalOnly = undefined;
   }
 
   clone(): UndoDiffBatch {
@@ -1080,6 +1118,22 @@ export class UndoDiffBatch {
     return out;
   }
 
+  /** The entries that `keep` accepts, sharing their diffs with this batch. */
+  filter(keep: (cid: ContainerID, diff: UndoDiff) => boolean): UndoDiffBatch {
+    const dropped = this.order.filter((cid) => !keep(cid, this.entries.get(cid)!));
+    if (dropped.length === 0) return this;
+    const out = new UndoDiffBatch();
+    out.changesOnly = this.changesOnly;
+    out.tracksLocalMarks = this.tracksLocalMarks;
+    out.beforeHidden = this.beforeHidden;
+    out.returned = this.returned;
+    out.originalOnly = this.originalOnly;
+    for (const [cid, diff] of this.entries) out.upsert(cid, diff);
+    for (const cid of dropped) out.entries.delete(cid);
+    out.order = out.order.filter((cid) => out.entries.has(cid));
+    return out;
+  }
+
   upsert(cid: ContainerID, diff: UndoDiff): void {
     if (!this.entries.has(cid)) {
       this.order.push(cid);
@@ -1096,16 +1150,23 @@ export class UndoDiffBatch {
     return existing;
   }
 
-  recordVisibility(cid: ContainerID, hidden: boolean): void {
-    if (this.beforeHidden === undefined) {
-      if (!hidden) return;
-      this.beforeHidden = new Map();
+  /**
+   * Notes whether only the hidden original of `cid` receives the change about
+   * to be recorded. The first such change saves what the container received
+   * before it, which is what a copy made by an undo starts with. A visible
+   * change means the original came back, so there is no prefix to keep.
+   */
+  recordVisibility(cid: ContainerID, originalOnly: boolean): void {
+    if (!originalOnly) {
+      this.beforeHidden?.delete(cid);
+      return;
     }
+    this.beforeHidden ??= new Map();
     if (this.beforeHidden.has(cid)) return;
     const existing = this.entries.get(cid);
     this.beforeHidden.set(
       cid,
-      hidden ? (existing === undefined ? undefined : cloneUndoDiff(existing)) : undefined,
+      existing === undefined ? undefined : cloneUndoDiff(existing),
     );
   }
 
@@ -1140,22 +1201,13 @@ export class UndoDiffBatch {
   }
 
   recordChanges(
-    items: Iterable<{ readonly cid: ContainerID; readonly diff: UndoDiff }>,
-    originalOnly?: ReadonlySet<ContainerID>,
+    changes: UndoDiffBatch,
     transform?: (cid: ContainerID, diff: UndoDiff) => UndoDiff,
   ): void {
-    for (const { cid, diff } of items) {
+    for (const cid of changes.returned ?? []) this.recordVisibility(cid, false);
+    for (const [cid, diff] of changes) {
       if (isUndoDiffEmpty(diff)) continue;
-      if (originalOnly !== undefined && originalOnly.has(cid)) {
-        if (this.beforeHidden === undefined) this.beforeHidden = new Map();
-        if (!this.beforeHidden.has(cid)) {
-          const prev = this.entries.get(cid);
-          this.beforeHidden.set(
-            cid,
-            prev === undefined ? undefined : cloneUndoDiff(prev),
-          );
-        }
-      }
+      this.recordVisibility(cid, changes.originalOnly?.has(cid) ?? false);
       const next = transform === undefined ? diff : transform(cid, diff);
       const existing = this.entries.get(cid);
       if (existing === undefined) {
@@ -1179,10 +1231,8 @@ export class UndoDiffBatch {
           const prev = this.entries.get(cid);
           const combined =
             prev === undefined ? cloneUndoDiff(prefix) : composeUndoDiff(prev, prefix);
-          if (this.beforeHidden === undefined) this.beforeHidden = new Map();
-          if (!this.beforeHidden.has(cid)) {
-            this.beforeHidden.set(cid, combined);
-          }
+          this.beforeHidden ??= new Map();
+          this.beforeHidden.set(cid, combined);
         }
       }
     }
@@ -1255,16 +1305,19 @@ export class UndoDiffBatch {
     return this.entries.get(target);
   }
 
+  /**
+   * Gives each new copy the changes its content already includes. The row of
+   * the step that made the copy ends at the deletion, so there the copy lacks
+   * the edits that only the hidden original received. An older row of the same
+   * stack (`beforeDeletion`) precedes the deletion, so the copy has them all.
+   */
   copyRecordedChanges(
     pairs: readonly (readonly [ContainerID, ContainerID])[],
-    extra?: UndoDiffBatch,
+    beforeDeletion: boolean,
   ): void {
     for (const [original, copy] of pairs) {
       if (original === copy || this.entries.has(copy)) continue;
-      let diff = this.entries.get(original);
-      if (diff === undefined && extra !== undefined) {
-        diff = extra.entries.get(original);
-      }
+      const diff = this.changesForTarget(original, () => !beforeDeletion);
       if (diff !== undefined) {
         this.upsert(copy, cloneUndoDiff(diff));
       }
@@ -1320,6 +1373,74 @@ export interface SealedInverse {
   >;
 }
 
+/** Stands for a child container in `LocalInverse.mapValuesAfter`; equals no value. */
+export const CHILD_CONTAINER = Symbol("child container");
+
+interface InversePart {
+  readonly inverse: LocalInverse;
+  readonly commits: number;
+}
+
+/**
+ * The recorded inverse of a step that one or more commits were merged into.
+ *
+ * Combining two inverses copies both, so adding each commit to one inverse would
+ * take quadratic time. Neighbours are combined only when they stand for equally
+ * many commits: a step of n commits keeps O(log n) parts and copies each entry
+ * O(log n) times. Instances are immutable; a commit's inverse is shared between
+ * undo managers.
+ */
+export class StepInverse {
+  readonly #parts: readonly InversePart[];
+
+  private constructor(parts: readonly InversePart[]) {
+    this.#parts = parts;
+  }
+
+  static of(inverse: LocalInverse | undefined): StepInverse | undefined {
+    return inverse?.valid ? new StepInverse([{ inverse, commits: 1 }]) : undefined;
+  }
+
+  /** This step followed by `next`, or `undefined` if undo has to check out. */
+  chain(next: LocalInverse | undefined): StepInverse | undefined {
+    if (next === undefined || !this.#parts.at(-1)!.inverse.canChain(next)) {
+      return undefined;
+    }
+    // Movable lists that two commits edited cannot be combined.
+    if (
+      next.movable.length > 0 &&
+      this.#parts.some(({ inverse }) => inverse.movable.length > 0)
+    ) {
+      return undefined;
+    }
+    const parts = [...this.#parts];
+    let last = { inverse: next, commits: 1 };
+    while (parts.length > 0 && parts.at(-1)!.commits <= last.commits) {
+      const before = parts.pop()!;
+      const inverse = before.inverse.chain(last.inverse);
+      if (inverse === undefined) return undefined;
+      last = { inverse, commits: before.commits + last.commits };
+    }
+    parts.push(last);
+    return new StepInverse(parts);
+  }
+
+  /** The inverse of the whole step. */
+  seal(): SealedInverse | undefined {
+    let whole = this.#parts.at(-1)!.inverse;
+    for (let index = this.#parts.length - 2; index >= 0; index -= 1) {
+      const combined = this.#parts[index]!.inverse.chain(whole);
+      if (combined === undefined) return undefined;
+      whole = combined;
+    }
+    return whole.seal();
+  }
+
+  estimatedBytes(): number {
+    return this.#parts.reduce((sum, { inverse }) => sum + inverse.estimatedBytes(), 0);
+  }
+}
+
 /** Single-run recorded inverse built on local commits for fast undo & dead-step skipping. */
 export class LocalInverse {
   peer: bigint;
@@ -1329,6 +1450,11 @@ export class LocalInverse {
   movable: RecordedMovableRecord[];
   treePlacements: Map<ContainerID, Map<TreeID, TreePlacement>>;
   mapDepsWriters: Map<ContainerID, Map<string, IdLp | undefined>>;
+  /**
+   * What each key that had a write before the step holds after it: `undefined`
+   * for nothing, `CHILD_CONTAINER` for any container.
+   */
+  mapValuesAfter: Map<ContainerID, Map<string, unknown>>;
   #valid = true;
 
   constructor(
@@ -1339,6 +1465,7 @@ export class LocalInverse {
     movable: RecordedMovableRecord[] = [],
     treePlacements: Map<ContainerID, Map<TreeID, TreePlacement>> = new Map(),
     mapDepsWriters: Map<ContainerID, Map<string, IdLp | undefined>> = new Map(),
+    mapValuesAfter: Map<ContainerID, Map<string, unknown>> = new Map(),
   ) {
     this.peer = peer;
     this.span = { start: span.start, end: span.end };
@@ -1348,6 +1475,7 @@ export class LocalInverse {
     this.movable = movable;
     this.treePlacements = treePlacements;
     this.mapDepsWriters = mapDepsWriters;
+    this.mapValuesAfter = mapValuesAfter;
   }
 
   get valid(): boolean {
@@ -1358,14 +1486,18 @@ export class LocalInverse {
     this.#valid = false;
   }
 
-  /** Chain a subsequent adjacent local inverse (`next` ran immediately after `this`). */
-  chain(next: LocalInverse | undefined): LocalInverse | undefined {
-    if (!this.#valid || next === undefined || !next.#valid) return undefined;
-    if (this.peer !== next.peer || this.span.end !== next.span.start) return undefined;
-    // Only chain when next depends strictly on this commit's tail (single causal run).
-    if (next.deps.length !== 1) return undefined;
+  /** Whether `next` ran right after `this`, and on nothing else. */
+  canChain(next: LocalInverse): boolean {
+    if (!this.#valid || !next.#valid) return false;
+    if (this.peer !== next.peer || this.span.end !== next.span.start) return false;
+    if (next.deps.length !== 1) return false;
     const dep = next.deps[0]!;
-    if (dep.peer !== this.peer || dep.counter !== this.span.end - 1) return undefined;
+    return dep.peer === this.peer && dep.counter === this.span.end - 1;
+  }
+
+  /** The inverse of `this` followed by `next`. See `StepInverse` for many of them. */
+  chain(next: LocalInverse | undefined): LocalInverse | undefined {
+    if (next === undefined || !this.canChain(next)) return undefined;
 
     // Combine inverses in reverse execution order: next's inverse runs first, then this's.
     const combinedDiff = next.diff.clone();
@@ -1406,6 +1538,13 @@ export class LocalInverse {
       }
     }
 
+    const mapValuesAfter = new Map<ContainerID, Map<string, unknown>>();
+    for (const values of [this.mapValuesAfter, next.mapValuesAfter]) {
+      for (const [cid, map] of values) {
+        mapValuesAfter.set(cid, new Map([...(mapValuesAfter.get(cid) ?? []), ...map]));
+      }
+    }
+
     return new LocalInverse(
       this.peer,
       { start: this.span.start, end: next.span.end },
@@ -1414,26 +1553,68 @@ export class LocalInverse {
       [...next.movable, ...this.movable],
       treePlacements,
       mapDepsWriters,
+      mapValuesAfter,
     );
   }
 
   seal(): SealedInverse | undefined {
     if (!this.#valid) return undefined;
+    const diff = this.diff.clone();
+    this.#dropUnchangedMapEntries(diff);
+    // As at a checkout, containers the step created do not exist before it: taking
+    // them away undoes their content too.
+    const created = (cid: ContainerID): boolean => this.#created(cid);
+    for (const cid of [...diff.entries.keys()].filter(created)) diff.delete(cid);
     return {
       peer: this.peer,
       span: { ...this.span },
       deps: this.deps,
-      diff: this.diff.clone(),
-      movable: this.movable,
+      diff,
+      movable: this.movable.filter(({ cid }) => !this.#created(cid)),
       treePlacements: this.treePlacements,
       mapDepsWriters: this.mapDepsWriters,
     };
+  }
+
+  #created(cid: ContainerID): boolean {
+    const match = /^cid:(\d+)@(\d+):/.exec(cid);
+    if (match === null || BigInt(match[2]!) !== this.peer) return false;
+    const counter = Number(match[1]);
+    return counter >= this.span.start && counter < this.span.end;
+  }
+
+  /**
+   * Leaves out keys that hold the same value before and after the whole step,
+   * as a checkout does (Rust's `prune_unchanged_map_entries`). A key without any
+   * write before the step always stays, even if it is absent after it too: its
+   * undo lets a concurrent write that lost to the step come back.
+   */
+  #dropUnchangedMapEntries(diff: UndoDiffBatch): void {
+    for (const [cid, values] of this.mapValuesAfter) {
+      const change = diff.entries.get(cid);
+      if (change?.type !== "map") continue;
+      const updated = new Map(change.updated);
+      for (const [key, after] of values) {
+        const entry = updated.get(key);
+        if (
+          entry !== undefined &&
+          this.mapDepsWriters.get(cid)?.get(key) !== undefined &&
+          deepValuesEqual(entry.value, after, { isContainer: () => false })
+        ) {
+          updated.delete(key);
+        }
+      }
+      if (updated.size === change.updated.size) continue;
+      if (updated.size === 0) diff.delete(cid);
+      else diff.upsert(cid, { type: "map", updated });
+    }
   }
 
   estimatedBytes(): number {
     let total = 64 + this.diff.estimatedBytes() + this.movable.length * 96;
     for (const map of this.treePlacements.values()) total += map.size * 64;
     for (const map of this.mapDepsWriters.values()) total += map.size * 48;
+    for (const map of this.mapValuesAfter.values()) total += map.size * 48;
     return total;
   }
 }
@@ -1444,7 +1625,6 @@ export interface InternalUndoEvent {
   readonly stateFrom: readonly CodecId[];
   readonly to: readonly CodecId[];
   readonly changesForUndo: UndoDiffBatch;
-  readonly originalOnlyCids: ReadonlySet<ContainerID>;
   readonly publicEvent: LoroEventBatch | undefined;
   readonly localInverse: LocalInverse | undefined;
   readonly undoneBy: number | undefined;

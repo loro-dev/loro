@@ -1,6 +1,6 @@
 # loro.js Tree Diffs: Item Order, Indexes, and Apply
 
-Verified against code 2026-09-29.
+Verified against code 2026-12-29.
 
 How `loro.js` builds and applies tree diff items, and why. The Rust side is in
 [tree-checkout-window.md](tree-checkout-window.md) and `crates/loro-internal/src/handler.rs`
@@ -41,6 +41,13 @@ produce (via `#completeDiffEntries`):
    neither version is dropped.
 3. **Revived subtrees as creates, parent first.** A revived node's whole subtree is
    recreated, because `diff()` has full-state semantics.
+4. **Retired children: a create and a delete each** (`diff()` only, not events). A node
+   created below another after `to`, then deleted with it, is hidden at `from` and not part
+   of `to`. A document that still holds it would bring it back with its parent, so
+   `applyDiff` and `revertTo` have to delete it (Rust: `diff_calc/tree/net.rs`).
+
+`applyDiff` clears the metadata of a node it brings back when the diff has no entry for
+it: the full-state diff lists non-empty containers only, so no entry means empty.
 
 `#sequenceTreeItems` counts each index against the tree the earlier items leave. Only
 parents that exist at `from` need counting; a recreated parent gets its children in

@@ -55,7 +55,6 @@ export interface UndoHostDoc {
     maxLamport: number,
     visit: (op: UndoHistoryOp) => void,
   ): void;
-  _isTreeDescendant(tree: LoroTree, ancestor: TreeID, maybeChild: TreeID): boolean;
   _treePlacementAt(tree: LoroTree, nodeId: TreeID): TreePlacement | undefined;
   _treeStyleExpand(key: string): "before" | "after" | "both" | "none" | undefined;
   _styleExpand(key: string): "before" | "after" | "both" | "none";
@@ -269,6 +268,11 @@ export class ContainerView {
 
 export function treeMetaCid(nodeId: TreeID): ContainerID {
   return `cid:${nodeId}:Map`;
+}
+
+/** The node whose data map is `cid`. */
+export function treeNodeOfMeta(cid: ContainerID): TreeID {
+  return cid.slice("cid:".length, cid.lastIndexOf(":")) as TreeID;
 }
 
 function isContainerNewerThanStep(
@@ -489,6 +493,10 @@ export class ProvenancePair {
     return this.#relinquishedStylesByCid.get(cid) ?? [];
   }
 
+  get size(): number {
+    return this.values.size + this.positions.size + this.relinquished.size;
+  }
+
   prune(earliestLamport: number): void {
     this.values.prune(earliestLamport);
     this.positions.prune(earliestLamport);
@@ -663,26 +671,10 @@ export function keepOwnedMapKeys(
   loserTargets: Map<string, LoserMapTarget>,
   mapRestores: Map<string, IdLp>,
 ): void {
-  const revivedTreeMeta = new Set<ContainerID>();
-  for (const d of diff.entries.values()) {
-    if (d.type !== "tree") continue;
-    for (const item of d.diff) {
-      if (item.action === "create" || item.action === "move") {
-        const metaCid = treeMetaCid(item.target);
-        if (item.action === "create" || doc._containerPresence(metaCid) === "hidden") {
-          revivedTreeMeta.add(metaCid);
-        }
-      }
-    }
-  }
   const toDelete: ContainerID[] = [];
   for (const [cid, d] of diff.entries) {
     if (d.type !== "map") continue;
     const targetCid = resolveRemap(view.map, cid);
-    if (revivedTreeMeta.has(cid) || revivedTreeMeta.has(targetCid)) {
-      toDelete.push(cid);
-      continue;
-    }
     const container = doc.getContainerById(targetCid);
     if (container === undefined || !(container instanceof LoroMap)) {
       if (doc._containerPresence(targetCid) === "gone") {
@@ -690,10 +682,11 @@ export function keepOwnedMapKeys(
       }
       continue;
     }
-    if (isDeadUncached(doc, targetCid)) {
-      // A dead map being revived whole is restored without per-key ownership checks.
-      continue;
-    }
+    // A map the step recreates needs every key. A retained map still has its
+    // winners, even while a deleted tree node or marker hides it: the node comes
+    // back with the metadata it kept, and the entries here are this step's
+    // changes to it, never a full state (context/undo-tree-revive.md).
+    if (doc._containerPresence(targetCid) === "gone") continue;
     const depsForCid = depsWriters.get(cid) ?? depsWriters.get(targetCid);
     for (const [key, entry] of [...d.updated]) {
       const current = container._entries.get(key);
@@ -746,53 +739,140 @@ export function keepOwnedTreePositions(
       }
       continue;
     }
+    // The nodes of a copy stand for the original's nodes that the step names.
+    const nodeNow = (node: TreeID): TreeID =>
+      treeNodeOfMeta(resolveRemap(view.map, treeMetaCid(node)));
+    if (doc._containerPresence(targetCid) === "gone") {
+      // The step recreates the tree or leaves it out. A new copy starts empty
+      // and needs every item: the winners in the original decide nothing. Each
+      // node is still placed by the op that placed it there.
+      const restores = new Map<TreeID, IdLp | undefined>();
+      for (const item of d.diff) {
+        const writer = container._nodes.get(nodeNow(item.target))?.writer;
+        if (item.action !== "delete" && writer !== undefined) {
+          restores.set(item.target, { peer: writer.peer, lamport: writer.lamport });
+        }
+      }
+      treeRestores.set(targetCid, restores);
+      continue;
+    }
     const kept: UndoTreeDiffItem[] = [];
     const depsForTree =
       treePlacementsAtDeps.get(cid) ?? treePlacementsAtDeps.get(targetCid);
     let restoreMap = treeRestores.get(targetCid);
-    for (const item of d.diff) {
-      const record = container._nodes.get(item.target);
-      if (record !== undefined) {
-        const winner: IdLp = {
-          peer: record.writer.peer,
-          lamport: record.writer.lamport,
-        };
-        if (!ownership.ownsPosition(winner)) {
-          continue;
-        }
-        if (item.action === "delete" && record.deleted) {
-          continue;
-        }
-        const recordParent =
-          record.parent === undefined ? undefined : formatTreeId(record.parent);
-        if (
-          (item.action === "move" || item.action === "create") &&
-          !record.deleted &&
-          recordParent === item.parent &&
-          bytesToHex(record.position) === item.fractionalIndex
-        ) {
-          continue;
-        }
-      } else if (item.action === "delete") {
-        continue;
+    // The items apply in order, so each is judged against the tree that the kept
+    // ones before it leave: undoing "create a node, then delete it" revives the
+    // node and has to delete it again.
+    interface Placed {
+      readonly deleted: boolean;
+      readonly parent: TreeID | undefined;
+      readonly position: string;
+    }
+    const placed = new Map<TreeID, Placed>();
+    const placementNow = (node: TreeID): Placed | undefined => {
+      const known = placed.get(node);
+      if (known !== undefined) return known;
+      let record = container._nodes.get(node);
+      if (record === undefined) {
+        // A copy made while the node was deleted does not have it. It comes
+        // back from the original, with the nodes below it.
+        const original = doc.getContainerById(treeMetaCid(node))?.parent();
+        if (original instanceof LoroTree) record = original._nodes.get(node);
       }
-
-      if (mode === "full" && (item.action === "move" || item.action === "create")) {
-        if (item.parent !== undefined && item.parent === item.target) {
-          throw new Error("Cyclic move detected");
-        }
+      return record === undefined
+        ? undefined
+        : {
+            deleted: record.deleted,
+            parent:
+              record.parent === undefined
+                ? undefined
+                : nodeNow(formatTreeId(record.parent)),
+            position: bytesToHex(record.position),
+          };
+    };
+    const isBelow = (node: TreeID, ancestor: TreeID): boolean => {
+      let current: TreeID | undefined = node;
+      for (let steps = placed.size + container._nodes.size; steps >= 0; steps -= 1) {
+        if (current === undefined) return false;
+        if (current === ancestor) return true;
+        const now = placementNow(current);
+        if (now === undefined || now.deleted) return false;
+        current = now.parent;
+      }
+      return false;
+    };
+    // Deleted itself, or below a deleted node.
+    const isHidden = (node: TreeID): boolean => {
+      let current: TreeID | undefined = node;
+      for (let steps = placed.size + container._nodes.size; steps >= 0; steps -= 1) {
+        if (current === undefined) return false;
+        const now = placementNow(current);
+        if (now === undefined || now.deleted) return true;
+        current = now.parent;
+      }
+      return true;
+    };
+    // A node's winner is read once: its later items follow its first one.
+    const owned = new Map<TreeID, boolean>();
+    for (const named of d.diff) {
+      const item: UndoTreeDiffItem =
+        view.map.size === 0
+          ? named
+          : named.action === "delete"
+            ? { ...named, target: nodeNow(named.target) }
+            : {
+                ...named,
+                target: nodeNow(named.target),
+                parent: named.parent === undefined ? undefined : nodeNow(named.parent),
+              };
+      let isOwned = owned.get(item.target);
+      if (isOwned === undefined) {
+        const record = container._nodes.get(item.target);
+        isOwned =
+          record === undefined ||
+          ownership.ownsPosition({
+            peer: record.writer.peer,
+            lamport: record.writer.lamport,
+          });
+        owned.set(item.target, isOwned);
+      }
+      if (!isOwned) continue;
+      const now = placementNow(item.target);
+      let next: Placed;
+      if (item.action === "delete") {
+        if (now === undefined || now.deleted) continue;
+        if (mode === "full" && isHidden(item.target)) continue;
+        next = { deleted: true, parent: undefined, position: "" };
+      } else {
+        next = {
+          deleted: false,
+          parent: item.parent,
+          position: item.fractionalIndex.toLowerCase(),
+        };
         if (
-          item.parent !== undefined &&
-          container._nodes.has(item.target) &&
-          container._nodes.has(item.parent) &&
-          doc._isTreeDescendant(container, item.target, item.parent)
+          now !== undefined &&
+          !now.deleted &&
+          now.parent === next.parent &&
+          now.position === next.position
         ) {
-          throw new Error("Cyclic move detected");
+          continue;
+        }
+        // A peer deleted the parent (or something above it), or moved it below
+        // this node. Placing the node there would hide it or close a cycle, so
+        // it stays where it is. Only the real run drops the item: like Rust, a
+        // step that comes to nothing this way is used up instead of skipped.
+        if (
+          mode === "full" &&
+          item.parent !== undefined &&
+          (isHidden(item.parent) || isBelow(item.parent, item.target))
+        ) {
+          continue;
         }
       }
 
       kept.push(item);
-      const placedBy = item.placedBy ?? depsForTree?.get(item.target)?.placedBy;
+      placed.set(item.target, next);
+      const placedBy = item.placedBy ?? depsForTree?.get(named.target)?.placedBy;
       if (restoreMap === undefined) {
         restoreMap = new Map();
         treeRestores.set(targetCid, restoreMap);

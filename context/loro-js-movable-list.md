@@ -210,6 +210,11 @@ losing moves match Rust's `get_list_item_index`. Dead child MovableLists keep
 their `before`-state revival diff instead of being dropped or hydrated from a
 stale live blueprint.
 
+A deleted item has two futures: a peer's move brings the original back, or an undo
+inserts a copy. [loro-js-undo.md](loro-js-undo.md), "Hidden containers and copies",
+says which changes each of them gets. Losing `Set`s are looked up by the original
+list and element id, losing `Move`s by both the original and the resolved id.
+
 `tests/movable-list-undo.test.ts` runs identity, anchor, deletion, redo, and
 multi-peer Rule 3 regressions on both engines. The differential suite runs both
 single-peer and multi-peer (`singleRoot: true` to avoid root `FxHashMap` order

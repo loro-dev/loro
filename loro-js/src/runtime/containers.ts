@@ -106,7 +106,6 @@ interface MovableListSwapState extends SequenceContainerState {
 interface TextState extends SequenceContainerState {
   readonly sequence: SequenceIndex<TextElement>;
   readonly detachedCounter: number;
-  readonly attributeHistoryComplete: boolean;
   readonly styleIndex: TextStyleIndex<TextStyle>;
   readonly styleVersion: CausalVersion | undefined;
   readonly anchorStarts: Map<bigint, number[]>;
@@ -1359,7 +1358,6 @@ const DETACHED_STYLE_INFO = 0x84;
 export class LoroText extends LoroContainer {
   _sequence = createTextSequence();
   _detachedCounter = 0;
-  _attributeHistoryComplete = true;
   _styleIndex = new TextStyleIndex<TextStyle>();
   _styleVersion: CausalVersion | undefined;
   /** Start-anchor counters by peer, ascending; the end anchor is the next counter. */
@@ -2425,7 +2423,6 @@ export class LoroText extends LoroContainer {
   _reset(): void {
     this._sequence.reset();
     this._detachedCounter = 0;
-    this._attributeHistoryComplete = true;
     this._styleIndex.reset();
     this._styleVersion = undefined;
     this.#anchorStarts.clear();
@@ -2758,7 +2755,6 @@ export class LoroText extends LoroContainer {
     const previous: TextState = {
       sequence: this._sequence,
       detachedCounter: this._detachedCounter,
-      attributeHistoryComplete: this._attributeHistoryComplete,
       styleIndex: this._styleIndex,
       styleVersion: this._styleVersion,
       anchorStarts: this.#anchorStarts,
@@ -2766,7 +2762,6 @@ export class LoroText extends LoroContainer {
     const next = state as TextState | undefined;
     this._sequence = next?.sequence ?? createTextSequence();
     this._detachedCounter = next?.detachedCounter ?? 0;
-    this._attributeHistoryComplete = next?.attributeHistoryComplete ?? true;
     this._styleIndex = next?.styleIndex ?? new TextStyleIndex<TextStyle>();
     this._styleVersion = next?.styleVersion;
     this.#anchorStarts = next?.anchorStarts ?? new Map();
