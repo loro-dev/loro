@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, test } from "vitest";
+import { describe, expect, expectTypeOf, test, vi } from "vitest";
 import {
   ContainerType,
   encodeChangeBlock,
@@ -753,6 +753,266 @@ for (const [name, engine] of getRuntimeCases()) {
       check(0.9, "a");
       check(5000.9, "");
     });
+
+    test("M15: undo restores exact formatting on reinserted characters", () => {
+      // Astra Round 3 exact reproduction + repeated undo/redo cycles.
+      {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        const text = doc.getText("t");
+        text.insert(0, "abc");
+        doc.commit();
+
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 1 }, "bold", true);
+        doc.commit();
+        text.mark({ start: 0, end: 3 }, "bold", true);
+        doc.commit();
+        text.delete(1, 1);
+        doc.commit();
+
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual([
+            { insert: "a", attributes: { bold: true } },
+            { insert: "bc" },
+          ]);
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+          expect(undo.redo()).toBe(true);
+          expect(text.toDelta()).toEqual([
+            { insert: "a", attributes: { bold: true } },
+            { insert: "bc" },
+          ]);
+          expect(undo.redo()).toBe(true);
+          expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+          expect(undo.redo()).toBe(true);
+          expect(text.toDelta()).toEqual([{ insert: "ac", attributes: { bold: true } }]);
+        }
+      }
+
+      // context/undo-text-styles.md restored-mark copy case.
+      {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        doc.configTextStyle({ color: { expand: "after" } });
+        const text = doc.getText("t");
+        text.insert(0, "ab");
+        doc.commit();
+
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 1 }, "color", "red");
+        doc.commit();
+        text.mark({ start: 0, end: 2 }, "color", "red");
+        doc.commit();
+        text.delete(1, 1);
+        doc.commit();
+        text.mark({ start: 0, end: 1 }, "color", "green");
+        doc.commit();
+
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([{ insert: "a", attributes: { color: "red" } }]);
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([{ insert: "ab", attributes: { color: "red" } }]);
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([
+          { insert: "a", attributes: { color: "red" } },
+          { insert: "b" },
+        ]);
+        expect(undo.redo()).toBe(true);
+        expect(text.toDelta()).toEqual([{ insert: "ab", attributes: { color: "red" } }]);
+      }
+    });
+
+    test("M16: identical astral Unicode history split across many changes imports cleanly", () => {
+      const count = 4_000;
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      doc.getText("t").insert(0, "😀".repeat(count));
+      doc.commit();
+
+      const changes: DecodedChange[] = [];
+      for (let i = 0; i < count; i += 1) {
+        changes.push({
+          id: { peer: 1n, counter: i },
+          dependencies: i === 0 ? [] : [{ peer: 1n, counter: i - 1 }],
+          lamport: i,
+          timestamp: 0n,
+          message: undefined,
+          operations: [
+            {
+              container: { kind: "root", name: "t", containerType: ContainerType.Text },
+              counter: i,
+              length: 1,
+              content: { type: "text-insert", position: i, value: "😀" },
+            },
+          ],
+        });
+      }
+      const blob = makeFastUpdate(changes, []);
+      doc.import(blob);
+      expect(doc.getText("t").length).toBe(count * 2);
+    });
+
+    test("m7: contiguous delete comparison stays O(1) and catches opposite-direction mismatch", () => {
+      const n = 1_000_000;
+      const deleteOp = (length: bigint, position: number, startCounter: number) =>
+        makeFastUpdate(
+          [
+            {
+              id: { peer: 1n, counter: n },
+              dependencies: [{ peer: 1n, counter: n - 1 }],
+              lamport: n,
+              timestamp: 0n,
+              message: undefined,
+              operations: [
+                {
+                  container: {
+                    kind: "root",
+                    name: "t",
+                    containerType: ContainerType.Text,
+                  },
+                  counter: n,
+                  length: Number(length < 0n ? -length : length),
+                  content: {
+                    type: "text-delete",
+                    position,
+                    length,
+                    startId: { peer: 1n, counter: startCounter },
+                  },
+                },
+              ],
+            },
+          ],
+          [],
+        );
+
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      doc.getText("t").insert(0, "a".repeat(n));
+      doc.commit();
+      const sameDelete = deleteOp(BigInt(n), 0, 0);
+      doc.import(sameDelete);
+      const t0 = performance.now();
+      doc.import(sameDelete);
+      expect(performance.now() - t0).toBeLessThan(name === "loro.js" ? 25 : 1_000);
+
+      // Opposite-direction contiguous delete (length 2) matches atom 0 and diverges at ctr + 1.
+      const d2 = new LoroDoc();
+      d2.setPeerId(1);
+      d2.getText("t").insert(0, "abc");
+      d2.commit();
+      const delAt = (length: bigint, position: number, startCounter: number) =>
+        makeFastUpdate(
+          [
+            {
+              id: { peer: 1n, counter: 3 },
+              dependencies: [{ peer: 1n, counter: 2 }],
+              lamport: 3,
+              timestamp: 0n,
+              message: undefined,
+              operations: [
+                {
+                  container: {
+                    kind: "root",
+                    name: "t",
+                    containerType: ContainerType.Text,
+                  },
+                  counter: 3,
+                  length: Number(length < 0n ? -length : length),
+                  content: {
+                    type: "text-delete",
+                    position,
+                    length,
+                    startId: { peer: 1n, counter: startCounter },
+                  },
+                },
+              ],
+            },
+          ],
+          [],
+        );
+      d2.import(delAt(2n, 1, 1));
+      let errMsg = "";
+      try {
+        d2.import(delAt(-2n, 1, 0));
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMsg).toContain("ID 4@1");
+
+      // Single-atom reversed delete matches forward length-1 delete.
+      const d1 = new LoroDoc();
+      d1.setPeerId(1);
+      d1.getText("t").insert(0, "a");
+      d1.commit();
+      d1.import(
+        makeFastUpdate(
+          [
+            {
+              id: { peer: 1n, counter: 1 },
+              dependencies: [{ peer: 1n, counter: 0 }],
+              lamport: 1,
+              timestamp: 0n,
+              message: undefined,
+              operations: [
+                {
+                  container: {
+                    kind: "root",
+                    name: "t",
+                    containerType: ContainerType.Text,
+                  },
+                  counter: 1,
+                  length: 1,
+                  content: {
+                    type: "text-delete",
+                    position: 0,
+                    length: 1n,
+                    startId: { peer: 1n, counter: 0 },
+                  },
+                },
+              ],
+            },
+          ],
+          [],
+        ),
+      );
+      d1.import(
+        makeFastUpdate(
+          [
+            {
+              id: { peer: 1n, counter: 1 },
+              dependencies: [{ peer: 1n, counter: 0 }],
+              lamport: 1,
+              timestamp: 0n,
+              message: undefined,
+              operations: [
+                {
+                  container: {
+                    kind: "root",
+                    name: "t",
+                    containerType: ContainerType.Text,
+                  },
+                  counter: 1,
+                  length: 1,
+                  content: {
+                    type: "text-delete",
+                    position: 0,
+                    length: -1n,
+                    startId: { peer: 1n, counter: 0 },
+                  },
+                },
+              ],
+            },
+          ],
+          [],
+        ),
+      );
+      expect(d1.getText("t").toString()).toBe("");
+    });
   });
 }
 
@@ -920,6 +1180,61 @@ describe("loro.js review regression specifics", () => {
     }
     expect(u2.canUndo()).toBe(false);
     expect(u2.usedBytes()).toBeLessThan(200);
+  });
+
+  test("M16: codePointAt call count stays linear across forward and reverse astral changes", () => {
+    const count = 4_000;
+    const makeChanges = (): DecodedChange[] => {
+      const changes: DecodedChange[] = [];
+      for (let i = 0; i < count; i += 1) {
+        changes.push({
+          id: { peer: 1n, counter: i },
+          dependencies: i === 0 ? [] : [{ peer: 1n, counter: i - 1 }],
+          lamport: i,
+          timestamp: 0n,
+          message: undefined,
+          operations: [
+            {
+              container: { kind: "root", name: "t", containerType: ContainerType.Text },
+              counter: i,
+              length: 1,
+              content: { type: "text-insert", position: i, value: "😀" },
+            },
+          ],
+        });
+      }
+      return changes;
+    };
+
+    for (const reversed of [false, true]) {
+      const doc = new JsLoroDoc();
+      doc.setPeerId(1);
+      doc.getText("t").insert(0, "😀".repeat(count));
+      doc.commit();
+
+      const changes = makeChanges();
+      if (reversed) changes.reverse();
+      const blob = makeFastUpdate(changes, []);
+
+      let calls = 0;
+      const orig = Object.getOwnPropertyDescriptor(String.prototype, "codePointAt")!
+        .value as (this: string, pos: number) => number | undefined;
+      const spy = vi.spyOn(String.prototype, "codePointAt").mockImplementation(function (
+        this: string,
+        pos: number,
+      ) {
+        calls += 1;
+        return orig.call(this, pos);
+      });
+      try {
+        doc.import(blob);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(doc.getText("t").length).toBe(count * 2);
+      // Previously 8,006,000 calls (quadratic); linear + checkpoint lookup is well below 300k.
+      expect(calls).toBeLessThan(reversed ? 300_000 : 40_000);
+    }
   });
 });
 

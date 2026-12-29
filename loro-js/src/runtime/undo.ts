@@ -452,6 +452,7 @@ export class UndoManager {
   #lastPoppedSelection: Cursor[] | undefined;
   #undoneStep: UndoneStep | undefined;
   #pendingReplies: InternalUndoEvent[] = [];
+  #lastTextCopy = 0;
   #provenanceDirty = false;
   #destroyed = false;
 
@@ -616,6 +617,7 @@ export class UndoManager {
     this.#provenance.clear();
     this.#lastPoppedSelection = undefined;
     this.#undoneStep = undefined;
+    this.#lastTextCopy = 0;
     this.#provenanceDirty = false;
   }
 
@@ -1016,6 +1018,7 @@ export class UndoManager {
       new Map(),
       "dry-run",
       item.textStyleCids,
+      item.span,
     );
     if (!decided.isCompletelyEmpty) return undefined;
     return sealed.diff;
@@ -1086,6 +1089,12 @@ export class UndoManager {
 
         if (appliedStepDiff !== undefined) {
           source.transformBasedOnThisDelta(appliedStepDiff);
+          for (const d of appliedStepDiff.entries.values()) {
+            if (d.type === "text" && d.diff.some((it) => (it.insert?.length ?? 0) > 0)) {
+              this.#lastTextCopy = Math.max(this.#lastTextCopy, endCounter);
+              break;
+            }
+          }
         }
       }
       newCounter = this.#processingStepEndCounter ?? this.#doc._getCounterEnd(peerBig);
@@ -1293,6 +1302,7 @@ export class UndoManager {
           new Map(),
           "full",
           item.textStyleCids,
+          item.span,
         );
         return { decided, view, beforeDiff };
       }
@@ -1305,6 +1315,8 @@ export class UndoManager {
     const allTreePlacements = new Map<ContainerID, Map<TreeID, TreePlacement>>();
     const allMovable = new Map<ContainerID, MovableListInverse>();
     const markedTexts = new Map<ContainerID, MarkedText>();
+    const mayHaveCopies =
+      item.span.end <= this.#lastTextCopy || this.#containerRemap.size > 0;
     const extraStyleCids = new Set<ContainerID>(item.textStyleCids);
     for (const cid of item.cids) {
       const c = this.#doc.getContainerById(cid);
@@ -1316,8 +1328,22 @@ export class UndoManager {
     for (let i = 0; i < spans.length; i += 1) {
       const { span, deps } = spans[i]!;
       const from: CodecId[] = [{ peer: peerBig, counter: span.end - 1 }];
+      const captureAtStepEnd =
+        mayHaveCopies && i === spans.length - 1
+          ? () => {
+              for (const cid of extraStyleCids) {
+                const c = this.#doc.getContainerById(cid);
+                if (c instanceof LoroText && c._hasAnyStyles()) {
+                  const mt = new MarkedText(cid);
+                  mt.capture(c, ownership);
+                  if (mt.originals.size > 0) markedTexts.set(cid, mt);
+                }
+              }
+            }
+          : undefined;
       const checkoutRes = this.#doc._diffUndoRange(from, deps, {
         changesOnly: true,
+        ...(captureAtStepEnd !== undefined ? { onAtFrom: captureAtStepEnd } : {}),
       });
 
       // Track texts with styles in this span.
@@ -1396,6 +1422,17 @@ export class UndoManager {
     const beforeDiff = accumulated.clone();
     const followed = view.rebase(this.#doc, accumulated, remoteDiff, "full");
     if (followed.length > 0) ContainerView.ontoCopies(followed, beforeDiff);
+    if (markedTexts.size > 0) {
+      for (const [cid, mt] of markedTexts) {
+        const target = resolveRemap(view.map, cid);
+        const laterDiff = remoteDiff.changesForTarget(target, () =>
+          this.#doc._needsMovableCopy(target),
+        );
+        if (laterDiff?.type === "text") {
+          mt.rebase(laterDiff.diff);
+        }
+      }
+    }
 
     const earliestDeps = spans[0]!.deps;
     const decided = decideUndoStep(
@@ -1411,6 +1448,7 @@ export class UndoManager {
       markedTexts,
       "full",
       extraStyleCids,
+      item.span,
     );
     return { decided, view, beforeDiff };
   }

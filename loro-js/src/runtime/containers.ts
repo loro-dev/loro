@@ -2013,6 +2013,82 @@ export class LoroText extends LoroContainer {
     return anchor === undefined || anchor.isEnd ? undefined : anchor.style;
   }
 
+  /**
+   * Visits visible UTF-16 runs inside `[utf16Start, utf16End)` whose elements
+   * belong to `peer` with `counter >= minCounter` (used for reinserted-character
+   * style recovery in `undo-text-styles.ts`).
+   */
+  _visitNewerLocalRuns(
+    utf16Start: number,
+    utf16End: number,
+    peer: bigint,
+    minCounter: number,
+    visit: (runStart: number, runEnd: number, firstId: CodecId) => void,
+  ): void {
+    const len = this.length;
+    const clampedStart = Math.max(0, Math.min(len, utf16Start));
+    const clampedEnd = Math.max(clampedStart, Math.min(len, utf16End));
+    if (clampedStart >= clampedEnd) return;
+    const from = this.#requireBoundary(this.#alignBoundary(clampedStart, false));
+    const to = this.#endEntityBeforeTrailingAnchors(
+      this.#alignBoundary(clampedEnd, true),
+    );
+    let cursor = clampedStart;
+    let runStart = -1;
+    let runEnd = -1;
+    let runFirstId: CodecId | undefined;
+    const emit = (s: number, e: number, firstId: CodecId): void => {
+      if (s >= e) return;
+      if (runStart >= 0 && runEnd === s) {
+        runEnd = e;
+        return;
+      }
+      if (runStart >= 0 && runFirstId !== undefined) {
+        visit(runStart, runEnd, runFirstId);
+      }
+      runStart = s;
+      runEnd = e;
+      runFirstId = firstId;
+    };
+    this._sequence.forEachVisibleStorageRange(
+      from,
+      to,
+      (span, spanStart, spanEnd) => {
+        if (span instanceof TextSequenceSpan) {
+          for (let offset = spanStart; offset < spanEnd; offset += 1) {
+            const textLen = span.textRange(offset, offset + 1).length;
+            const elStart = cursor;
+            cursor += textLen;
+            if (span.peerAt(offset) === peer && span.counterAt(offset) >= minCounter) {
+              emit(elStart, cursor, span.idAt(offset));
+            }
+          }
+          return;
+        }
+        for (let offset = spanStart; offset < spanEnd; offset += 1) {
+          const element = span.elementAt(offset);
+          if (element.anchor !== undefined) continue;
+          const elStart = cursor;
+          cursor += element.value.length;
+          if (element.id.peer === peer && element.id.counter >= minCounter) {
+            emit(elStart, cursor, element.id);
+          }
+        }
+      },
+      (element) => {
+        if (element.anchor !== undefined) return;
+        const elStart = cursor;
+        cursor += element.value.length;
+        if (element.id.peer === peer && element.id.counter >= minCounter) {
+          emit(elStart, cursor, element.id);
+        }
+      },
+    );
+    if (runStart >= 0 && runFirstId !== undefined) {
+      visit(runStart, runEnd, runFirstId);
+    }
+  }
+
   _stylesInLamportRange(
     peer: bigint,
     firstLamport: number,

@@ -956,6 +956,7 @@ export function decideUndoStep(
   markedTexts: ReadonlyMap<ContainerID, MarkedText>,
   mode: StepMode,
   rawStyleCids: ReadonlySet<ContainerID>,
+  stepSpan?: CounterSpan,
 ): DecideResult {
   const loserMapTargets = new Map<string, LoserMapTarget>();
   const mapRestores = new Map<string, IdLp>();
@@ -1080,6 +1081,7 @@ export function decideUndoStep(
     markedTexts,
     rawStyleCids,
     mode,
+    stepSpan,
   );
 
   // Check if any entry still writes anything.

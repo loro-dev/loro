@@ -2191,6 +2191,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   diff(from: Frontiers, to: Frontiers, forJson: false): [ContainerID, Diff][];
   diff(from: Frontiers, to: Frontiers, forJson?: true): [ContainerID, JsonDiff][];
   diff(from: Frontiers, to: Frontiers, forJson = true): [ContainerID, Diff | JsonDiff][] {
+    return this.#diffWithHook(from, to, forJson);
+  }
+
+  #diffWithHook(
+    from: Frontiers,
+    to: Frontiers,
+    forJson: boolean,
+    onAtFrom?: () => void,
+  ): [ContainerID, Diff | JsonDiff][] {
     this.#commit({}, true);
     const fromVersion = this.#versionForExistingFrontiers(from);
     const toVersion = this.#versionForExistingFrontiers(to);
@@ -2267,6 +2276,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         }
         materializedVersion = fromVersion;
       }
+      onAtFrom?.();
       const changed = changedContainerIds([...allForwardRecords, ...allRetreatRecords]);
       let before = new Map<string, unknown>();
       let calculated = new Map<string, Diff>();
@@ -5274,7 +5284,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   _diffUndoRange(
     from: readonly CodecId[],
     to: readonly CodecId[],
-    options: { changesOnly: boolean },
+    options: { changesOnly: boolean; onAtFrom?: () => void },
   ): {
     readonly diff: UndoDiffBatch;
     readonly treePlacementsAtDeps: Map<ContainerID, Map<TreeID, UndoTreePlacement>>;
@@ -5433,7 +5443,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     try {
       this.#changesOnlyDiff = options.changesOnly;
       this.#skipRevivedTreeSubtree = options.changesOnly;
-      const publicDiffs = this.diff(from.map(formatOpId), to.map(formatOpId), false);
+      const publicDiffs = this.#diffWithHook(
+        from.map(formatOpId),
+        to.map(formatOpId),
+        false,
+        options.onAtFrom,
+      ) as [ContainerID, Diff][];
       for (const [cid, d] of publicDiffs) {
         const container = this.getContainerById(cid);
         const undoDiff = this.#publicDiffToUndoDiff(
@@ -10431,13 +10446,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     jsonLossy = false,
   ): HistoryRecord[] {
     if (records.length === 0) return [];
+    const offsetCache: ScalarOffsetCache = new Map();
     let pendingByPeer: Map<bigint, HistoryRecord[]> | undefined;
     for (const record of records) {
       const { peer, counter } = record.change.id;
       const knownEnd = this.#knownEndForPeer(peer);
       const changeEnd = counter + changeLength(record.change);
       if (counter < knownEnd) {
-        this.#checkKnownPartOfRecord(record, knownEnd, jsonLossy);
+        this.#checkKnownPartOfRecord(record, knownEnd, jsonLossy, offsetCache);
       }
       if (changeEnd > knownEnd && this.#pendingHistory.size > 0) {
         if (pendingByPeer === undefined) {
@@ -10458,7 +10474,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             const ovStart = Math.max(start, hStart);
             const ovEnd = Math.min(changeEnd, hEnd);
             if (ovStart < ovEnd) {
-              checkRecordSegmentEqual(record, holder, ovStart, ovEnd, jsonLossy);
+              checkRecordSegmentEqual(
+                record,
+                holder,
+                ovStart,
+                ovEnd,
+                jsonLossy,
+                offsetCache,
+              );
             }
           }
         }
@@ -10500,7 +10523,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             const ovStart = Math.max(start, claim.start);
             const ovEnd = Math.min(end, claim.end);
             if (ovStart < ovEnd) {
-              checkRecordSegmentEqual(record, claim.record, ovStart, ovEnd, jsonLossy);
+              checkRecordSegmentEqual(
+                record,
+                claim.record,
+                ovStart,
+                ovEnd,
+                jsonLossy,
+                offsetCache,
+              );
               overlaps.push({ start: ovStart, end: ovEnd });
             }
           }
@@ -10547,6 +10577,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     record: HistoryRecord,
     knownEnd: number,
     jsonLossy: boolean,
+    offsetCache: ScalarOffsetCache,
   ): void {
     const peer = record.change.id.peer;
     const shallowStart = this.#shallowStartVersion.get(peer) ?? 0;
@@ -10561,7 +10592,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const localEnd = local.change.id.counter + changeLength(local.change);
       const segEnd = Math.min(end, localEnd);
       if (segEnd <= ctr) break;
-      checkRecordSegmentEqual(record, local, ctr, segEnd, jsonLossy);
+      checkRecordSegmentEqual(record, local, ctr, segEnd, jsonLossy, offsetCache);
       ctr = segEnd;
     }
   }
@@ -15745,19 +15776,28 @@ function sliceOpIfNeeded(
     : sliceOperation(operation, from, to);
 }
 
+interface ScalarOffsetEntry {
+  scalar: number;
+  utf16: number;
+  checkpoints?: number[];
+}
+
+type ScalarOffsetCache = Map<DecodedOperation, ScalarOffsetEntry>;
+
 function checkRecordSegmentEqual(
   a: HistoryRecord,
   b: HistoryRecord,
   start: number,
   end: number,
   jsonLossy: boolean,
+  offsetCache?: ScalarOffsetCache,
 ): void {
   const mismatch = !codecFrontierSetsEqual(
     depsAt(a.change, start),
     depsAt(b.change, start),
   )
     ? start
-    : firstRecordMismatch(a, b, start, end, jsonLossy);
+    : firstRecordMismatch(a, b, start, end, jsonLossy, offsetCache);
   if (mismatch !== undefined) {
     throw usedOpIdError(a.change.id.peer, mismatch);
   }
@@ -15769,6 +15809,7 @@ function firstRecordMismatch(
   start: number,
   end: number,
   jsonLossy: boolean,
+  offsetCache?: ScalarOffsetCache,
 ): number | undefined {
   const aOps = a.change.operations;
   const bOps = b.change.operations;
@@ -15793,27 +15834,11 @@ function firstRecordMismatch(
     else bIdx = idx;
     return undefined;
   };
-  let aCurOp: DecodedOperation | undefined;
-  let aScalar = 0;
-  let aUtf16 = 0;
-  let bCurOp: DecodedOperation | undefined;
-  let bScalar = 0;
-  let bUtf16 = 0;
   let ctr = start;
   while (ctr < end) {
     const aOp = opAt(aOps, ctr, true);
     const bOp = opAt(bOps, ctr, false);
     if (aOp === undefined || bOp === undefined) return ctr;
-    if (aOp !== aCurOp) {
-      aCurOp = aOp;
-      aScalar = 0;
-      aUtf16 = 0;
-    }
-    if (bOp !== bCurOp) {
-      bCurOp = bOp;
-      bScalar = 0;
-      bUtf16 = 0;
-    }
     const len = Math.min(
       end - ctr,
       aOp.counter + aOp.length - ctr,
@@ -15828,8 +15853,8 @@ function firstRecordMismatch(
     const bFrom = ctr - bOp.counter;
     if (ac.type === "text-insert" && bc.type === "text-insert") {
       if (ac.position + aFrom !== bc.position + bFrom) return ctr;
-      aUtf16 = advanceScalarUtf16Offset(ac.value, aScalar, aUtf16, aFrom, aOp.length);
-      bUtf16 = advanceScalarUtf16Offset(bc.value, bScalar, bUtf16, bFrom, bOp.length);
+      let aUtf16 = resolveScalarUtf16Offset(aOp, ac.value, aFrom, offsetCache);
+      let bUtf16 = resolveScalarUtf16Offset(bOp, bc.value, bFrom, offsetCache);
       for (let i = 0; i < len; i += 1) {
         const aCp = ac.value.codePointAt(aUtf16);
         const bCp = bc.value.codePointAt(bUtf16);
@@ -15837,8 +15862,8 @@ function firstRecordMismatch(
         aUtf16 += aCp > 0xffff ? 2 : 1;
         bUtf16 += bCp > 0xffff ? 2 : 1;
       }
-      aScalar = aFrom + len;
-      bScalar = bFrom + len;
+      updateScalarUtf16Cursor(aOp, ac.value, aFrom + len, aUtf16, offsetCache);
+      updateScalarUtf16Cursor(bOp, bc.value, bFrom + len, bUtf16, offsetCache);
     } else if (
       (ac.type === "list-insert" || ac.type === "movable-list-insert") &&
       bc.type === ac.type
@@ -15865,20 +15890,15 @@ function firstRecordMismatch(
     ) {
       const aPositive = ac.length >= 0n;
       const bPositive = bc.length >= 0n;
-      for (let i = 0; i < len; i += 1) {
-        const aPos = aPositive ? ac.position : ac.position - (aFrom + i);
-        const bPos = bPositive ? bc.position : bc.position - (bFrom + i);
-        const aStartCounter =
-          ac.startId.counter + (aPositive ? aFrom + i : aOp.length - (aFrom + i + 1));
-        const bStartCounter =
-          bc.startId.counter + (bPositive ? bFrom + i : bOp.length - (bFrom + i + 1));
-        if (
-          aPos !== bPos ||
-          ac.startId.peer !== bc.startId.peer ||
-          aStartCounter !== bStartCounter
-        ) {
-          return ctr + i;
-        }
+      const aPos0 = aPositive ? ac.position : ac.position - aFrom;
+      const bPos0 = bPositive ? bc.position : bc.position - bFrom;
+      const aStart0 = ac.startId.counter + (aPositive ? aFrom : aOp.length - (aFrom + 1));
+      const bStart0 = bc.startId.counter + (bPositive ? bFrom : bOp.length - (bFrom + 1));
+      if (aPos0 !== bPos0 || ac.startId.peer !== bc.startId.peer || aStart0 !== bStart0) {
+        return ctr;
+      }
+      if (len > 1 && aPositive !== bPositive) {
+        return ctr + 1;
       }
     } else {
       const aSlice = sliceOpIfNeeded(aOp, ctr, len);
@@ -15892,22 +15912,77 @@ function firstRecordMismatch(
   return undefined;
 }
 
-function advanceScalarUtf16Offset(
+function buildScalarCheckpoints(str: string): number[] {
+  const checkpoints: number[] = [0];
+  let scalar = 0;
+  let off = 0;
+  while (off < str.length) {
+    off += str.codePointAt(off)! > 0xffff ? 2 : 1;
+    scalar += 1;
+    if ((scalar & 63) === 0) checkpoints.push(off);
+  }
+  return checkpoints;
+}
+
+function resolveScalarUtf16Offset(
+  op: DecodedOperation,
   str: string,
-  curScalar: number,
-  curUtf16: number,
   targetScalar: number,
-  totalScalars: number,
+  cache?: ScalarOffsetCache,
 ): number {
   if (targetScalar <= 0) return 0;
-  if (str.length === totalScalars) return targetScalar;
-  let off = targetScalar >= curScalar ? curUtf16 : 0;
-  let scalar = targetScalar >= curScalar ? curScalar : 0;
+  if (str.length === op.length) return targetScalar;
+  const entry = cache?.get(op);
+  if (entry !== undefined) {
+    if (targetScalar === entry.scalar) return entry.utf16;
+    if (targetScalar > entry.scalar) {
+      let off = entry.utf16;
+      let scalar = entry.scalar;
+      while (scalar < targetScalar && off < str.length) {
+        off += str.codePointAt(off)! > 0xffff ? 2 : 1;
+        scalar += 1;
+      }
+      entry.scalar = scalar;
+      entry.utf16 = off;
+      return off;
+    }
+    const checkpoints = (entry.checkpoints ??= buildScalarCheckpoints(str));
+    const block = targetScalar >>> 6;
+    let scalar = block << 6;
+    let off = checkpoints[block] ?? checkpoints[checkpoints.length - 1] ?? 0;
+    while (scalar < targetScalar && off < str.length) {
+      off += str.codePointAt(off)! > 0xffff ? 2 : 1;
+      scalar += 1;
+    }
+    entry.scalar = scalar;
+    entry.utf16 = off;
+    return off;
+  }
+  let off = 0;
+  let scalar = 0;
   while (scalar < targetScalar && off < str.length) {
     off += str.codePointAt(off)! > 0xffff ? 2 : 1;
     scalar += 1;
   }
+  cache?.set(op, { scalar, utf16: off });
   return off;
+}
+
+function updateScalarUtf16Cursor(
+  op: DecodedOperation,
+  str: string,
+  scalar: number,
+  utf16: number,
+  cache?: ScalarOffsetCache,
+): void {
+  if (cache === undefined || str.length === op.length) return;
+  const entry = cache.get(op);
+  if (entry === undefined) {
+    cache.set(op, { scalar, utf16 });
+  } else {
+    entry.scalar = scalar;
+    entry.utf16 = utf16;
+  }
 }
 
 function clonePendingOperation(operation: DecodedOperation): DecodedOperation {
