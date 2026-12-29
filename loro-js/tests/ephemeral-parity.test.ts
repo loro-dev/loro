@@ -188,6 +188,10 @@ describe.skipIf(rust === undefined)("EphemeralStore & Awareness cross-wire", () 
     expect(rsStore.get("from-js")).toEqual({ n: 1, bin: Uint8Array.from([1, 2, 3]) });
     expect(jsStore.get("from-rs")).toEqual({ n: 2, bin: Uint8Array.from([4, 5, 6]) });
 
+    // Both stores ignore an update that is not newer than the entry they have, so
+    // the delete needs a later millisecond than the set.
+    const setAt = Date.now();
+    while (Date.now() <= setAt);
     jsStore.delete("from-js");
     rsStore.apply(jsStore.encode("from-js"));
     expect(rsStore.get("from-js")).toBeUndefined();
