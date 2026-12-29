@@ -298,6 +298,9 @@ impl Observer {
         if events.is_empty() {
             return;
         }
+        if hooks.calls.is_empty() {
+            return self.emit_without_hooks(events, hooks);
+        }
         let Some(mut running) = self.run_hooks() else {
             self.with_emission(|emission| {
                 let from_hooks = emission.from_hooks.as_mut().expect("hooks are running");
@@ -309,6 +312,45 @@ impl Observer {
         Self::call_hooks(&events, hooks, &mut panic);
         running.events = events;
         panic.run(|| drop(running));
+        panic.resume();
+    }
+
+    /// [`Self::emit_notified`] for the usual case that there is no `on_push` to call.
+    fn emit_without_hooks(&self, events: Vec<DocDiff>, hooks: HookCalls) {
+        let thread = crate::sync::thread_mark();
+        let mut pending = VecDeque::from(events);
+        let first = {
+            let mut emitting = self.inner.emitting.lock();
+            match emitting.iter_mut().find(|e| e.thread == thread) {
+                Some(emission) => {
+                    // In a callback: it finishes first.
+                    match &mut emission.from_hooks {
+                        Some(from_hooks) => {
+                            from_hooks.push_back((pending.into(), hooks));
+                            return;
+                        }
+                        None => emission.pending.append(&mut pending),
+                    }
+                    None
+                }
+                None => {
+                    let first = pending.pop_front();
+                    emitting.push(Emission {
+                        thread,
+                        from_hooks: None,
+                        pending,
+                    });
+                    first
+                }
+            }
+        };
+        let mut panic = DeferredPanic::default();
+        // It may hold the last reference to a hook.
+        panic.run(|| drop(hooks));
+        if let Some(event) = first {
+            self.deliver_public(event, &mut panic);
+            self.deliver_pending(&mut panic);
+        }
         panic.resume();
     }
 

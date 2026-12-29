@@ -62,6 +62,15 @@ impl<O: Order> Drop for Turn<O> {
     }
 }
 
+/// Turns mostly end in order.
+fn remove_turn<T>(open: &mut VecDeque<(u64, T)>, id: u64) {
+    if open.front().is_some_and(|(front, _)| *front == id) {
+        open.pop_front();
+    } else {
+        open.retain(|(open, _)| *open != id);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct UndoOrder {
     state: Mutex<UndoTurns>,
@@ -124,7 +133,7 @@ impl UndoOrder {
 impl Order for UndoOrder {
     fn end(&self, id: u64) {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         let has_waiting = state.waiting > 0;
         drop(state);
         if has_waiting {
@@ -288,7 +297,7 @@ impl PublicOrder {
 
     fn finish(&self, id: u64) -> MutexGuard<'_, PublicTurns> {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         state.is_delivering = false;
         state.vain_pauses = 0;
         if state.paused > 0 {
@@ -303,7 +312,7 @@ impl Order for PublicOrder {
     /// does, or else the next delivery.
     fn end(&self, id: u64) {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         if state.paused > 0 {
             self.changed.notify_one();
         }
