@@ -316,7 +316,7 @@ impl Drop for LoroDoc {
                 || self.inner.memory_budget.is_poisoned();
             if !any_poisoned {
                 let guard = ReleaseOnUnwind(&mut self.inner);
-                let (_, txn) = self.implicit_commit_then_stop();
+                let (_, txn) = self.commit_for_barrier();
                 let notifications = self.take_deferred_notifications();
                 drop(txn);
                 self.notify_deferred(notifications);

@@ -203,7 +203,7 @@ impl LoroDoc {
     where
         F: FnOnce() -> R,
     {
-        let (options, guard) = self.implicit_commit_then_stop();
+        let (options, guard) = self.commit_for_barrier();
         // `f` may call user code, e.g. subscribers of an import's events. If it
         // panics, release the txn lock first, so the panic does not poison it.
         // A panic inside Loro may have poisoned another lock, which makes the
@@ -448,8 +448,9 @@ impl LoroDoc {
     /// timestamp so they can carry into the renewed transaction. Transient
     /// labels like `origin` do not carry across an empty commit.
     ///
-    /// The last commit may not be announced yet: call [`Self::take_deferred_notifications`]
-    /// before releasing the lock and [`Self::notify_deferred`] after it.
+    /// It commits until nothing is pending, so it never returns if a subscriber answers
+    /// every event with an edit. The operations of this crate use
+    /// [`Self::commit_for_barrier`].
     #[inline]
     #[must_use]
     pub fn implicit_commit_then_stop(
@@ -458,9 +459,33 @@ impl LoroDoc {
         Option<CommitOptions>,
         LoroMutexGuard<'_, Option<Transaction>>,
     ) {
+        self.commit_then_stop(usize::MAX)
+    }
+
+    /// [`Self::implicit_commit_then_stop`] that stops after [`MAX_IMPLICIT_COMMITS`]. The last
+    /// commit may not be announced yet: call [`Self::take_deferred_notifications`] before
+    /// releasing the lock and [`Self::notify_deferred`] after it.
+    #[must_use]
+    pub(crate) fn commit_for_barrier(
+        &self,
+    ) -> (
+        Option<CommitOptions>,
+        LoroMutexGuard<'_, Option<Transaction>>,
+    ) {
+        self.commit_then_stop(MAX_IMPLICIT_COMMITS)
+    }
+
+    fn commit_then_stop(
+        &self,
+        max_rounds: usize,
+    ) -> (
+        Option<CommitOptions>,
+        LoroMutexGuard<'_, Option<Transaction>>,
+    ) {
         self.txn.let_waiters_first();
         // Implicit commit: preserve options on empty commit
-        let (a, b) = self.commit_internal(CommitOptions::new().immediate_renew(false), true);
+        let config = CommitOptions::new().immediate_renew(false);
+        let (a, b) = self.commit_internal(config, true, max_rounds);
         (a, b.unwrap())
     }
 
@@ -471,14 +496,18 @@ impl LoroDoc {
     #[inline]
     pub fn commit_then_renew(&self) -> Option<CommitOptions> {
         // Explicit commit: swallow options on empty commit
-        self.commit_internal(CommitOptions::new().immediate_renew(true), false)
-            .0
+        self.commit_internal(
+            CommitOptions::new().immediate_renew(true),
+            false,
+            usize::MAX,
+        )
+        .0
     }
 
     /// Implicitly commit what is pending now. What its subscribers write stays pending, unlike
     /// with [`Self::implicit_commit_then_stop`].
     pub(crate) fn commit_pending_once(&self) {
-        let _ = self.commit_internal(CommitOptions::new().immediate_renew(true), true);
+        let _ = self.commit_internal(CommitOptions::new().immediate_renew(true), true, usize::MAX);
     }
 
     /// This method is called before the commit.
@@ -515,17 +544,22 @@ impl LoroDoc {
     ///   empty transaction are swallowed and NOT carried over.
     ///
     /// Without `immediate_renew` it commits until nothing is pending. A subscriber that
-    /// answers every event with an edit always leaves more, so an implicit commit announces
-    /// the last of [`MAX_IMPLICIT_COMMITS`] only when its caller releases the lock
+    /// answers every event with an edit always leaves more, so the commit of round
+    /// `max_rounds` is announced only when the caller releases the lock
     /// (`DeferredNotifications::commits`).
     ///
     /// A pre-commit callback that panics does not stop the commit; its panic is
     /// raised after the txn lock is released, so the lock is not poisoned.
     #[instrument(skip_all)]
-    fn commit_internal(&self, config: CommitOptions, preserve_on_empty: bool) -> CommitResult<'_> {
+    fn commit_internal(
+        &self,
+        config: CommitOptions,
+        preserve_on_empty: bool,
+        max_rounds: usize,
+    ) -> CommitResult<'_> {
         let mut panic = DeferredPanic::default();
         let ans = self
-            .commit_internal_inner(config, preserve_on_empty, &mut panic, false)
+            .commit_internal_inner(config, preserve_on_empty, max_rounds, &mut panic, false)
             .expect("infallible commit does not enforce hard admission");
         if !panic.has_panic() {
             return ans;
@@ -543,6 +577,7 @@ impl LoroDoc {
         &self,
         config: CommitOptions,
         preserve_on_empty: bool,
+        max_rounds: usize,
         panic: &mut DeferredPanic,
         enforce_budget: bool,
     ) -> LoroResult<CommitResult<'_>> {
@@ -600,8 +635,7 @@ impl LoroDoc {
             }
 
             if emit_on_commit && self.has_post_commit_work(&post_commit.events, id_span) {
-                let is_implicit = preserve_on_empty && !config.immediate_renew;
-                if is_implicit && round >= MAX_IMPLICIT_COMMITS {
+                if !config.immediate_renew && round >= max_rounds {
                     self.defer_post_commit(post_commit, id_span);
                     return Ok((options, Some(txn_guard)));
                 }
@@ -636,7 +670,7 @@ impl LoroDoc {
     /// any provided commit options are swallowed and will NOT carry over.
     #[instrument(skip_all)]
     pub fn commit_with(&self, config: CommitOptions) -> CommitResult<'_> {
-        self.commit_internal(config, false)
+        self.commit_internal(config, false, usize::MAX)
     }
 
     /// Commits the current pending auto-commit transaction, enforcing any
@@ -659,7 +693,7 @@ impl LoroDoc {
         self.touch_access_tick();
         let mut panic = DeferredPanic::default();
         let result = self
-            .commit_internal_inner(options, false, &mut panic, true)
+            .commit_internal_inner(options, false, usize::MAX, &mut panic, true)
             .map(|_| ());
         // Mapping drops any transaction guard before resuming user panics.
         panic.resume();
@@ -1717,7 +1751,11 @@ impl LoroDoc {
         }
         panic.run(|| self.observer.emit_notified(notifications.events, hooks));
         for (id, _) in notifications.peer_ids {
-            panic.run(|| self.peer_id_change_subs.emit(&(), id));
+            // A callback above, or another thread, may have changed it again and announced
+            // that. The last notification must be the current peer id.
+            if id.peer == self.peer_id() {
+                panic.run(|| self.peer_id_change_subs.emit(&(), id));
+            }
         }
         panic.resume();
     }
@@ -4444,7 +4482,7 @@ impl LoroDoc {
         // and the exporters call that and cannot return this error.
         self.oplog.lock().check_history_parsable()?;
         let was_detached = self.is_detached();
-        let (options, guard) = self.implicit_commit_then_stop();
+        let (options, guard) = self.commit_for_barrier();
         let result = self._checkout_without_emitting(frontiers, true, true);
         if result.is_ok() {
             self.emit_events();
@@ -4675,75 +4713,66 @@ impl LoroDoc {
     pub fn check_state_diff_calc_consistency_slow(&self) {
         // #[cfg(any(test, debug_assertions, feature = "test_utils"))]
         {
+            // Not the one of loom, which has no const constructor.
             static IS_CHECKING: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
-            if IS_CHECKING.load(std::sync::atomic::Ordering::Acquire) {
+            struct Checking;
+            impl Drop for Checking {
+                fn drop(&mut self) {
+                    IS_CHECKING.store(false, Release);
+                }
+            }
+            if IS_CHECKING.swap(true, AcqRel) {
                 return;
             }
-
-            IS_CHECKING.store(true, std::sync::atomic::Ordering::Release);
+            let _checking = Checking;
             let peer_id = self.peer_id();
             let s = info_span!("CheckStateDiffCalcConsistencySlow", ?peer_id);
             let _g = s.enter();
-            let (options, guard) = self.implicit_commit_then_stop();
-            let notifications = self.take_deferred_notifications();
-            drop(guard);
-            self.notify_deferred(notifications);
-            self.oplog.lock().check_dag_correctness();
-            if self.is_shallow() {
-                // For shallow documents, we cannot replay from the beginning as the history is not complete.
-                //
-                // Instead, we:
-                // 1. Export the initial state from the GC snapshot.
-                // 2. Create a new document and import the initial snapshot.
-                // 3. Export updates from the shallow start version vector to the current version.
-                // 4. Import these updates into the new document.
-                // 5. Compare the states of the new document and the current document.
-
-                // Step 1: Build an in-process copy at the shallow root (without
-                // invoking formal external export, which stays single-head in Phase 1).
-                let shallow_root = self.shallow_since_frontiers();
-                let initial_snapshot = self
-                    .with_barrier(|| {
-                        crate::encoding::export_state_only_snapshot_at_shallow_root_for_check(
-                            self,
-                            &shallow_root,
-                        )
-                    })
-                    .unwrap();
-
-                // Step 2: Create a new document from the internal root snapshot.
-                let doc = self.fork_from_snapshot(initial_snapshot).unwrap();
-                self.checkout(&shallow_root).unwrap();
-                assert_eq!(self.get_deep_value(), doc.get_deep_value());
-
-                // Step 3: Export updates since the shallow start version vector to the current version.
-                let updates = self.export(ExportMode::all_updates()).unwrap();
-
-                // Step 4: Import these updates into the new document.
-                doc.import(&updates).unwrap();
-                self.checkout_to_latest();
-
-                // Step 5: Checkout to the current state's frontiers and compare the states.
-                // doc.checkout(&self.state_frontiers()).unwrap();
-                assert_eq!(doc.get_deep_value(), self.get_deep_value());
-                let mut calculated_state = doc.app_state().lock();
-                let mut current_state = self.app_state().lock();
-                current_state.check_is_the_same(&mut calculated_state);
-            } else {
-                let f = self.state_frontiers();
-                let vv = self.oplog().lock().dag.frontiers_to_vv(&f).unwrap();
-                let bytes = self.export(ExportMode::updates_till(&vv)).unwrap();
-                let doc = Self::new();
-                doc.import(&bytes).unwrap();
-                let mut calculated_state = doc.app_state().lock();
-                let mut current_state = self.app_state().lock();
-                current_state.check_is_the_same(&mut calculated_state);
-            }
-
-            self.renew_txn_if_auto_commit(options);
-            IS_CHECKING.store(false, std::sync::atomic::Ordering::Release);
+            // All under the lock: an edit in between, of a subscriber or another thread, would
+            // be a difference.
+            self.with_barrier(|| self.check_committed_state());
         }
+    }
+
+    fn check_committed_state(&self) {
+        self.oplog.lock().check_dag_correctness();
+        let state_frontiers = self.state_frontiers();
+        let doc = if self.is_shallow() {
+            // For shallow documents, we cannot replay from the beginning as the history is not
+            // complete. Start from a copy of the state at the shallow root, made without the
+            // formal export, which stays single-head in Phase 1.
+            let shallow_root = self.shallow_since_frontiers();
+            let snapshot = crate::encoding::export_state_only_snapshot_at_shallow_root_for_check(
+                self,
+                &shallow_root,
+            )
+            .unwrap();
+            let doc = self.fork_from_snapshot(snapshot).unwrap();
+            let value_at_root = doc.get_deep_value();
+            crate::encoding::with_temporary_checkout(self, &shallow_root, || {
+                assert_eq!(self.get_deep_value(), value_at_root);
+            })
+            .unwrap();
+            doc
+        } else {
+            Self::new()
+        };
+        let updates = {
+            let oplog = self.oplog.lock();
+            let vv = oplog.dag.frontiers_to_vv(&state_frontiers).unwrap();
+            let ExportMode::UpdatesInRange { spans } = ExportMode::updates_till(&vv) else {
+                unreachable!()
+            };
+            export_fast_updates_in_range(&oplog, &spans)
+        };
+        doc.import(&updates).unwrap();
+        if self.is_shallow() {
+            assert_eq!(doc.get_deep_value(), self.get_deep_value());
+        }
+        let mut calculated_state = doc.app_state().lock();
+        let mut current_state = self.app_state().lock();
+        current_state.check_is_the_same(&mut calculated_state);
     }
 
     pub fn query_pos(&self, pos: &Cursor) -> Result<PosQueryResult, CannotFindRelativePosition> {
@@ -8621,7 +8650,7 @@ impl DeferredNotifications {
 /// waiting for them to be done.
 const MAX_IMPLICIT_COMMITS: usize = 16;
 
-/// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):
+/// RAII guard for an implicit-commit barrier (`commit_for_barrier`):
 /// keeps the `txn` lock held across the critical section and renews the
 /// auto-commit transaction via `_renew_txn_if_auto_commit_with_guard` on drop,
 /// then delivers what was deferred
@@ -8634,7 +8663,7 @@ struct TxnBarrierGuard<'a> {
 
 impl<'a> TxnBarrierGuard<'a> {
     fn enter(doc: &'a LoroDoc) -> Self {
-        let (options, txn) = doc.implicit_commit_then_stop();
+        let (options, txn) = doc.commit_for_barrier();
         Self {
             doc,
             options,

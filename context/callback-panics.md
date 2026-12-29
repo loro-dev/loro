@@ -78,12 +78,12 @@ Every call on the manager that reads or changes its history (`undo`, `can_undo`,
 ran while another thread's commit was applied but not recorded failed with `OutOfBound` or
 `UndoInvalidIdSpan`.
 
-An implicit commit (`implicit_commit_then_stop`, before an export, import, checkout, ..) must
+An implicit commit (`commit_for_barrier`, before an export, import, checkout, ..) must
 end with nothing pending, but a subscriber that writes something new for every event always
 leaves another edit. So the last of `MAX_IMPLICIT_COMMITS` rounds keeps the transaction lock:
 the undo managers get that commit at once, and `DeferredNotifications::commits` holds its
 event and local update until the operation has released the lock. Whoever calls
-`implicit_commit_then_stop` must therefore deliver the deferred notifications. The answer to
+`commit_for_barrier` must therefore deliver the deferred notifications. The answer to
 that last event stays pending, so it is not part of the export. A subscriber that also
 *commits* its answer to every event still never ends: that is a loop of the application.
 
@@ -115,7 +115,13 @@ What follows for users:
   another thread.
 - The metadata of the item that `on_push` was called for is empty until it returns.
 - `set_peer_id` with pending edits commits them first. What a subscriber of that commit
-  writes still gets the old peer id.
+  writes still gets the old peer id, except after the last of 16 rounds (below).
+- After 16 rounds of replies, the last event is delivered when the operation is done. Its
+  subscriber sees the document as the operation left it: `set_peer_id` has changed the peer
+  id already, and `checkout` may have detached the document, so that an edit fails with
+  `AutoCommitNotStarted`.
+- A peer id that has been changed again before its notification is not announced. The last
+  notification is always the current peer id.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
 there returns an error or panics; it used to hang in release builds. `undo`, `redo`,
@@ -126,7 +132,7 @@ there returns an error or panics; it used to hang in release builds. `undo`, `re
 The mutex is not fair. A thread that called `diff()` in a loop took the transaction lock back
 before a waiting thread woke up, and an edit waited for up to seconds. So a thread that finds
 the lock taken waits for it in the `turnstile` (`lock.rs`), and a barrier
-(`implicit_commit_then_stop`) passes through the turnstile before it locks. A thread in it
+(`commit_for_barrier`) passes through the turnstile before it locks. A thread in it
 waits for nothing but the lock, so it adds no new way to deadlock. The turnstile is
 not fair either: while several threads edit without any pause, `export`, `import` and `diff`
 can wait for tens to hundreds of milliseconds, and those edits get up to about half the
