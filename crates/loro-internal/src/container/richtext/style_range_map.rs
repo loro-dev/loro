@@ -56,6 +56,38 @@ impl From<&StyleOp> for StylePriority {
     }
 }
 
+/// Superset of the active styles of one key that cover an element beneath its
+/// winner. Entries may be removed already or cover only a part of the element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Beneath {
+    Few(Vec<StylePriority>),
+    Many,
+}
+
+impl Beneath {
+    const MAX: usize = 8;
+
+    fn add(&mut self, prio: StylePriority) {
+        if let Self::Few(few) = self {
+            if few.contains(&prio) {
+                return;
+            }
+            if few.len() == Self::MAX {
+                *self = Self::Many;
+            } else {
+                few.push(prio);
+            }
+        }
+    }
+
+    fn absorb(&mut self, other: &Self) {
+        match other {
+            Self::Few(few) => few.iter().for_each(|prio| self.add(*prio)),
+            Self::Many => *self = Self::Many,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DetachedGroupId(usize);
 
@@ -182,6 +214,7 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
         if let Some(last) = elems.last_mut() {
             if last.styles == *styles {
                 last.len += len;
+                last.styles.absorb_beneath(styles);
                 return;
             }
         }
@@ -214,9 +247,7 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                     }
                     match cur_styles.get_mut(&key) {
                         Some(existing) => {
-                            if style.as_ref() > existing.winner.as_ref() {
-                                *existing = StyleValue::new(style.clone());
-                            }
+                            existing.cover(style);
                         }
                         None => {
                             cur_styles.insert(key, StyleValue::new(style.clone()));
@@ -253,7 +284,11 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                         set.remove(pos);
                     }
                     if let Some((_, new_winner)) = set.last() {
-                        cur_styles.insert(key, StyleValue::new(new_winner.clone()));
+                        let mut value = StyleValue::new(new_winner.clone());
+                        for (prio, _) in set.iter().rev().skip(1).take(Beneath::MAX + 1) {
+                            value.beneath.add(*prio);
+                        }
+                        cur_styles.insert(key, value);
                     } else {
                         cur_styles.remove(&key);
                         active_sets.remove(&key);
@@ -275,9 +310,10 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
 /// Maps entity ranges to the winning [`StyleOp`] per [`StyleKey`].
 ///
 /// The tree is initialized with `usize::MAX / 4` length and stores only the
-/// single winning [`StyleOp`] per key in each leaf (Level A), merging adjacent
-/// leaves with identical winning maps so repeated marks stay O(log M) time and
-/// O(M) memory, while `active_by_key` (Level B) tracks all closed styles.
+/// single winning [`StyleOp`] per key in each leaf, with a bounded list of those
+/// beneath it (Level A), merging adjacent leaves with identical winning maps so
+/// repeated marks stay O(log M) time and O(M) memory, while `active_by_key`
+/// (Level B) tracks all closed styles.
 #[derive(Debug, Clone)]
 pub(super) struct StyleRangeMap {
     tree: BTree<RangeNumMapTrait>,
@@ -296,6 +332,14 @@ pub(crate) struct Styles {
 }
 
 impl Styles {
+    fn absorb_beneath(&mut self, other: &Self) {
+        for (key, value) in self.styles.iter_mut() {
+            if let Some(other) = other.styles.get(key) {
+                value.beneath.absorb(&other.beneath);
+            }
+        }
+    }
+
     pub(crate) fn has_key_value(&self, key: &str, value: &loro_common::LoroValue) -> bool {
         match self.get(&StyleKey::Key(key.into())) {
             Some(v) => &v.winner.value == value,
@@ -329,6 +373,8 @@ pub(crate) struct Elem {
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct StyleValue {
     winner: Arc<StyleOp>,
+    /// Not part of `==`.
+    beneath: Beneath,
 }
 
 impl PartialEq for StyleValue {
@@ -341,7 +387,56 @@ impl PartialEq for StyleValue {
 impl StyleValue {
     #[inline]
     pub fn new(winner: Arc<StyleOp>) -> Self {
-        Self { winner }
+        Self {
+            winner,
+            beneath: Beneath::Few(Vec::new()),
+        }
+    }
+
+    fn cover(&mut self, style: &Arc<StyleOp>) {
+        let lower = if style.as_ref() > self.winner.as_ref() {
+            std::mem::replace(&mut self.winner, style.clone())
+        } else {
+            style.clone()
+        };
+        self.beneath.add(StylePriority::from(lower.as_ref()));
+    }
+
+    fn may_cover(&self, prio: StylePriority) -> bool {
+        StylePriority::from(self.winner.as_ref()) == prio
+            || match &self.beneath {
+                Beneath::Few(few) => few.contains(&prio),
+                Beneath::Many => true,
+            }
+    }
+
+    fn shared(&self, other: &Self) -> Beneath {
+        let (few, from, with) = match (&self.beneath, &other.beneath) {
+            (Beneath::Few(few), _) => (few, self, other),
+            (_, Beneath::Few(few)) => (few, other, self),
+            _ => return Beneath::Many,
+        };
+        let mut shared = Beneath::Few(Vec::new());
+        std::iter::once(StylePriority::from(from.winner.as_ref()))
+            .chain(few.iter().copied())
+            .filter(|prio| with.may_cover(*prio))
+            .for_each(|prio| shared.add(prio));
+        shared
+    }
+
+    /// Styles that may cover this element, latest first, or `None` for `Many`.
+    fn candidates<'a>(
+        &self,
+        active: &'a OrderedMap<StylePriority, ActiveStyle>,
+    ) -> Option<Vec<&'a ActiveStyle>> {
+        let Beneath::Few(few) = &self.beneath else {
+            return None;
+        };
+        let mut prios = few.clone();
+        prios.push(StylePriority::from(self.winner.as_ref()));
+        loro_common::compact_sort::sort_unstable_by(&mut prios, |a, b| b.cmp(a));
+        prios.dedup();
+        Some(prios.iter().filter_map(|prio| active.get(prio)).collect())
     }
 
     #[inline]
@@ -354,6 +449,20 @@ impl Default for StyleRangeMap {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn in_order(
+    mut patches: Vec<(Range<usize>, Option<Arc<StyleOp>>)>,
+) -> Vec<(Range<usize>, Option<Arc<StyleOp>>)> {
+    loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
+    patches.dedup_by(|next, prev| {
+        let joined = prev.0.end == next.0.start && prev.1 == next.1;
+        if joined {
+            prev.0.end = next.0.end;
+        }
+        joined
+    });
+    patches
 }
 
 type YieldStyle<'a> = Option<&'a mut dyn FnMut(&Styles, usize)>;
@@ -480,6 +589,21 @@ impl StyleRangeMap {
             actual_runs, expected_runs,
             "StyleRangeMap winning ranges mismatch"
         );
+
+        #[cfg(test)]
+        for (range, styles) in self.iter() {
+            for (key, value) in styles.iter() {
+                for (prio, active) in &self.active_by_key[key] {
+                    let span = self.active_span(active, tree);
+                    assert!(
+                        value.may_cover(*prio)
+                            || span.end <= range.start
+                            || range.end <= span.start,
+                        "{prio:?} covers {range:?} and is not kept beneath {value:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -559,13 +683,17 @@ impl StyleRangeMap {
         }
 
         let range = range.unwrap();
+        let active = self.active_by_key.get(&key);
         self.tree
             .update_and_merge(range.start.cursor..range.end.cursor, &mut |x| {
                 match x.styles.get_mut(&key) {
                     Some(existing) => {
-                        if style.as_ref() > existing.winner.as_ref() {
-                            existing.winner = style.clone();
+                        if let (Beneath::Few(few), Some(active)) = (&mut existing.beneath, active) {
+                            if few.len() == Beneath::MAX {
+                                few.retain(|prio| active.contains_key(prio));
+                            }
                         }
+                        existing.cover(&style);
                     }
                     None => {
                         x.styles.insert(key.clone(), StyleValue::new(style.clone()));
@@ -642,21 +770,29 @@ impl StyleRangeMap {
         &self,
         key: &StyleKey,
         upper_exclusive: StylePriority,
+        shared: &Beneath,
         pos: usize,
         tree: &impl EntityTree,
     ) -> Option<Arc<StyleOp>> {
         let map = self.active_by_key.get(key)?;
-        for (_, active) in map.range(..upper_exclusive).rev() {
-            let start = self.active_start_pos(active, tree);
-            if start >= pos {
-                continue;
-            }
-            let end = tree.entity_index_of_leaf(active.end_leaf);
-            if end >= pos {
-                return Some(active.op.clone());
-            }
-        }
-        None
+        let covers = |active: &&ActiveStyle| {
+            self.active_start_pos(active, tree) < pos
+                && tree.entity_index_of_leaf(active.end_leaf) >= pos
+        };
+        let found = match shared {
+            Beneath::Few(few) => few
+                .iter()
+                .filter(|prio| **prio < upper_exclusive)
+                .filter_map(|prio| map.get(prio))
+                .filter(covers)
+                .max_by_key(|active| StylePriority::from(active.op.as_ref())),
+            Beneath::Many => map
+                .range(..upper_exclusive)
+                .rev()
+                .map(|(_, a)| a)
+                .find(covers),
+        };
+        found.map(|active| active.op.clone())
     }
 
     fn compute_insert_styles(
@@ -681,13 +817,16 @@ impl StyleRangeMap {
             let Some(val_b) = larger.get(key) else {
                 continue;
             };
+            let shared = val_a.shared(val_b);
             let (w_l, w_r) = if swapped {
                 (&val_b.winner, &val_a.winner)
             } else {
                 (&val_a.winner, &val_b.winner)
             };
             if Arc::ptr_eq(w_l, w_r) || w_l.as_ref() == w_r.as_ref() {
-                out.insert(key.clone(), StyleValue::new(w_l.clone()));
+                let mut value = StyleValue::new(w_l.clone());
+                value.beneath = shared;
+                out.insert(key.clone(), value);
                 continue;
             }
             let (smaller, covers) = if w_l.as_ref() > w_r.as_ref() {
@@ -722,12 +861,15 @@ impl StyleRangeMap {
                 self.find_highest_covering_below(
                     key,
                     StylePriority::from(smaller.as_ref()),
+                    &shared,
                     pos,
                     tree,
                 )
             };
             if let Some(style_op) = winner {
-                out.insert(key.clone(), StyleValue::new(style_op));
+                let mut value = StyleValue::new(style_op);
+                value.beneath = shared;
+                out.insert(key.clone(), value);
             }
         }
         Styles { styles: out }
@@ -960,6 +1102,7 @@ impl StyleRangeMap {
 
         // Collect sub-ranges inside `range` whose current winner was removed.
         let mut uncovered: Vec<Range<usize>> = Vec::new();
+        let mut patches: Vec<(Range<usize>, Option<Arc<StyleOp>>)> = Vec::new();
         let mut cur_pos = range.start;
         for slice in self.iter_range(range.clone()) {
             let seg_len = slice.end.unwrap_or(slice.elem.len) - slice.start.unwrap_or(0);
@@ -967,11 +1110,17 @@ impl StyleRangeMap {
                 continue;
             }
             let seg_end = cur_pos + seg_len;
-            let winner_removed =
-                slice.elem.styles.get(key).is_some_and(|v| {
-                    removed_prios.contains(&StylePriority::from(v.winner.as_ref()))
-                });
-            if winner_removed {
+            let removed = slice
+                .elem
+                .styles
+                .get(key)
+                .filter(|v| removed_prios.contains(&StylePriority::from(v.winner.as_ref())));
+            if let Some(candidates) = removed.and_then(|v| v.candidates(&self.active_by_key[key])) {
+                let segment = cur_pos..seg_end;
+                let mut gaps = vec![segment];
+                self.fill_gaps_from_iter(&mut gaps, &mut patches, candidates.into_iter(), tree);
+                patches.extend(gaps.into_iter().map(|gap| (gap, None)));
+            } else if removed.is_some() {
                 match uncovered.last_mut() {
                     Some(last) if last.end == cur_pos => last.end = seg_end,
                     _ => uncovered.push(cur_pos..seg_end),
@@ -980,12 +1129,12 @@ impl StyleRangeMap {
             cur_pos = seg_end;
         }
 
-        if uncovered.is_empty() {
+        if uncovered.is_empty() && patches.is_empty() {
             return;
         }
 
-        let gap_lo = uncovered.first().unwrap().start;
-        let gap_hi = uncovered.last().unwrap().end;
+        let gap_lo = uncovered.first().map_or(0, |gap| gap.start);
+        let gap_hi = uncovered.last().map_or(0, |gap| gap.end);
         let left_has_key = gap_lo > 0
             && self
                 .tree
@@ -998,8 +1147,11 @@ impl StyleRangeMap {
                         .contains_key(key)
                 });
 
-        let mut patches: Vec<(Range<usize>, Option<Arc<StyleOp>>)> = Vec::new();
-        if let Some(surviving) = self.active_by_key.get(key) {
+        if let Some(surviving) = self
+            .active_by_key
+            .get(key)
+            .filter(|_| !uncovered.is_empty())
+        {
             if !left_has_key && self.detached.is_empty() && (gap_hi - gap_lo) < surviving.len() {
                 let mut candidates = Vec::new();
                 tree.visit_start_anchors_in_range(gap_lo..gap_hi, key, &mut |op| {
@@ -1024,15 +1176,15 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
-
-        for (patch_range, new_winner) in patches {
+        for (patch_range, new_winner) in in_order(patches) {
             let r = self.tree.range::<LengthFinder>(patch_range).unwrap();
             self.tree
                 .update_and_merge(r.start.cursor..r.end.cursor, &mut |elem| {
                     match &new_winner {
                         Some(w) => {
-                            elem.styles.insert(key.clone(), StyleValue::new(w.clone()));
+                            if let Some(value) = elem.styles.get_mut(key) {
+                                value.winner = w.clone();
+                            }
                         }
                         None => {
                             elem.styles.remove(key);
@@ -1187,9 +1339,40 @@ impl StyleRangeMap {
         if range.is_empty() {
             return Vec::new();
         }
-        let mut uncovered = vec![range];
+        let mut uncovered: Vec<Range<usize>> = Vec::new();
         let mut patches = Vec::new();
-        if let Some(map) = self.active_by_key.get(key) {
+        let Some(map) = self.active_by_key.get(key) else {
+            return vec![(range, None)];
+        };
+        let mut cur_pos = range.start;
+        for slice in self.iter_range(range) {
+            let seg_len = slice.end.unwrap_or(slice.elem.len) - slice.start.unwrap_or(0);
+            if seg_len == 0 {
+                continue;
+            }
+            let segment = cur_pos..cur_pos + seg_len;
+            cur_pos = segment.end;
+            let candidates = match slice.elem.styles.get(key) {
+                Some(value) => value.candidates(map),
+                None => Some(Vec::new()),
+            };
+            if let Some(candidates) = candidates {
+                let mut gaps = vec![segment];
+                self.fill_gaps_from_iter(
+                    &mut gaps,
+                    &mut patches,
+                    candidates.into_iter().filter(|a| !exclude(&a.op)),
+                    tree,
+                );
+                patches.extend(gaps.into_iter().map(|gap| (gap, None)));
+            } else {
+                match uncovered.last_mut() {
+                    Some(last) if last.end == segment.start => last.end = segment.end,
+                    _ => uncovered.push(segment),
+                }
+            }
+        }
+        if !uncovered.is_empty() {
             self.fill_gaps_from_iter(
                 &mut uncovered,
                 &mut patches,
@@ -1200,8 +1383,7 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
-        patches
+        in_order(patches)
     }
 
     /// Entity ranges `[start, end + 1)` of all active styles matching `pred`.
@@ -1304,11 +1486,13 @@ impl Mergeable for Elem {
     }
 
     fn merge_right(&mut self, rhs: &Self) {
-        self.len += rhs.len
+        self.len += rhs.len;
+        self.styles.absorb_beneath(&rhs.styles);
     }
 
     fn merge_left(&mut self, left: &Self) {
         self.len += left.len;
+        self.styles.absorb_beneath(&left.styles);
     }
 }
 
@@ -1329,6 +1513,7 @@ impl TryInsert for Elem {
     {
         if self.styles == elem.styles {
             self.len += elem.len;
+            self.styles.absorb_beneath(&elem.styles);
             Ok(())
         } else {
             Err(elem)
@@ -1358,6 +1543,7 @@ mod test {
     use crate::{
         change::Lamport,
         container::richtext::{RichtextState, TextStyleInfoFlag},
+        cursor::PosType,
     };
 
     use super::*;
@@ -1403,6 +1589,31 @@ mod test {
         state.check_consistency_between_content_and_style_ranges();
         state.drain_by_entity_index(6, 2, None);
         state.check_consistency_between_content_and_style_ranges();
+    }
+
+    #[test]
+    fn insert_between_deeply_nested_styles_finds_the_highest_shared_one() {
+        for depth in [2, Beneath::MAX, Beneath::MAX + 1, 3 * Beneath::MAX] {
+            let mut state = RichtextState::default();
+            state.insert_at_entity_index(0, BytesSlice::from_bytes(b"ab"), IdFull::new(1, 0, 0));
+            for n in 1..=depth as i32 {
+                let len = state.len_entity();
+                state.mark_with_entity_index(0..len, new_style(10 * n, "bold", n % 2 == 0));
+            }
+            // Two later styles, one on each side of the insertion.
+            let a = state.len_entity() / 2 - 1;
+            state.mark_with_entity_index(a..a + 1, new_style(1_000, "bold", true));
+            let b = a + 3;
+            state.mark_with_entity_index(b..b + 1, new_style(2_000, "bold", true));
+
+            state.insert_at_entity_index(b, BytesSlice::from_bytes(b"x"), IdFull::new(3, 0, 0));
+            state.check_consistency_between_content_and_style_ranges();
+            let (_, styles) =
+                state.get_entity_range_and_text_styles_at_range(1..2, PosType::Unicode);
+            let styles = styles.unwrap();
+            let winner = styles[&StyleKey::Key("bold".into())].winner();
+            assert_eq!(winner.lamport, 10 * depth as u32, "depth {depth}");
+        }
     }
 
     #[test]
