@@ -243,6 +243,75 @@ export class MovableListState {
     return this.isVisible(element) ? this.userIndexOf(element.pos) : undefined;
   }
 
+  /** Winning position writer of an element. */
+  positionWriterOf(element: MovableElement): LastWriter {
+    return positionWriter(element.pos);
+  }
+
+  /**
+   * For a losing move position op `posId`, find the nearest live elements
+   * immediately before and after it in the physical Fugue order (used by
+   * `LoserScan` / `resolveLosingMoves`).
+   */
+  liveNeighborsAtPosition(posId: CodecId):
+    | {
+        readonly left: MovableElementId | undefined;
+        readonly right: MovableElementId | undefined;
+      }
+    | undefined {
+    const pos = this.positions.findById(posId);
+    if (pos === undefined || pos.deleted) return undefined;
+    const phys = this.positions.physicalIndexOf(pos);
+    if (phys === undefined) return undefined;
+    let left: MovableElementId | undefined;
+    for (let i = phys - 1; i >= 0; i -= 1) {
+      const candidate = this.positions.atPhysical(i);
+      if (
+        candidate !== undefined &&
+        !candidate.deleted &&
+        candidate.element !== undefined &&
+        candidate.element.pos === candidate
+      ) {
+        left = { peer: candidate.element.peer, lamport: candidate.element.lamport };
+        break;
+      }
+    }
+    let right: MovableElementId | undefined;
+    const total = this.positions.allLength;
+    for (let i = phys + 1; i < total; i += 1) {
+      const candidate = this.positions.atPhysical(i);
+      if (
+        candidate !== undefined &&
+        !candidate.deleted &&
+        candidate.element !== undefined &&
+        candidate.element.pos === candidate
+      ) {
+        right = { peer: candidate.element.peer, lamport: candidate.element.lamport };
+        break;
+      }
+    }
+    return { left, right };
+  }
+
+  /** Visible neighbors of the visible item currently at `index` (excluding itself). */
+  visibleNeighborsAt(index: number): {
+    readonly left: MovableElementId | undefined;
+    readonly right: MovableElementId | undefined;
+  } {
+    const leftElem = index > 0 ? this.elementAt(index - 1) : undefined;
+    const rightElem = index + 1 < this.length ? this.elementAt(index + 1) : undefined;
+    return {
+      left:
+        leftElem !== undefined
+          ? { peer: leftElem.peer, lamport: leftElem.lamport }
+          : undefined,
+      right:
+        rightElem !== undefined
+          ? { peer: rightElem.peer, lamport: rightElem.lamport }
+          : undefined,
+    };
+  }
+
   /** Number of user-visible items before `position`, alive or not. */
   userIndexOf(position: MovablePosition): number {
     return this.positions.visibleMetricOffsetOf(position, "utf16") ?? 0;

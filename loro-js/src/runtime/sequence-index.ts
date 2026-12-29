@@ -313,6 +313,10 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     return this.#root?.visibleZeroWidth ?? 0;
   }
 
+  get totalZeroWidth(): number {
+    return this.#root?.allZeroWidth ?? 0;
+  }
+
   get spanCount(): number {
     let count = 0;
     visitInOrder(this.#root, () => {
@@ -698,6 +702,47 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     return undefined;
   }
 
+  /**
+   * Like `visibleIndexAtMetricOffset`, but rounds a mid-code-point offset down
+   * (or up when `roundUp` is true) to the enclosing element boundary.
+   */
+  visibleIndexAtMetricOffsetRounded(
+    offset: number,
+    metric: Metric,
+    roundUp: boolean,
+  ): number | undefined {
+    const total = visibleMetric(this.#root, metric);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > total) return undefined;
+    if (offset === total) return this.visibleLength;
+    let node = this.#root;
+    let remaining = offset;
+    let index = 0;
+    while (node !== undefined) {
+      pushNodeDeletion(node, this.#metrics);
+      const leftMetric = visibleMetric(node.left, metric);
+      if (remaining < leftMetric) {
+        node = node.left;
+        continue;
+      }
+      remaining -= leftMetric;
+      index += visibleCount(node.left);
+      const ownMetric = ownVisibleMetric(node, metric);
+      if (remaining <= ownMetric) {
+        const ownOffset = physicalOffsetAtMetricOffsetRounded(
+          node,
+          remaining,
+          metric,
+          roundUp,
+        );
+        return index + visibleElementsBefore(node, ownOffset);
+      }
+      remaining -= ownMetric;
+      index += ownVisibleCount(node);
+      node = node.right;
+    }
+    return undefined;
+  }
+
   /** Number of visible zero-width elements before a visible index. */
   zeroWidthBeforeVisibleIndex(index: number): number | undefined {
     if (!Number.isSafeInteger(index) || index < 0 || index > this.visibleLength) {
@@ -1024,6 +1069,10 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     this.#structureVersion += 1;
   }
 
+  materializeElement(element: T): void {
+    if (this.#hasLazyDeletions) materializeElementDeletion(element, this.#metrics);
+  }
+
   setDeleted(element: T, deleted: boolean): void {
     if (this.#hasLazyDeletions) materializeElementDeletion(element, this.#metrics);
     const node = elementNode(element);
@@ -1272,6 +1321,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     return [...selected]
       .map((location) => {
         const element = this.#elementAtDeletionLocation(location);
+        this.materializeElement(element);
         return { element, index: this.physicalIndexOf(element)! };
       })
       .sort((left, right) => left.index - right.index)
@@ -2513,6 +2563,30 @@ function physicalOffsetAtMetricOffset<T extends IndexedSequenceElement>(
     else low = middle + 1;
   }
   return prefix[low] === offset ? low : undefined;
+}
+
+function physicalOffsetAtMetricOffsetRounded<T extends IndexedSequenceElement>(
+  node: SequenceNode<T>,
+  offset: number,
+  metric: Metric,
+  roundUp: boolean,
+): number {
+  const prefix = metric === "utf16" ? node.visibleUtf16Prefix : node.visibleUtf8Prefix;
+  if (prefix === undefined) {
+    if (offset === 0) return 0;
+    const total = ownVisibleMetric(node, metric);
+    if (offset >= total) return 1;
+    return roundUp ? 1 : 0;
+  }
+  let low = 0;
+  let high = prefix.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (prefix[middle]! >= offset) high = middle;
+    else low = middle + 1;
+  }
+  if (prefix[low] === offset) return low;
+  return roundUp ? low : Math.max(0, low - 1);
 }
 
 function metricPrefixOffset<T extends IndexedSequenceElement>(

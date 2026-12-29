@@ -1,6 +1,6 @@
 # loro.js MovableList: Rust-Compatible Model
 
-Verified against code 2026-11-23 (importBatch event labels; model last checked 2026-10-17).
+Verified against code 2026-12-29 (full Rust-parity `UndoManager`, multi-peer MovableList undo profiles, tightened event origins).
 
 `loro-js/` must converge with the Rust implementation and read and write its
 encoding. This article states the Rust MovableList semantics that loro.js must
@@ -196,27 +196,24 @@ elements right to left, then place each insert after its predecessor, and turn
 a reinserted child container into a `move`, following the container remap
 chain.
 
-MovableList undo follows Rust's identity replay from #1209
-(`document.ts:#undoMovableLists`, `movable-list-undo.ts`). Each continuous
-causal span has before/after snapshots of element ids, position writers,
-value writers, and values (`MovableListState.undoSnapshotAt`). Spans are
-reversed newest first. A move/set writes a native move/set for the same
-surviving element; undoing an insertion deletes that identity wherever it
-moved. A remotely deleted move/set target stays deleted. Equal scalar values
-are never used to infer which identity moved.
+MovableList undo is integrated into the unified Rust-parity undo pipeline
+(`undo.ts`, `undo-diff.ts`, `undo-ownership.ts`, `movable-list-undo.ts`). Each
+inverse records element IDs, position writers, value writers, and values (with
+`ElementRemap` following lazy `original -> copy` aliases and rolling back on
+failure). Ownership Rule 1 preserves remotely overwritten values/positions, Rule 3
+(`wantLosingListOps` / `runLoserScan`) restores losing concurrent `Set`/`Move`
+ops — including concurrent remote `Set`s on deleted elements recreated by undo or
+redo — and `hasMissingMovableAnchor` falls back to checkout snapshots whenever a
+recorded immediate left/right neighbor is no longer live (matching Rust's
+`complete_anchors`). `liveNeighborsAtPosition` skips deleted positions so dead
+losing moves match Rust's `get_list_item_index`. Dead child MovableLists keep
+their `before`-state revival diff instead of being dropped or hydrated from a
+stale live blueprint.
 
-Removal undo creates a fresh element and records an id alias private to the
-UndoManager, so older history and redo can find it. Placement prefers the
-nearest surviving original left neighbour, then the nearest surviving
-original right neighbour, then the start. Elements still to be moved by the
-same inverse are excluded as right anchors. Recreated children receive their
-historical contents through the existing inverse diff and container remap.
-Other container types keep their existing undo path; public `applyDiff` and
-`revertTo` still use value deltas.
-
-`tests/movable-list-undo.test.ts` runs identity, anchor, deletion, and redo
-regressions on both engines. The differential move/set undo profile checks
-versions and writers as well as values; it has no known-divergence exemption.
+`tests/movable-list-undo.test.ts` runs identity, anchor, deletion, redo, and
+multi-peer Rule 3 regressions on both engines. The differential suite runs both
+single-peer and multi-peer (`singleRoot: true` to avoid root `FxHashMap` order
+ambiguity) undo profiles with no known-divergence exemption.
 
 ## Validation and import atomicity
 
@@ -284,9 +281,10 @@ pnpm vitest run tests/differential/movable-list.test.ts   # CI-sized seeds
 LORO_JS_DIFF_SEEDS=500 LORO_JS_DIFF_STEPS=200 pnpm vitest run tests/differential/movable-list.test.ts
 ```
 
-The suite folds away a few differences that are unrelated to the data model.
-Each is named in `harness.ts` (`canonicalBatch`) and in the test file's profile
-notes, so a fix can remove its normalization.
+The suite no longer folds away checkout or redo event origins: `harness.ts`
+(`canonicalBatch`) compares `origin` verbatim (`"checkout"` on checkout and
+`"undo"` on both undo and redo). Remaining normalizations are named in
+`harness.ts`, `fuzz.ts`, and `movable-list.test.ts`.
 
 Files: `engine.ts` (the shared API surface), `harness.ts` (twin peers,
 canonical events, comparisons), `fuzz.ts` (action generation, transport,
@@ -296,37 +294,31 @@ saves its trace to the temp directory; replay it with
 
 ## Remaining known divergences
 
-Found by the differential suite on 2026-09-28. The profiles avoid or normalize
-them; each normalization is commented in `harness.ts` or `fuzz.ts`.
+Updated 2026-12-29 after full Rust-parity `UndoManager`, event origin parity,
+and tightened differential suites (`harness.ts` no longer normalizes origins).
 
-loro.js, not specific to MovableList:
+Resolved since 2026-09-28:
 
-- Undo: loro.js replays inverse ops for List, Text, Map and Tree, while Rust
-  applies stored inverse diffs transformed by later remote changes. Results
-  differ when an undo targets items that an earlier undo recreated, or when
-  remote changes interleave. A redo also restores deleted List items in
-  deletion order instead of document order, `UndoManager.undo()` picks its
-  item before committing the pending transaction, and Rust commits redo with
-  origin `"undo"`. The profiles run undo on one peer, never chained, after an
-  explicit commit.
-- `checkout(frontiers)` at the latest frontiers left loro.js detached; Rust
-  stays attached. Fixed by loro-dev/loro#1143; the profiles still skip such
-  checkouts.
-- loro.js emits events and `diff()` entries for child containers whose parent
-  element is already deleted; Rust does not. Only reachable targets are compared.
-- Cursors: loro.js List/Text add one to a side-1 cursor's offset and anchor an
-  end cursor to the last item; Rust does neither, and resolves a MovableList
-  cursor whose item was moved away to `undefined`. Not compared.
+- Undo/redo now uses Rust's ownership/rebase/Rule 3/dead-step-skipping pipeline
+  across all containers (including multi-peer MovableList undo profiles with
+  `singleRoot: true`, `origin: "undo"` on both undo and redo, and committing
+  pending transactions before picking the step).
+- Checkout events emit `origin: "checkout"`, matching Rust.
+- `checkout(frontiers)` at the latest frontiers stays attached.
+- List/Text/MovableList cursor semantics match Rust.
+
+Remaining differences in `loro.js` / harness:
+
+- Multi-peer root ordering: `move/set undo (multi-peer)` and
+  `move/set with children undo (multi-peer)` set `singleRoot: true` to avoid
+  cross-engine divergence from Rust's `FxHashMap` iteration order across
+  independent roots.
+- `loro.js` can emit events and `diff()` entries for child containers whose
+  parent element is already deleted; only reachable targets are compared.
 - `diff()` of a child container created in the range omits a map whose keys
   were all set and deleted again in that range; Rust lists those keys as
-  deleted. It happens under List, Map and MovableList parents alike (also on
-  `main`). The suite skips such map entries when it compares `diff()`.
-- Event labels: checkout events carry origin `"checkout"` only in Rust.
-  Multi-blob `importBatch` matches on both engines (`by: "import"`,
-  `origin: "checkout"`); loro.js sets that origin only in its batch event
-  emitter, leaving single imports unchanged. The harness does not normalize
-  batch labels. Rust's
-  `oplogVersion()` also counts the pending transaction.
+  deleted. The suite skips such map entries when it compares `diff()`.
+- Rust's `oplogVersion()` also counts the pending transaction.
 
 Differences in form, not in effect:
 

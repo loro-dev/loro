@@ -15,6 +15,7 @@ const HASH_MULTIPLIER = 0x9e37_79b1;
 export interface DecodeLz4Options {
   readonly checkChecksum?: boolean;
   readonly requireCanonicalProfile?: boolean;
+  readonly maxDecodedLength?: number;
 }
 
 export function decodeLz4Frame(
@@ -58,6 +59,7 @@ export function decodeLz4Frame(
     decodeAssert(flags === 0x60, "noncanonical LZ4 frame flags", descriptorStart);
   }
 
+  const maxDecodedLength = options.maxDecodedLength;
   const output = new Lz4Output();
   for (;;) {
     const infoOffset = reader.position;
@@ -81,20 +83,38 @@ export function decodeLz4Frame(
     }
     const blockOutputStart = output.length;
     if (raw) {
+      if (maxDecodedLength !== undefined) {
+        decodeAssert(
+          blockOutputStart + block.length <= maxDecodedLength,
+          "LZ4 decoded output exceeds limit",
+          infoOffset,
+        );
+      }
       output.ensureCapacity(block.length);
       output.writeBytes(block);
     } else {
-      output.ensureCapacity(maxBlockSize);
+      const blockLimit =
+        maxDecodedLength === undefined
+          ? blockOutputStart + maxBlockSize
+          : Math.min(blockOutputStart + maxBlockSize, maxDecodedLength);
+      output.ensureCapacity(Math.max(0, blockLimit - blockOutputStart));
       const prefixStart = independentBlocks
         ? blockOutputStart
         : Math.max(0, blockOutputStart - WINDOW_SIZE);
-      decodeLz4BlockInto(block, output, prefixStart, blockOutputStart + maxBlockSize);
+      decodeLz4BlockInto(block, output, prefixStart, blockLimit);
     }
     decodeAssert(
       output.length - blockOutputStart <= maxBlockSize,
       "LZ4 data block output exceeds BD maximum",
       infoOffset,
     );
+    if (maxDecodedLength !== undefined) {
+      decodeAssert(
+        output.length <= maxDecodedLength,
+        "LZ4 decoded output exceeds limit",
+        infoOffset,
+      );
+    }
   }
 
   const result = output.finish();

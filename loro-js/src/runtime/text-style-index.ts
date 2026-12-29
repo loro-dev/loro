@@ -113,23 +113,35 @@ export class TextStyleIndex<Meta extends IndexedTextStyleMeta> {
     return found;
   }
 
+  /** Visits each style segment overlapping `runs` that has any history for `key`. */
+  visitRunKeyHistories(
+    runs: readonly SequenceIdRun[],
+    key: string,
+    visit: (peer: bigint, start: number, end: number, history: readonly Meta[]) => void,
+  ): void {
+    this.#scanRunSegments(runs, (peer, start, end, segment) => {
+      const history = segment.histories.get(key);
+      if (history !== undefined && history.length > 0) {
+        visit(peer, start, end, history);
+      }
+    });
+  }
+
   /**
-   * Sub-runs where `meta` now resolves `key` and changed the resolved value:
-   * the elements whose attribute an applied style changes.
+   * Sub-runs where `meta` now resolves `key`, covering the op's full winning span
+   * (matching Rust's `StyleRangeMap::annotate`, even when the prior winner had an
+   * equal value).
    */
   winningRuns(
     runs: readonly SequenceIdRun[],
     key: string,
     meta: Meta,
     version: ReadonlyMap<bigint, number> | undefined,
-    valuesEqual: (left: Meta["value"] | null, right: Meta["value"] | null) => boolean,
   ): SequenceIdRun[] {
     const output: { start: SequenceId; length: number }[] = [];
     this.#scanRunSegments(runs, (peer, start, end, segment) => {
       const history = segment.histories.get(key);
       if (latestIncluded(history, version) !== meta) return;
-      const previous = latestIncluded(history, version, meta);
-      if (valuesEqual(previous?.value ?? null, meta.value)) return;
       appendIdRun(output, peer, start, end - start);
     });
     return output;
@@ -363,18 +375,16 @@ function normalizePositiveRuns(runs: readonly SequenceIdRun[]): SequenceIdRun[] 
 }
 
 /**
- * The winning style of a history at a version, optionally ignoring one style.
+ * The winning style of a history at a version.
  * A style applies once its end anchor (the op after `startId`) is included.
  */
 function latestIncluded<Meta extends IndexedTextStyleMeta>(
   history: readonly Meta[] | undefined,
   version: ReadonlyMap<bigint, number> | undefined,
-  excluded?: Meta,
 ): Meta | undefined {
   if (history === undefined) return undefined;
   for (let index = history.length - 1; index >= 0; index -= 1) {
     const meta = history[index]!;
-    if (meta === excluded) continue;
     if (
       version === undefined ||
       meta.startId.counter + 1 < (version.get(meta.startId.peer) ?? 0)

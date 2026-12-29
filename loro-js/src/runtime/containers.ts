@@ -6,27 +6,44 @@ import {
 } from "../codec/container-id";
 import { PostcardReader, PostcardWriter } from "../codec/postcard";
 import type { ContainerId as CodecContainerId, Id as CodecId } from "../codec/types";
-import { formatContainerId, formatTreeId, parseContainerId } from "./ids";
+import {
+  formatContainerId,
+  formatTreeId,
+  parseContainerId,
+  parsePeerId,
+  parseTreeId,
+} from "./ids";
 import {
   compareBytes,
   compareIds,
   compareWriters,
   deepValuesEqual,
-  diffUnicodeScalars,
   sameOptionalId,
 } from "./internal";
 import type { LoroDoc } from "./document";
-import { fractionalIndexBetween, fractionalIndexesBetween } from "./fractional-index";
+import {
+  createPeerJitterRng,
+  fractionalIndexBetween,
+  fractionalIndexesBetween,
+} from "./fractional-index";
+import { updateTextByLineMyers, updateTextMyers } from "./text-diff";
 import { MovableListState, type MovableElement } from "./movable-list";
 import { OrderedIndex } from "./ordered-index";
 import { SequenceIndex, SequenceSpan } from "./sequence-index";
 import type { SequenceIdRun } from "./sequence-index";
 import { TextStyleIndex } from "./text-style-index";
+import { containerToTree, containerToTreeSlice } from "./container-tree";
 import type {
   ContainerID,
+  ContainerNode,
+  ContainerTreeOptions,
+  ContainerTreeSlice,
+  ContainerTreeText,
   ContainerType,
   Delta,
+  ElemId,
   LoroEventBatch,
+  PeerID,
   Side,
   Subscription,
   TextPosType,
@@ -36,6 +53,7 @@ import type {
   TreeNodeShallowValue,
   TreeNodeValue,
   Value,
+  ValueWithContainerID,
 } from "./types";
 
 export type RuntimeValue =
@@ -137,7 +155,10 @@ export abstract class LoroContainer {
   }
 
   subscribe(listener: (event: LoroEventBatch) => void): Subscription {
-    return this._doc?._subscribeContainer(this, listener) ?? (() => {});
+    if (this._doc === undefined) {
+      throw new Error("Document is not attached");
+    }
+    return this._doc._subscribeContainer(this, listener);
   }
 
   getShallowValue(): unknown {
@@ -248,6 +269,7 @@ export class LoroMap<
   }
 
   setContainer<C extends Container>(key: string, child: C): C {
+    assertNoUnknownContainer(child);
     this._ensureHydrated();
     if (this._doc === undefined) {
       this._applyValue(key, child, { peer: 0n, lamport: 0 });
@@ -292,6 +314,7 @@ export class LoroMap<
   }
 
   getLastEditor(key: string): string | undefined {
+    if (this._doc === undefined) return undefined;
     this._ensureHydrated();
     return this._entries.get(key)?.writer.peer.toString();
   }
@@ -309,6 +332,19 @@ export class LoroMap<
         runtimeValueToShallow(this._entries.get(key)!.value!),
       ]),
     );
+  }
+
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
+  }
+
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "Map" }> {
+    return containerToTree(this, args[0]) as Extract<
+      ContainerNode<ContainerTreeText<A[0]>>,
+      { type: "Map" }
+    >;
   }
 
   _applyValue(
@@ -451,10 +487,11 @@ export class LoroList<T = unknown> extends LoroContainer {
     if (this.length === 0) return undefined;
     const value = this.get(this.length - 1);
     this.delete(this.length - 1, 1);
-    return value;
+    return (isContainer(value) ? value.id : value) as T | undefined;
   }
 
   insertContainer<C extends Container>(pos: number, child: C): C {
+    assertNoUnknownContainer(child);
     this._validateInsertPosition(pos);
     if (this._doc === undefined) {
       this._insertVisible(pos, [child], [this._nextDetachedId()], [0]);
@@ -468,6 +505,8 @@ export class LoroList<T = unknown> extends LoroContainer {
   }
 
   getIdAt(pos: number): { peer: string; counter: number } | undefined {
+    if (this._doc === undefined) return undefined;
+    this._ensureHydrated();
     const id = this._sequence.atVisible(pos)?.id;
     return id === undefined
       ? undefined
@@ -475,15 +514,13 @@ export class LoroList<T = unknown> extends LoroContainer {
   }
 
   getCursor(pos: number, side: Side = 0): Cursor | undefined {
+    assertValidSide(side);
+    if (this._doc === undefined) return undefined;
+    this._ensureHydrated();
     if (!Number.isSafeInteger(pos) || pos < 0) return undefined;
-    if (pos >= this.length) {
-      return new Cursor(
-        this.id,
-        this._sequence.atVisible(this.length - 1)?.id,
-        1,
-        this.length,
-      );
-    }
+    const length = this.length;
+    if (length === 0) return new Cursor(this.id, undefined, side === 0 ? -1 : side, 0);
+    if (pos >= length) return new Cursor(this.id, undefined, 1, length);
     return new Cursor(this.id, this._sequence.atVisible(pos)!.id, side, pos);
   }
 
@@ -495,6 +532,60 @@ export class LoroList<T = unknown> extends LoroContainer {
     return this._visibleElements().map((element) => runtimeValueToShallow(element.value));
   }
 
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
+  }
+
+  getRangeValue(start: number, end: number): Value[] {
+    const length = this.length;
+    const from = Math.max(0, Math.min(length, Math.trunc(start)));
+    const to = Math.max(0, Math.min(length, Math.trunc(end)));
+    if (from >= to) return [];
+    return this._valuesRange(from, to).map((value) =>
+      isContainer(value)
+        ? (value.toJSON() as Value)
+        : (runtimeValueToJson(value as RuntimeValue) as Value),
+    );
+  }
+
+  getRangeDeepValueWithID(start: number, end: number): (ValueWithContainerID | Value)[] {
+    const length = this.length;
+    const from = Math.max(0, Math.min(length, Math.trunc(start)));
+    const to = Math.max(0, Math.min(length, Math.trunc(end)));
+    if (from >= to) return [];
+    return this._valuesRange(from, to).map(
+      (value) =>
+        runtimeValueDeepWithId(value as RuntimeValue) as ValueWithContainerID | Value,
+    );
+  }
+
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    this: LoroMovableList<T>,
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "MovableList" }>;
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    this: LoroList<T>,
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "List" }>;
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "List" | "MovableList" }> {
+    return containerToTree(this, args[0]) as Extract<
+      ContainerNode<ContainerTreeText<A[0]>>,
+      { type: "List" | "MovableList" }
+    >;
+  }
+
+  toContainerTreeSlice<A extends [options?: ContainerTreeOptions]>(
+    start: number,
+    end: number,
+    ...args: A
+  ): ContainerTreeSlice<ContainerTreeText<A[0]>> {
+    return containerToTreeSlice(this, start, end, args[0]) as ContainerTreeSlice<
+      ContainerTreeText<A[0]>
+    >;
+  }
+
   _visibleElements(): SequenceElement[] {
     this._ensureHydrated();
     return this._sequence.visible();
@@ -503,6 +594,11 @@ export class LoroList<T = unknown> extends LoroContainer {
   _visibleElementsRange(start: number, end: number): SequenceElement[] {
     this._ensureHydrated();
     return this._sequence.visibleRange(start, end);
+  }
+
+  _rawValuesRange(start: number, end: number): RuntimeValue[] {
+    this._ensureHydrated();
+    return this._sequence.visibleRange(start, end).map((element) => element.value);
   }
 
   _valuesRange(start: number, end: number): unknown[] {
@@ -555,6 +651,11 @@ export class LoroList<T = unknown> extends LoroContainer {
   }
 
   _reset(): void {
+    for (const element of this._sequence.visible()) {
+      if (element.value instanceof LoroContainer) {
+        element.value._parentLink = { container: this };
+      }
+    }
     this._sequence.reset();
     this._detachedCounter = 0;
   }
@@ -1498,12 +1599,26 @@ export class LoroText extends LoroContainer {
   }
 
   slice(start: number, end: number): string {
+    this._ensureHydrated();
     validateRange(start, end - start, this.length);
-    return this._stringRange(this.#requireBoundary(start), this.#requireBoundary(end));
+    if (start === end) {
+      this.#requireBoundary(start);
+      return "";
+    }
+    return this._stringRange(
+      this.#requireBoundary(start),
+      this.#endEntityBeforeTrailingAnchors(end),
+    );
   }
 
   charAt(pos: number): string {
-    if (pos === this.length) return "";
+    this._ensureHydrated();
+    const length = this.length;
+    if (!Number.isSafeInteger(pos) || pos < 0 || pos >= length) {
+      throw new RangeError(
+        `Index out of bound. The given pos is ${pos}, but the length is ${length}.`,
+      );
+    }
     this.#requireBoundary(pos);
     const entity = this._sequence.visibleIndexOfMetricUnit(pos, "utf16");
     return entity === undefined ? "" : (this._sequence.atVisible(entity)?.value ?? "");
@@ -1521,15 +1636,23 @@ export class LoroText extends LoroContainer {
    * text inserted there would go, and a mark that would not change any
    * position's value (or an unmark of a key the range never had) is skipped.
    */
-  mark(range: { start: number; end: number }, key: string, value: unknown): void {
+  mark(
+    range: { start: number | bigint; end: number | bigint },
+    key: string,
+    value: unknown,
+  ): void {
     this._ensureHydrated();
-    const { start, end } = range;
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) {
+    const start = toMarkBound(range.start, "start");
+    const end = toMarkBound(range.end, "end");
+    if (start >= end) {
       throw new RangeError("mark start must be less than its end");
     }
     validateRange(start, end - start, this.length);
-    const entityStart = this.#insertPosition(start);
-    const entityEnd = this.#insertPosition(end);
+    // Align mid-code-point UTF-16 offsets outward (#1371, #1402).
+    const alignedStart = this.#alignBoundary(start, false);
+    const alignedEnd = this.#alignBoundary(end, true);
+    const entityStart = this.#insertPosition(alignedStart);
+    const entityEnd = this.#insertPosition(alignedEnd);
     const normalized = normalizeDetachedValue(value);
     if (this.#markIsRedundant(entityStart, entityEnd, key, normalized)) return;
     if (this._doc === undefined) {
@@ -1539,7 +1662,7 @@ export class LoroText extends LoroContainer {
     this._doc._textMark(this, entityStart, entityEnd, key, value);
   }
 
-  unmark(range: { start: number; end: number }, key: string): void {
+  unmark(range: { start: number | bigint; end: number | bigint }, key: string): void {
     this.mark(range, key, null);
   }
 
@@ -1549,6 +1672,13 @@ export class LoroText extends LoroContainer {
    * is marked after the whole delta is applied.
    */
   applyDelta(delta: readonly Delta<string>[]): void {
+    if (this._doc === undefined) {
+      throw new Error("Not implemented: `apply_delta` on a detached text container");
+    }
+    this._applyDeltaInternal(delta);
+  }
+
+  _applyDeltaInternal(delta: readonly Delta<string>[]): void {
     let position = 0;
     const marks: {
       readonly start: number;
@@ -1572,7 +1702,19 @@ export class LoroText extends LoroContainer {
       } else {
         const end = position + operation.retain;
         if (end > this.length) {
-          throw new RangeError(`delta range ${position}..${end} is out of range`);
+          if (this._doc === undefined) {
+            throw new Error(
+              "Not implemented: `apply_delta` on a detached text container",
+            );
+          }
+          const entries = Object.entries(operation.attributes ?? {});
+          if (entries.length > 0) {
+            throw new RangeError(
+              `Index out of bound. The given pos is ${end}, but the length is ${this.length}.`,
+            );
+          }
+          position = end;
+          continue;
         }
         const entries = Object.entries(operation.attributes ?? {});
         if (entries.length > 0) marks.push({ start: position, end, attributes: entries });
@@ -1591,10 +1733,14 @@ export class LoroText extends LoroContainer {
   sliceDelta(start: number, end: number): Delta<string>[] {
     this._ensureHydrated();
     validateRange(start, end - start, this.length);
+    if (start === end) {
+      this.#requireBoundary(start);
+      return [];
+    }
     return textElementsToDelta(
       this._sequence.visibleRange(
         this.#requireBoundary(start),
-        this.#requireBoundary(end),
+        this.#endEntityBeforeTrailingAnchors(end),
       ),
       this.#attributeResolver(),
     );
@@ -1613,7 +1759,21 @@ export class LoroText extends LoroContainer {
   convertPos(index: number, from: TextPosType, to: TextPosType): number | undefined {
     this._ensureHydrated();
     if (!isTextPosType(from) || !isTextPosType(to)) return undefined;
-    const entity = this.#entityFrom(index, from);
+    if (from === to) {
+      const total =
+        from === "unicode"
+          ? this._sequence.visibleLength - this._sequence.visibleZeroWidthLength
+          : from === "utf16"
+            ? this._sequence.visibleUtf16Length
+            : this._sequence.visibleUtf8Length;
+      return Number.isSafeInteger(index) && index >= 0 && index <= total
+        ? index
+        : undefined;
+    }
+    const entity =
+      from === "unicode"
+        ? this.#entityFrom(index, from)
+        : this._sequence.visibleIndexAtMetricOffsetRounded(index, from, false);
     return entity === undefined ? undefined : this.#offsetAt(entity, to);
   }
 
@@ -1624,6 +1784,8 @@ export class LoroText extends LoroContainer {
    * Rust's too: the Unicode position, or the UTF-16 length at the end.
    */
   getCursor(pos: number, side: Side = 0): Cursor | undefined {
+    assertValidSide(side);
+    if (this._doc === undefined) return undefined;
     if (!Number.isSafeInteger(pos) || pos < 0) return undefined;
     const length = this.length;
     if (length === 0) return new Cursor(this.id, undefined, side === 0 ? -1 : side, 0);
@@ -1638,12 +1800,12 @@ export class LoroText extends LoroContainer {
     return this.#elementAt(pos)?.id.peer.toString();
   }
 
-  update(text: string, _options?: TextUpdateOptions): void {
-    updateText(this, text);
+  update(text: string, options?: TextUpdateOptions): void {
+    updateTextMyers(this, text, options);
   }
 
   updateByLine(text: string, options?: TextUpdateOptions): void {
-    this.update(text, options);
+    updateTextByLineMyers(this, text, options);
   }
 
   toJSON(): string {
@@ -1652,6 +1814,19 @@ export class LoroText extends LoroContainer {
 
   override getShallowValue(): string {
     return this.toString();
+  }
+
+  getDeepValueWithID(): { cid: ContainerID; value: string } {
+    return containerDeepValueWithId(this) as { cid: ContainerID; value: string };
+  }
+
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "Text" }> {
+    return containerToTree(this, args[0]) as Extract<
+      ContainerNode<ContainerTreeText<A[0]>>,
+      { type: "Text" }
+    >;
   }
 
   /** Visible elements in order, style anchors included. */
@@ -1796,14 +1971,13 @@ export class LoroText extends LoroContainer {
     return this._sequence.physicalIdRuns(from, to + 1);
   }
 
-  /** Runs of the elements whose attribute an applied style changes. */
+  /** Runs of the elements whose winning style is `style`. */
   _styleChangeRuns(style: TextStyle): SequenceIdRun[] {
     return this._styleIndex.winningRuns(
       this._styleMemberRuns(style),
       style.key,
       style,
       this._styleVersion,
-      styleValuesEqual,
     );
   }
 
@@ -1836,6 +2010,267 @@ export class LoroText extends LoroContainer {
   _styleAt(startId: CodecId): TextStyle | undefined {
     const anchor = this._sequence.findById(startId)?.anchor;
     return anchor === undefined || anchor.isEnd ? undefined : anchor.style;
+  }
+
+  /**
+   * Visits visible UTF-16 runs inside `[utf16Start, utf16End)` whose elements
+   * belong to `peer` with `counter >= minCounter` (used for reinserted-character
+   * style recovery in `undo-text-styles.ts`). Adjacent elements are only merged
+   * when they share the same style-membership map reference.
+   */
+  _visitNewerLocalRuns(
+    utf16Start: number,
+    utf16End: number,
+    peer: bigint,
+    minCounter: number,
+    visit: (
+      runStart: number,
+      runEnd: number,
+      firstId: CodecId,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ) => void,
+  ): void {
+    const len = this.length;
+    const clampedStart = Math.max(0, Math.min(len, utf16Start));
+    const clampedEnd = Math.max(clampedStart, Math.min(len, utf16End));
+    if (clampedStart >= clampedEnd) return;
+    const from = this.#requireBoundary(this.#alignBoundary(clampedStart, false));
+    const to = this.#endEntityBeforeTrailingAnchors(
+      this.#alignBoundary(clampedEnd, true),
+    );
+    const hasStyles = !this._styleIndex.isEmpty;
+    let cursor = clampedStart;
+    let runStart = -1;
+    let runEnd = -1;
+    let runFirstId: CodecId | undefined;
+    let runHistories: ReadonlyMap<string, readonly TextStyle[]> | undefined;
+    const emit = (s: number, e: number, firstId: CodecId): void => {
+      if (s >= e) return;
+      const histories = hasStyles ? this._styleIndex.membershipAt(firstId) : undefined;
+      if (runStart >= 0 && runEnd === s && runHistories === histories) {
+        runEnd = e;
+        return;
+      }
+      if (runStart >= 0 && runFirstId !== undefined) {
+        visit(runStart, runEnd, runFirstId, runHistories);
+      }
+      runStart = s;
+      runEnd = e;
+      runFirstId = firstId;
+      runHistories = histories;
+    };
+    this._sequence.forEachVisibleStorageRange(
+      from,
+      to,
+      (span, spanStart, spanEnd) => {
+        if (span instanceof TextSequenceSpan) {
+          for (let offset = spanStart; offset < spanEnd; offset += 1) {
+            const textLen = span.textRange(offset, offset + 1).length;
+            const elStart = cursor;
+            cursor += textLen;
+            if (span.peerAt(offset) === peer && span.counterAt(offset) >= minCounter) {
+              emit(elStart, cursor, span.idAt(offset));
+            }
+          }
+          return;
+        }
+        for (let offset = spanStart; offset < spanEnd; offset += 1) {
+          const element = span.elementAt(offset);
+          if (element.anchor !== undefined) continue;
+          const elStart = cursor;
+          cursor += element.value.length;
+          if (element.id.peer === peer && element.id.counter >= minCounter) {
+            emit(elStart, cursor, element.id);
+          }
+        }
+      },
+      (element) => {
+        if (element.anchor !== undefined) return;
+        const elStart = cursor;
+        cursor += element.value.length;
+        if (element.id.peer === peer && element.id.counter >= minCounter) {
+          emit(elStart, cursor, element.id);
+        }
+      },
+    );
+    if (runStart >= 0 && runFirstId !== undefined) {
+      visit(runStart, runEnd, runFirstId, runHistories);
+    }
+  }
+
+  /**
+   * Bounded O(range) visitor over visible style runs inside `[utf16Start, utf16End)`.
+   * Visits every visible subrange (including unstyled runs with `histories === undefined`),
+   * coalescing only adjacent elements with the same `histories` reference.
+   */
+  _visitStyleRunsInRange(
+    utf16Start: number,
+    utf16End: number,
+    visit: (
+      start: number,
+      end: number,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ) => void,
+  ): void {
+    const len = this.length;
+    const clampedStart = Math.max(0, Math.min(len, utf16Start));
+    const clampedEnd = Math.max(clampedStart, Math.min(len, utf16End));
+    if (clampedStart >= clampedEnd) return;
+    const from = this.#requireBoundary(this.#alignBoundary(clampedStart, false));
+    const to = this.#endEntityBeforeTrailingAnchors(
+      this.#alignBoundary(clampedEnd, true),
+    );
+    const hasStyles = !this._styleIndex.isEmpty;
+    let cursor = clampedStart;
+    let runStart = -1;
+    let runEnd = -1;
+    let runHistories: ReadonlyMap<string, readonly TextStyle[]> | undefined;
+    const emit = (
+      s: number,
+      e: number,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ): void => {
+      if (s >= e) return;
+      if (runStart >= 0 && runEnd === s && runHistories === histories) {
+        runEnd = e;
+        return;
+      }
+      if (runStart >= 0) {
+        visit(runStart, runEnd, runHistories);
+      }
+      runStart = s;
+      runEnd = e;
+      runHistories = histories;
+    };
+    this._sequence.forEachVisibleStorageRange(
+      from,
+      to,
+      (span, spanStart, spanEnd) => {
+        if (span instanceof TextSequenceSpan) {
+          for (let offset = spanStart; offset < spanEnd; offset += 1) {
+            const textLen = span.textRange(offset, offset + 1).length;
+            const elStart = cursor;
+            cursor += textLen;
+            const histories = hasStyles
+              ? this._styleIndex.membershipAt(span.idAt(offset))
+              : undefined;
+            emit(elStart, cursor, histories);
+          }
+          return;
+        }
+        for (let offset = spanStart; offset < spanEnd; offset += 1) {
+          const element = span.elementAt(offset);
+          if (element.anchor !== undefined) continue;
+          const elStart = cursor;
+          cursor += element.value.length;
+          const histories = hasStyles
+            ? this._styleIndex.membershipAt(element.id)
+            : undefined;
+          emit(elStart, cursor, histories);
+        }
+      },
+      (element) => {
+        if (element.anchor !== undefined) return;
+        const elStart = cursor;
+        cursor += element.value.length;
+        const histories = hasStyles
+          ? this._styleIndex.membershipAt(element.id)
+          : undefined;
+        emit(elStart, cursor, histories);
+      },
+    );
+    if (runStart >= 0) {
+      visit(runStart, runEnd, runHistories);
+    }
+  }
+
+  _stylesInLamportRange(
+    peer: bigint,
+    firstLamport: number,
+    lastLamport: number,
+  ): TextStyle[] {
+    if (firstLamport > lastLamport || this._styleIndex.isEmpty) return [];
+    const starts = this.#anchorStarts.get(peer);
+    if (starts === undefined || starts.length === 0) return [];
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const style = this._styleAt({ peer, counter: starts[middle]! });
+      if (style === undefined || style.lamport < firstLamport) low = middle + 1;
+      else high = middle;
+    }
+    const output: TextStyle[] = [];
+    for (let index = low; index < starts.length; index += 1) {
+      const style = this._styleAt({ peer, counter: starts[index]! });
+      if (style === undefined) continue;
+      if (style.lamport > lastLamport) break;
+      output.push(style);
+    }
+    return output;
+  }
+
+  /**
+   * Read-only scan of visible character runs and their covering style histories
+   * (sorted oldest-first by `(lamport, peer)`). Used by `undo-text-styles.ts`
+   * without mutating any document state or cache.
+   */
+  _visitVisibleStyleRuns(
+    utf16Start: number,
+    utf16End: number,
+    visit: (
+      start: number,
+      end: number,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ) => void,
+  ): void {
+    if (utf16Start >= utf16End || this._styleIndex.isEmpty) return;
+    let cursor = 0;
+    let runStart = -1;
+    let runEnd = -1;
+    let runHistories: ReadonlyMap<string, readonly TextStyle[]> | undefined;
+    this._sequence.forEachVisible((element) => {
+      if (element.anchor !== undefined) return;
+      const len = element.value.length;
+      const elStart = cursor;
+      const elEnd = cursor + len;
+      cursor = elEnd;
+      if (elEnd <= utf16Start || elStart >= utf16End) return;
+      const clippedStart = Math.max(elStart, utf16Start);
+      const clippedEnd = Math.min(elEnd, utf16End);
+      const histories = this._styleIndex.membershipAt(element.id);
+      if (runStart >= 0 && runEnd === clippedStart && runHistories === histories) {
+        runEnd = clippedEnd;
+        return;
+      }
+      if (runStart >= 0) {
+        visit(runStart, runEnd, runHistories);
+      }
+      runStart = clippedStart;
+      runEnd = clippedEnd;
+      runHistories = histories;
+    });
+    if (runStart >= 0) {
+      visit(runStart, runEnd, runHistories);
+    }
+  }
+
+  _hasAnyStyles(): boolean {
+    return !this._styleIndex.isEmpty;
+  }
+
+  /** Resolves UTF-16 boundary to entity start/end positions (read-only). */
+  _undoMarkEntityBounds(
+    start: number,
+    end: number,
+  ): { readonly entityStart: number; readonly entityEnd: number } | undefined {
+    if (start >= end) return undefined;
+    const alignedStart = this.#alignBoundary(start, false);
+    const alignedEnd = this.#alignBoundary(end, true);
+    return {
+      entityStart: this.#insertPosition(alignedStart),
+      entityEnd: this.#insertPosition(alignedEnd),
+    };
   }
 
   _deleteIdSpan(startId: CodecId, length: number, deletedBy?: CodecId): void {
@@ -2054,6 +2489,29 @@ export class LoroText extends LoroContainer {
       return entity;
     }
     return sequence.metricOffsetAtVisibleIndex(entity, to);
+  }
+
+  #alignBoundary(position: number, roundUp: boolean): number {
+    const direct = this.#entityAt(position);
+    if (direct !== undefined) return this.#offsetAt(direct, "utf16")!;
+    const rounded = this._sequence.visibleIndexAtMetricOffsetRounded(
+      position,
+      "utf16",
+      roundUp,
+    );
+    if (rounded === undefined) {
+      throw new RangeError(`text position ${position} is out of range`);
+    }
+    return this.#offsetAt(rounded, "utf16")!;
+  }
+
+  #endEntityBeforeTrailingAnchors(position: number): number {
+    this.#requireBoundary(position);
+    if (this._sequence.visibleZeroWidthLength === 0) {
+      return this.#entityAt(position)!;
+    }
+    const last = this._sequence.visibleIndexOfMetricUnit(position - 1, "utf16");
+    return last === undefined ? 0 : last + 1;
   }
 
   #requireBoundary(position: number): number {
@@ -2468,6 +2926,7 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
   }
 
   override insertContainer<C extends Container>(pos: number, child: C): C {
+    assertNoUnknownContainer(child);
     this._validateInsertPosition(pos);
     if (this._doc === undefined) {
       this._detachedValues.splice(pos, 0, child);
@@ -2489,6 +2948,7 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
 
   /** Like Rust, a cursor anchors the list item ID, which a move leaves behind. */
   override getCursor(pos: number, side: Side = 0): Cursor | undefined {
+    assertValidSide(side);
     if (!Number.isSafeInteger(pos) || pos < 0 || this._doc === undefined)
       return undefined;
     this._ensureHydrated();
@@ -2531,6 +2991,7 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
   }
 
   setContainer<C extends Container>(pos: number, child: C): C {
+    assertNoUnknownContainer(child);
     validateIndex(pos, this.length);
     if (this._doc === undefined) {
       this._detachedValues[pos] = child;
@@ -2558,6 +3019,43 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
     return this._state.elementAt(pos)?.valueWriter.peer.toString();
   }
 
+  getElemIdAt(pos: number): ElemId | undefined {
+    if (this._doc === undefined || !Number.isSafeInteger(pos) || pos < 0)
+      return undefined;
+    this._ensureHydrated();
+    const element = this._state.elementAt(pos);
+    return element === undefined
+      ? undefined
+      : { peer: element.peer.toString() as PeerID, lamport: element.lamport };
+  }
+
+  getElemIds(): ElemId[] {
+    if (this._doc === undefined) return [];
+    this._ensureHydrated();
+    return this._state.visibleElements().map((element) => ({
+      peer: element.peer.toString() as PeerID,
+      lamport: element.lamport,
+    }));
+  }
+
+  getIndexOfElemId(id: ElemId): number | undefined {
+    if (this._doc === undefined) return undefined;
+    if (
+      typeof id !== "object" ||
+      id === null ||
+      !Number.isInteger(id.lamport) ||
+      id.lamport < 0 ||
+      id.lamport > 0xffff_ffff
+    ) {
+      throw new RangeError("lamport must be an integer in 0..=4294967295");
+    }
+    const peer = parsePeerId(id.peer);
+    this._ensureHydrated();
+    const element = this._state.element(peer, id.lamport);
+    if (element === undefined || !this._state.isVisible(element)) return undefined;
+    return this._state.indexOf(element);
+  }
+
   /** Current values without cloning, attached or not. */
   _rawValues(): RuntimeValue[] {
     if (this._doc === undefined) return this._detachedValues;
@@ -2575,6 +3073,12 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
 
   override _visibleElementAt(): never {
     throw new Error("LoroMovableList has no element sequence; use _state");
+  }
+
+  override _rawValuesRange(start: number, end: number): RuntimeValue[] {
+    if (this._doc === undefined) return this._detachedValues.slice(start, end);
+    this._ensureHydrated();
+    return this._state.visibleElementsRange(start, end).map((element) => element.value);
   }
 
   override _valuesRange(start: number, end: number): unknown[] {
@@ -2608,6 +3112,11 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
   }
 
   override _reset(): void {
+    for (const element of this._state.visibleElements()) {
+      if (element.value instanceof LoroContainer) {
+        element.value._parentLink = { container: this };
+      }
+    }
     this._state.reset();
     this._detachedValues = [];
   }
@@ -2635,12 +3144,22 @@ export class LoroCounter extends LoroContainer {
 
   increment(value: number): void {
     this._ensureHydrated();
-    if (!Number.isFinite(value)) throw new TypeError("counter increment must be finite");
+    if (typeof value !== "number")
+      throw new TypeError("counter increment must be a number");
     if (this._doc === undefined) {
       this._sum = this._sum.add(value);
       return;
     }
     this._doc._counterIncrement(this, value);
+  }
+
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "Counter" }> {
+    return containerToTree(this, args[0]) as Extract<
+      ContainerNode<ContainerTreeText<A[0]>>,
+      { type: "Counter" }
+    >;
   }
 
   decrement(value: number): void {
@@ -2666,6 +3185,76 @@ export class LoroCounter extends LoroContainer {
 
   _reset(): void {
     this._sum = new CounterSum();
+  }
+}
+
+export class LoroUnknown extends LoroContainer {
+  readonly _unknownType: number;
+
+  constructor(unknownType: number) {
+    super();
+    this._unknownType = unknownType;
+  }
+
+  kind(): ContainerType {
+    return `Unknown(${this._unknownType})` as ContainerType;
+  }
+
+  toJSON(): null {
+    return null;
+  }
+
+  override getShallowValue(): null {
+    return null;
+  }
+
+  getDeepValueWithID(): { cid: ContainerID; value: null } {
+    return { cid: this.id, value: null };
+  }
+
+  _reset(): void {}
+}
+
+export function unknownContainerCreationError(unknownType: number): TypeError {
+  return new TypeError(
+    `Cannot create a container of type Unknown(${unknownType}): the type is unknown to this version of Loro`,
+  );
+}
+
+export function assertNoUnknownContainer(root: unknown): void {
+  if (!(root instanceof LoroContainer)) return;
+  const stack: LoroContainer[] = [root];
+  const seen = new Set<LoroContainer>();
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (current instanceof LoroUnknown) {
+      throw unknownContainerCreationError(current._unknownType);
+    }
+    if (current instanceof LoroMap) {
+      current._ensureHydrated();
+      for (const record of current._entries.values()) {
+        if (!record.deleted && record.value instanceof LoroContainer) {
+          stack.push(record.value);
+        }
+      }
+    } else if (current instanceof LoroMovableList) {
+      current._ensureHydrated();
+      for (const value of current._rawValues()) {
+        if (value instanceof LoroContainer) stack.push(value);
+      }
+    } else if (current instanceof LoroList) {
+      current._ensureHydrated();
+      for (const element of current._visibleElements()) {
+        if (element.value instanceof LoroContainer) stack.push(element.value);
+      }
+    } else if (current instanceof LoroTree) {
+      current._ensureHydrated();
+      for (const record of current._nodes.values()) {
+        if (!record.deleted) stack.push(record.data);
+      }
+    }
   }
 }
 
@@ -2695,6 +3284,9 @@ export class LoroTree<
   readonly _children = new Map<string, OrderedIndex<TreeNodeRecord>>();
   _moves: import("./tree-moves").TreeMoves | undefined;
   _fractionalIndexEnabled = true;
+  _fractionalIndexJitter = 0;
+  _jitterRng: (() => number) | undefined;
+  #detachedCounter = 0;
 
   kind(): "Tree" {
     return "Tree";
@@ -2702,21 +3294,92 @@ export class LoroTree<
 
   createNode(parent?: TreeID, index?: number): LoroTreeNode<T> {
     this._ensureHydrated();
-    if (this._doc === undefined)
-      throw new Error("tree nodes can only be created on an attached tree");
+    if (this._doc === undefined) {
+      const subject: CodecId = { peer: 0n, counter: this.#detachedCounter++ };
+      const parentId = parent === undefined ? undefined : parseTreeId(parent);
+      if (parent !== undefined && !this.has(parent)) {
+        throw new Error(`Movable Tree Error: TreeID ${parent} doesn't exist`);
+      }
+      const { position, rearranged } = this._positionFor(parentId, index);
+      const data = new LoroMap();
+      const record: TreeNodeRecord = {
+        id: subject,
+        parent: parentId,
+        position,
+        deleted: false,
+        writer: { peer: 0n, lamport: subject.counter },
+        lastMoveId: subject,
+        data,
+      };
+      this._setRecord(record);
+      for (const item of rearranged) {
+        const sibling = this._nodes.get(formatTreeId(item.id));
+        if (sibling !== undefined) {
+          this._updateRecord(sibling, parentId, item.position, sibling.writer, subject);
+        }
+      }
+      return new LoroTreeNode(this, subject);
+    }
     return this._doc._treeCreate(this, parent, index);
   }
 
   move(target: TreeID, parent?: TreeID, index?: number): void {
     this._ensureHydrated();
-    if (this._doc === undefined)
-      throw new Error("tree nodes can only be moved on an attached tree");
+    if (this._doc === undefined) {
+      const record = this._nodes.get(target);
+      if (record === undefined) {
+        throw new Error(`Movable Tree Error: TreeID ${target} doesn't exist`);
+      }
+      if (parent !== undefined && !this.has(parent)) {
+        throw new Error(`Movable Tree Error: TreeID ${parent} doesn't exist`);
+      }
+      const parentId = parent === undefined ? undefined : parseTreeId(parent);
+      const subject = record.id;
+      let ancestor = parentId;
+      for (
+        let steps = 0;
+        ancestor !== undefined && steps <= this._nodes.size;
+        steps += 1
+      ) {
+        if (compareIds(ancestor, subject) === 0) {
+          throw new RangeError("cannot move a tree node below itself or its descendant");
+        }
+        const cur = this._nodes.get(formatTreeId(ancestor));
+        ancestor = cur === undefined || cur.deleted ? undefined : cur.parent;
+      }
+      const { position, rearranged } = this._positionFor(parentId, index, subject);
+      const moveId: CodecId = { peer: 0n, counter: this.#detachedCounter++ };
+      this._updateRecord(
+        record,
+        parentId,
+        position,
+        { peer: 0n, lamport: moveId.counter },
+        moveId,
+      );
+      for (const item of rearranged) {
+        const sibling = this._nodes.get(formatTreeId(item.id));
+        if (sibling !== undefined) {
+          this._updateRecord(sibling, parentId, item.position, sibling.writer, moveId);
+        }
+      }
+      return;
+    }
     this._doc._treeMove(this, target, parent, index);
   }
 
   delete(target: TreeID): void {
     this._ensureHydrated();
-    if (this._doc === undefined) return;
+    if (this._doc === undefined) {
+      const record = this._nodes.get(target);
+      if (record === undefined || this._isNodeHidden(record)) {
+        throw new Error(
+          `Movable Tree Error: TreeID ${target} is deleted or does not exist`,
+        );
+      }
+      const deleteId: CodecId = { peer: 0n, counter: this.#detachedCounter++ };
+      this._deleteRecord(record, { peer: 0n, lamport: deleteId.counter }, deleteId);
+      return;
+    }
     this._doc._treeDelete(this, target);
   }
 
@@ -2732,7 +3395,10 @@ export class LoroTree<
   isNodeDeleted(target: TreeID): boolean {
     this._ensureHydrated();
     const record = this._nodes.get(target);
-    return record !== undefined && this._isNodeHidden(record);
+    if (record === undefined) {
+      throw new Error(`Movable Tree Error: TreeID ${target} doesn't exist`);
+    }
+    return this._isNodeHidden(record);
   }
 
   /** Whether the node or one of its ancestors is deleted. */
@@ -2752,10 +3418,17 @@ export class LoroTree<
       throw new RangeError("fractional-index jitter must be an unsigned byte");
     }
     this._fractionalIndexEnabled = true;
+    this._fractionalIndexJitter = jitter;
+    this._jitterRng =
+      jitter > 0 && this._doc !== undefined
+        ? createPeerJitterRng(this._doc.peerId)
+        : undefined;
   }
 
   disableFractionalIndex(): void {
     this._fractionalIndexEnabled = false;
+    this._fractionalIndexJitter = 0;
+    this._jitterRng = undefined;
   }
 
   isFractionalIndexEnabled(): boolean {
@@ -2808,7 +3481,8 @@ export class LoroTree<
   toArray(): TreeNodeValue<T>[] {
     this._ensureHydrated();
     return this._childrenOf(undefined).map(
-      (record, index) => this._recordToNodeValue(record, index) as TreeNodeValue<T>,
+      (record, index) =>
+        serializeTreeNode(this, record, index, TREE_ARRAY_OPTIONS) as TreeNodeValue<T>,
     );
   }
 
@@ -2823,6 +3497,19 @@ export class LoroTree<
     return this._childrenOf(undefined).map((record, index) =>
       this._recordToShallowValue(record, index),
     );
+  }
+
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
+  }
+
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "Tree" }> {
+    return containerToTree(this, args[0]) as Extract<
+      ContainerNode<ContainerTreeText<A[0]>>,
+      { type: "Tree" }
+    >;
   }
 
   /** How many current children of `parent` sort before `key`, in O(log n). */
@@ -2887,6 +3574,19 @@ export class LoroTree<
     index?: number,
     exclude?: CodecId,
   ): { position: Uint8Array; rearranged: { id: CodecId; position: Uint8Array }[] } {
+    if (!this._fractionalIndexEnabled) {
+      if (index !== undefined) {
+        throw new Error(
+          "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
+        );
+      }
+      return { position: Uint8Array.of(0x80), rearranged: [] };
+    }
+    const jitter = this._fractionalIndexJitter;
+    if (jitter > 0 && this._jitterRng === undefined && this._doc !== undefined) {
+      this._jitterRng = createPeerJitterRng(this._doc.peerId);
+    }
+    const rng = this._jitterRng;
     const children = this._children.get(treeParentKey(parent));
     const excluded =
       exclude === undefined ? undefined : this._nodes.get(formatTreeId(exclude));
@@ -2910,7 +3610,10 @@ export class LoroTree<
     const left = position === 0 ? undefined : siblingAt(position - 1)!.position;
     const right = position === length ? undefined : siblingAt(position)!;
     if (left === undefined || right === undefined || !bytesEqual(left, right.position)) {
-      return { position: fractionalIndexBetween(left, right?.position), rearranged: [] };
+      return {
+        position: fractionalIndexBetween(left, right?.position, jitter, rng),
+        rearranged: [],
+      };
     }
     const reset = [right];
     let nextRight: Uint8Array | undefined;
@@ -2922,7 +3625,13 @@ export class LoroTree<
       }
       reset.push(record);
     }
-    const positions = fractionalIndexesBetween(left, nextRight, reset.length + 1);
+    const positions = fractionalIndexesBetween(
+      left,
+      nextRight,
+      reset.length + 1,
+      jitter,
+      rng,
+    );
     return {
       position: positions[0]!,
       rearranged: reset.map((record, offset) => ({
@@ -2993,6 +3702,9 @@ export class LoroTree<
   }
 
   _reset(): void {
+    for (const record of this._nodes.values()) {
+      record.data._parentLink = { container: this };
+    }
     this._nodes.clear();
     this._children.clear();
     this._moves = undefined;
@@ -3039,15 +3751,34 @@ export class LoroTreeNode<T extends Record<string, unknown> = Record<string, unk
   moveAfter(target: LoroTreeNode<T>): void {
     // Rust's mov_after: the index is counted without this node.
     const parent = target.parent();
-    let index = target.index() + 1;
-    if (this.#hasParent(parent) && this.index() < index) index -= 1;
+    const targetIndex = target.index();
+    const selfIndex = this.index();
+    if (targetIndex === undefined) {
+      throw new Error(`Movable Tree Error: TreeID ${target.id} is deleted`);
+    }
+    let index = targetIndex + 1;
+    if (this.#hasParent(parent) && selfIndex !== undefined && selfIndex < index) {
+      index -= 1;
+    }
     this.move(parent, index);
   }
 
   moveBefore(target: LoroTreeNode<T>): void {
     const parent = target.parent();
-    let index = target.index();
-    if (this.#hasParent(parent) && index >= 1 && this.index() < index) index -= 1;
+    const targetIndex = target.index();
+    const selfIndex = this.index();
+    if (targetIndex === undefined) {
+      throw new Error(`Movable Tree Error: TreeID ${target.id} is deleted`);
+    }
+    let index = targetIndex;
+    if (
+      this.#hasParent(parent) &&
+      index >= 1 &&
+      selfIndex !== undefined &&
+      selfIndex < index
+    ) {
+      index -= 1;
+    }
     this.move(parent, index);
   }
 
@@ -3062,37 +3793,50 @@ export class LoroTreeNode<T extends Record<string, unknown> = Record<string, unk
   }
 
   parent(): LoroTreeNode<T> | undefined {
-    const parent = this.#record().parent;
+    const record = this.#record();
+    if (record.deleted) {
+      return new LoroTreeNode(this.#tree, DELETED_TREE_ROOT_ID);
+    }
+    const parent = record.parent;
     return parent === undefined ? undefined : new LoroTreeNode(this.#tree, parent);
   }
 
-  children(): LoroTreeNode<T>[] {
-    return this.#tree
-      ._childrenOf(this.#id)
-      .map((record) => new LoroTreeNode(this.#tree, record.id));
+  children(): LoroTreeNode<T>[] | undefined {
+    const children = this.#tree._childrenOf(this.#id);
+    if (children.length === 0) return undefined;
+    return children.map((record) => new LoroTreeNode(this.#tree, record.id));
   }
 
   _childAt(index: number): LoroTreeNode<T> | undefined {
     return this.#tree._nodeAt(this.#id, index);
   }
 
-  index(): number {
+  index(): number | undefined {
     const record = this.#record();
-    return this.#tree._indexOf(record);
+    if (record.deleted) return undefined;
+    const idx = this.#tree._indexOf(record);
+    return idx === -1 ? undefined : idx;
   }
 
   fractionalIndex(): string | undefined {
-    return this.#tree._fractionalIndexEnabled
-      ? bytesToHex(this.#record().position).toUpperCase()
-      : undefined;
+    if (this.#tree._doc === undefined) {
+      throw new Error("Tree is detached");
+    }
+    const record = this.#record();
+    if (record.deleted) return undefined;
+    if (!this.#tree._fractionalIndexEnabled) return "80";
+    const hex = bytesToHex(record.position).toUpperCase();
+    return hex || "80";
   }
 
   isDeleted(): boolean {
     return this.#tree._isNodeHidden(this.#record());
   }
 
-  getLastMoveId(): { peer: string; counter: number } {
-    const id = this.#record().lastMoveId;
+  getLastMoveId(): { peer: string; counter: number } | undefined {
+    const record = this.#tree._nodes.get(this.id);
+    if (record === undefined) return undefined;
+    const id = record.lastMoveId;
     return { peer: id.peer.toString(), counter: id.counter };
   }
 
@@ -3171,11 +3915,16 @@ export class Cursor {
 
   static decode(bytes: Uint8Array): Cursor {
     const reader = new PostcardReader(bytes);
-    const id = reader.readOption((input) => ({
-      peer: input.readU64(),
-      counter: input.readI32(),
-    }));
+    const id = reader.readOption((input) => {
+      const peer = input.readU64();
+      const counter = input.readI32();
+      if (counter < 0) throw new RangeError("cursor ID counter must be non-negative");
+      return { peer, counter };
+    });
     const containerId = readPostcardCursorContainer(reader);
+    if (containerId.kind === "normal" && containerId.counter < 0) {
+      throw new RangeError("cursor container ID counter must be non-negative");
+    }
     const side = cursorSideFromVariant(reader.readU32());
     const originPosition = reader.readUsize();
     reader.assertEnd();
@@ -3272,37 +4021,70 @@ const TREE_SHALLOW_OPTIONS: TreeSerializeOptions = {
   meta: (data) => data.id,
 };
 
+const DELETED_TREE_ROOT_ID: CodecId = {
+  peer: 0xffff_ffff_ffff_ffffn,
+  counter: 0x7fff_ffff,
+};
+
+const TREE_ARRAY_OPTIONS: TreeSerializeOptions = {
+  camelCase: true,
+  undefinedRootParent: true,
+  deletedSentinel: true,
+  meta: (data) => data,
+};
+
 const TREE_DEEP_ID_OPTIONS: TreeSerializeOptions = {
   meta: containerDeepValueWithId,
 };
 
+/** Iterative DFS serialization (safe for deeply nested trees, #1206). */
 function serializeTreeNode<T extends Record<string, unknown>, R>(
   tree: LoroTree<T>,
-  record: TreeNodeRecord,
-  index: number,
+  rootRecord: TreeNodeRecord,
+  rootIndex: number,
   options: TreeSerializeOptions,
 ): R {
-  const deleted = options.deletedSentinel === true && record.deleted;
-  const parent = deleted
-    ? "2147483647@18446744073709551615"
-    : record.parent === undefined
-      ? options.undefinedRootParent
-        ? undefined
-        : null
-      : formatTreeId(record.parent);
-  const fractionalIndex = bytesToHex(record.position).toUpperCase();
-  return {
-    id: formatTreeId(record.id),
-    parent,
-    index: deleted ? 0 : index,
-    ...(options.camelCase
-      ? { fractionalIndex: fractionalIndex || "80" }
-      : { fractional_index: fractionalIndex }),
-    meta: options.meta(record.data),
-    children: tree
-      ._childrenOf(record.id)
-      .map((child, childIndex) => serializeTreeNode(tree, child, childIndex, options)),
-  } as R;
+  const makeNode = (
+    record: TreeNodeRecord,
+    index: number,
+  ): { node: Record<string, unknown>; children: unknown[] } => {
+    const deleted = options.deletedSentinel === true && record.deleted;
+    const parent = deleted
+      ? "2147483647@18446744073709551615"
+      : record.parent === undefined
+        ? options.undefinedRootParent
+          ? undefined
+          : null
+        : formatTreeId(record.parent);
+    const fractionalIndex = bytesToHex(record.position).toUpperCase();
+    const children: unknown[] = [];
+    const node: Record<string, unknown> = {
+      id: formatTreeId(record.id),
+      parent,
+      index: deleted ? 0 : index,
+      ...(options.camelCase
+        ? { fractionalIndex: fractionalIndex || "80" }
+        : { fractional_index: fractionalIndex }),
+      meta: options.meta(record.data),
+      children,
+    };
+    return { node, children };
+  };
+  const root = makeNode(rootRecord, rootIndex);
+  const stack: { record: TreeNodeRecord; children: unknown[] }[] = [
+    { record: rootRecord, children: root.children },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const childRecords = tree._childrenOf(frame.record.id);
+    for (let i = 0; i < childRecords.length; i += 1) {
+      const childRecord = childRecords[i]!;
+      const built = makeNode(childRecord, i);
+      frame.children.push(built.node);
+      stack.push({ record: childRecord, children: built.children });
+    }
+  }
+  return root.node as R;
 }
 
 export function runtimeValueToJson(value: RuntimeValue): unknown {
@@ -3325,6 +4107,7 @@ function containerValueWithId(container: Container): unknown {
         .map((key) => [key, runtimeValueDeepWithId(container._entries.get(key)!.value!)]),
     );
   }
+  if (container instanceof LoroUnknown) return null;
   if (container instanceof LoroText) return container.toString();
   if (container instanceof LoroCounter) return container.value;
   if (container instanceof LoroTree) {
@@ -3371,24 +4154,42 @@ function mapRuntimeValue(
   return value;
 }
 
-function normalizeDetachedValue(value: unknown): RuntimeValue {
+function normalizeDetachedValue(value: unknown, topLevel = true): RuntimeValue {
   if (value === undefined) return null;
-  if (value === null || typeof value === "string" || typeof value === "boolean")
-    return value;
-  if (typeof value === "number") {
-    if (!Number.isFinite(value))
-      throw new TypeError("Loro values must be finite numbers");
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  ) {
     return value;
   }
   if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map(normalizeDetachedValue);
-  if (isContainer(value)) return value;
+  if (Array.isArray(value))
+    return value.map((item) => normalizeDetachedValue(item, false));
+  if (isContainer(value)) {
+    if (!topLevel) {
+      throw new TypeError("containers cannot be nested inside plain values");
+    }
+    return value;
+  }
+  if (value instanceof Map) {
+    const out: Record<string, RuntimeValue> = {};
+    for (const [key, item] of value.entries()) {
+      if (typeof key !== "string") throw new TypeError("Map keys must be strings");
+      out[key] = normalizeDetachedValue(item, false);
+    }
+    return out;
+  }
   if (typeof value === "object") {
     if (Object.getOwnPropertySymbols(value).length > 0) {
       throw new TypeError("Object keys must be strings");
     }
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, normalizeDetachedValue(item)]),
+      Object.entries(value).map(([key, item]) => [
+        key,
+        normalizeDetachedValue(item, false),
+      ]),
     );
   }
   throw new TypeError(`unsupported Loro value type: ${typeof value}`);
@@ -3942,9 +4743,69 @@ function textAttributesEqual(
   if (left === right) return true;
   if ((left?.size ?? 0) !== (right?.size ?? 0)) return false;
   for (const [key, value] of left ?? []) {
-    if (right?.has(key) !== true || right.get(key) !== value) return false;
+    if (right?.has(key) !== true || !deepRuntimeValuesEqual(right.get(key), value)) {
+      return false;
+    }
   }
   return true;
+}
+
+function deepRuntimeValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  ) {
+    return false;
+  }
+  if (left instanceof Uint8Array && right instanceof Uint8Array) {
+    return bytesEqual(left, right);
+  }
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!deepRuntimeValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) return false;
+  if (left instanceof Uint8Array || right instanceof Uint8Array) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  const l = left as Record<string, unknown>;
+  const r = right as Record<string, unknown>;
+  for (const key of leftKeys) {
+    if (
+      !Object.prototype.hasOwnProperty.call(r, key) ||
+      !deepRuntimeValuesEqual(l[key], r[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function assertValidSide(side: unknown): asserts side is Side {
+  if (side !== -1 && side !== 0 && side !== 1) {
+    throw new RangeError("Side must be -1 | 0 | 1");
+  }
+}
+
+function toMarkBound(value: number | bigint, name: string): number {
+  if (typeof value === "bigint") {
+    const num = Number(value);
+    if (!Number.isSafeInteger(num)) {
+      throw new RangeError(`mark ${name} must be a safe integer`);
+    }
+    return num;
+  }
+  if (!Number.isSafeInteger(value)) {
+    throw new RangeError(`mark ${name} must be a safe integer`);
+  }
+  return value;
 }
 
 function isTextPosType(value: string): value is TextPosType {
@@ -3969,10 +4830,4 @@ function countLineBreaks(value: string): number {
     offset = value.indexOf("\n", offset + 1);
   }
   return count;
-}
-
-function updateText(container: LoroText, target: string): void {
-  const { start, removed, inserted } = diffUnicodeScalars(container.toString(), target);
-  container.delete(start, removed);
-  container.insert(start, inserted);
 }

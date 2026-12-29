@@ -1,5 +1,10 @@
 import { ByteReader, ByteWriter, concatBytes } from "./bytes";
-import { containerTypeFromRawByte, containerTypeToRawByte } from "./container-id";
+import {
+  containerTypeFromRawByte,
+  validateContainerType,
+  containerTypeToRawByte,
+  isValidWireRootContainerName,
+} from "./container-id";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
 import {
   I32_MAX,
@@ -331,6 +336,7 @@ export function decodeContainerArena(
     decodeAssert(reader.readUsize() === 4, "invalid encoded container field count");
     const isRoot = reader.readBool();
     const containerType = containerTypeFromRawByte(reader.readU8());
+    validateContainerType(containerType);
     const peerIndex = reader.readUsize();
     const keyIndexOrCounter = reader.readI32();
     if (isRoot) {
@@ -338,9 +344,11 @@ export function decodeContainerArena(
         keyIndexOrCounter >= 0 && keyIndexOrCounter < keys.length,
         "invalid root container key index",
       );
+      const name = keys[keyIndexOrCounter]!;
+      decodeAssert(isValidWireRootContainerName(name), "invalid root container name");
       containers.push({
         kind: "root",
-        name: keys[keyIndexOrCounter]!,
+        name,
         containerType,
       });
     } else {

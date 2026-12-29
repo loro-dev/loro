@@ -26,4 +26,35 @@ describe.skipIf(rust === undefined)("rich text differential against Rust", () =>
       ).toBeUndefined();
     },
   );
+  test.each(seedRange(firstSeed, seeds >> 1))(
+    "random concurrent rich-text undo/redo matches Rust (seed %i)",
+    (seed) => {
+      const options = {
+        undoParity: true,
+        crossRuntimeSync: false,
+        compareOps: false,
+        movableList: false,
+        revert: false,
+      };
+      expect(
+        runActions(rust!, generateActions(seed, steps, options), options),
+      ).toBeUndefined();
+    },
+  );
+  test.each(seedRange(firstSeed, seeds >> 1))(
+    "random concurrent plain-text undo/redo matches Rust (seed %i)",
+    (seed) => {
+      const options = {
+        marks: false,
+        undoParity: true,
+        crossRuntimeSync: false,
+        compareOps: false,
+        movableList: false,
+        revert: false,
+      };
+      expect(
+        runActions(rust!, generateActions(seed, steps, options), options),
+      ).toBeUndefined();
+    },
+  );
 });

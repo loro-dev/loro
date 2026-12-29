@@ -70,18 +70,18 @@ test("no-op redo returns false and preserves the later parent item", () => {
   const version = doc.version();
   const frontiers = doc.frontiers();
 
-  expect(undo.redo()).toBe(false);
-  expect(doc.toJSON()).toEqual(before);
-  expect(doc.version()).toEqual(version);
-  expect(doc.frontiers()).toEqual(frontiers);
-  expect(popped).toEqual([true, true, false]);
-  expect(undo.canRedo()).toBe(true);
-  expect(undo.canUndo()).toBe(false);
+  // Rust skips the dead single-op move redo step without calling onPop and
+  // executes the following parent step in the same redo() call.
   expect(undo.redo()).toBe(true);
-  expect(root.get("parent")).toBeDefined();
+  expect(doc.toJSON()).not.toEqual(before);
+  expect(popped).toEqual([true, true, false]);
   expect(undo.canRedo()).toBe(false);
+  expect(undo.canUndo()).toBe(true);
+  expect(root.get("parent")).toBeDefined();
   expect(undo.undo()).toBe(true);
   expect(doc.toJSON()).toEqual(before);
+  expect(doc.version().toJSON()).not.toEqual(version.toJSON());
+  expect(doc.frontiers()).not.toEqual(frontiers);
 });
 
 test("destroy stops recording no-op commits while public subscribers remain", () => {

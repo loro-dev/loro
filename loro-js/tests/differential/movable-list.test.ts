@@ -91,6 +91,33 @@ const cases: Case[] = [
     steps: 60,
   },
   {
+    name: "move/set undo (multi-peer)",
+    profile: {
+      ...none,
+      name: "move/set undo (multi-peer)",
+      peers: 3,
+      moves: true,
+      undo: true,
+      singleRoot: true,
+    },
+    seeds: 20,
+    steps: 60,
+  },
+  {
+    name: "move/set with children undo (multi-peer)",
+    profile: {
+      ...none,
+      name: "move/set with children undo (multi-peer)",
+      peers: 3,
+      moves: true,
+      children: true,
+      undo: true,
+      singleRoot: true,
+    },
+    seeds: 20,
+    steps: 60,
+  },
+  {
     name: "snapshots",
     profile: { ...none, name: "snapshots", moves: true, children: true, snapshots: true },
     seeds: 30,

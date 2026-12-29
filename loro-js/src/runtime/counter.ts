@@ -100,6 +100,15 @@ export class CounterSum implements CounterStateSnapshot {
     return fromBits(this.bits);
   }
 
+  get isZero(): boolean {
+    return (
+      this.units === 0n &&
+      this.positiveInf === 0n &&
+      this.negativeInf === 0n &&
+      this.nan === 0n
+    );
+  }
+
   /** Write one or more ordinary operations for a copy of a finite sum. */
   increments(): number[] {
     if (this.positiveInf !== 0n || this.negativeInf !== 0n || this.nan !== 0n)

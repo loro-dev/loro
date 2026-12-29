@@ -28,7 +28,25 @@ the same binary and JSON data as Rust (`loro-crdt`) and give the same results.
   tombstones so `EphemeralStore` keeps its periodic cleanup timer armed until
   tombstones expire. Both `Awareness` and `EphemeralStore` share
   `ManagedPeriodicHandle` (destroy-before-free, `try`/`finally` timer arm/stop,
-  post-destroy error, `free()`, and `[Symbol.dispose]()`).
+  post-destroy error, `free()`, and `[Symbol.dispose]()`). Timestamps use `bigint`
+  with saturating expiration checks, postcard values enforce depth limit 512,
+  `ListenerQueue` delivers FIFO, absent-key `delete()` suppresses empty `local`
+  events, `AwarenessWasm.apply()` inserts an absent `self.peer`, and
+  `Awareness.setLocalState()` checks `== null`.
+- Rust-parity modules added in `src/runtime/`:
+  - `undo-diff.ts`, `undo-ownership.ts`, `undo-text-styles.ts`, `movable-list-undo.ts`,
+    and `undo.ts`: unified ownership/rebase/Rule 3/dead-step-skipping undo pipeline
+    with lazy container/element remaps, exact `CounterSum` deltas, and anchor fallback
+    (`hasMissingMovableAnchor`).
+  - `jsonpath.ts`: RFC 9535 parser/evaluator (`JsonPathDocRoot`, 64-entry LRU cache,
+    strict typing and escapes, Rust-matching errors) and conservative NFA
+    `compileJsonPathEventMatcher`.
+  - `container-tree.ts` and `text-diff.ts`: structured container-tree reads and
+    text diffing helpers.
+- Dual-runtime parity suites (`tests/*-parity.test.ts`): `api-parity`,
+  `container-parity`, `events-diff-parity`, `shallow-import-parity`,
+  `import-validation-parity`, `undo-parity`, `jsonpath-parity`, and
+  `ephemeral-parity` run side by side against `loadRustReference()`.
 - Encoding formats: [context/internal-encoding.md](../context/internal-encoding.md)
   and `docs/encoding*.md`.
 

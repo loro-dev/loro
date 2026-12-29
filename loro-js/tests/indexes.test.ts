@@ -263,24 +263,10 @@ describe("runtime indexes", () => {
     expect(styles.someHasKey(middle, "bold", undefined)).toBe(true);
     expect(styles.someHasKey(middle, "italic", undefined)).toBe(false);
     expect(styles.someHasKey(middle, "bold", new Map())).toBe(false);
-    expect(
-      styles.winningRuns(
-        whole,
-        "bold",
-        inner,
-        undefined,
-        (left, right) => left === right,
-      ),
-    ).toEqual([{ start: { peer: 1n, counter: 25 }, length: 50 }]);
-    expect(
-      styles.winningRuns(
-        whole,
-        "bold",
-        outer,
-        undefined,
-        (left, right) => left === right,
-      ),
-    ).toEqual([
+    expect(styles.winningRuns(whole, "bold", inner, undefined)).toEqual([
+      { start: { peer: 1n, counter: 25 }, length: 50 },
+    ]);
+    expect(styles.winningRuns(whole, "bold", outer, undefined)).toEqual([
       { start: { peer: 1n, counter: 0 }, length: 25 },
       { start: { peer: 1n, counter: 75 }, length: 25 },
     ]);

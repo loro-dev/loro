@@ -4,8 +4,7 @@ import { LoroDoc, LoroMap, LoroText } from "../src/index";
 
 // A container is deleted when any ancestor was removed from its parent, and a
 // tree node is deleted when any ancestor node is. Expected values are what
-// loro-crdt returns for the same calls. (loro-crdt also rejects local edits to
-// a deleted container; loro.js still accepts them.)
+// loro-crdt returns for the same calls.
 
 describe("deleted containers and tree nodes", () => {
   test("treat the subtree of a deleted tree node as deleted", () => {
@@ -72,6 +71,14 @@ describe("deleted containers and tree nodes", () => {
       expect(doc.getPathToContainer(container.id)).toBeUndefined();
       expect(doc.getContainerById(container.id)).toBeDefined();
     }
+    expect(() => text.insert(0, "y")).toThrow(/deleted/iu);
+
+    // A purged plain root container stays writable and reappears once repopulated.
+    doc.deleteRootContainer(root.id);
+    expect(root.isDeleted()).toBe(false);
+    expect(doc.toJSON()).toEqual({});
+    root.set("reborn", true);
+    expect(doc.toJSON()).toEqual({ root: { reborn: true } });
   });
 
   test("treats a list child removed from its list as deleted", () => {

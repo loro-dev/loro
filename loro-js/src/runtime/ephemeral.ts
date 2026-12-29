@@ -149,7 +149,9 @@ export class AwarenessWasm<T extends Value = Value> {
     for (const peerInput of peers) {
       const peer = parsePeerId(peerInput);
       const state = this.#states.get(peer);
-      if (state === undefined || now - state.timestamp > this.#timeout) continue;
+      if (state === undefined || isNumberExpired(now, state.timestamp, this.#timeout)) {
+        continue;
+      }
       states.push({ peer, counter: state.counter, value: state.value });
     }
     return encodeAwarenessStates(states);
@@ -173,8 +175,8 @@ export class AwarenessWasm<T extends Value = Value> {
     for (const state of decoded) {
       const current = this.#states.get(state.peer);
       if (
-        state.peer === this.#peer ||
-        (current !== undefined && current.counter >= state.counter)
+        current !== undefined &&
+        (current.counter >= state.counter || state.peer === this.#peer)
       ) {
         continue;
       }
@@ -189,12 +191,18 @@ export class AwarenessWasm<T extends Value = Value> {
   }
 
   setLocalState(value: T): void {
+    const encoded = valueToEncoded(value);
     const current = this.#states.get(this.#peer);
-    this.#states.set(this.#peer, {
-      value: valueToEncoded(value),
+    const nextState: AwarenessState = {
+      value: encoded,
       counter: (current?.counter ?? 0) + 1,
       timestamp: Date.now(),
-    });
+    };
+    // Validate encoding before publishing so failures cannot poison #states.
+    encodeAwarenessStates([
+      { peer: this.#peer, counter: nextState.counter, value: encoded },
+    ]);
+    this.#states.set(this.#peer, nextState);
   }
 
   peer(): PeerID {
@@ -224,7 +232,7 @@ export class AwarenessWasm<T extends Value = Value> {
     const removed: PeerID[] = [];
     for (const peer of this.orderedPeers()) {
       const state = this.#states.get(peer)!;
-      if (now - state.timestamp <= this.#timeout) continue;
+      if (!isNumberExpired(now, state.timestamp, this.#timeout)) continue;
       this.#states.delete(peer);
       removed.push(peerIdToString(peer));
     }
@@ -236,10 +244,7 @@ export class AwarenessWasm<T extends Value = Value> {
   }
 
   isEmpty(): boolean {
-    for (const state of this.#states.values()) {
-      if (state.value !== undefined) return false;
-    }
-    return true;
+    return this.#states.size === 0;
   }
 
   hasEntries(): boolean {
@@ -301,7 +306,7 @@ export class Awareness<T extends Value = Value> {
 
   setLocalState(state: T): void {
     this.#handle.mutate((inner) => {
-      const wasEmpty = inner.getState(this.#peer) === undefined;
+      const wasEmpty = inner.getState(this.#peer) == null;
       inner.setLocalState(state);
       const peer = inner.peer();
       for (const listener of this.#listeners) {
@@ -361,11 +366,21 @@ export class Awareness<T extends Value = Value> {
 
 interface EphemeralState {
   readonly value: EncodedLoroValue | undefined;
-  readonly timestamp: number;
+  readonly timestamp: bigint;
 }
 
 interface EncodedEphemeralState extends EphemeralState {
   readonly key: string;
+}
+
+const EPHEMERAL_VALUE_MAX_DEPTH = 512;
+
+function isBigIntExpired(now: bigint, ts: bigint, timeout: bigint): boolean {
+  return (now > ts ? now - ts : 0n) > timeout;
+}
+
+function isNumberExpired(now: number, ts: number, timeout: number): boolean {
+  return (now > ts ? now - ts : 0) > timeout;
 }
 
 class ListenerQueue<T> {
@@ -391,13 +406,14 @@ class ListenerQueue<T> {
 
     this.#emitting = true;
     const pending = [value];
+    let index = 0;
     try {
-      while (pending.length > 0) {
-        const current = pending.pop()!;
+      while (index < pending.length) {
+        const current = pending[index++]!;
         for (const listener of [...this.#listeners]) {
           if (this.#listeners.has(listener)) listener(current);
         }
-        pending.push(...this.#pending.splice(0));
+        if (this.#pending.length > 0) pending.push(...this.#pending.splice(0));
       }
     } finally {
       this.#emitting = false;
@@ -408,13 +424,13 @@ class ListenerQueue<T> {
 
 /** The low-level ephemeral key-value store exported by `loro-crdt`. */
 export class EphemeralStoreWasm<T extends Value = Value> {
-  readonly #timeout: number;
+  readonly #timeout: bigint;
   readonly #states = new Map<string, EphemeralState>();
   readonly #events = new ListenerQueue<EphemeralStoreEvent>();
   readonly #localUpdates = new ListenerQueue<Uint8Array>();
 
   constructor(timeout: number) {
-    this.#timeout = assertTimeout(timeout);
+    this.#timeout = BigInt(Math.trunc(assertTimeout(timeout)));
   }
 
   free(): void {
@@ -458,15 +474,17 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   encode(key: string): Uint8Array {
     const state = this.#states.get(key);
     if (state === undefined) return encodeEphemeralStates([]);
-    if (Date.now() - state.timestamp > this.#timeout) return new Uint8Array();
+    if (isBigIntExpired(BigInt(Date.now()), state.timestamp, this.#timeout)) {
+      return new Uint8Array();
+    }
     return encodeEphemeralStates([{ key, ...state }]);
   }
 
   encodeAll(): Uint8Array {
-    const now = Date.now();
+    const now = BigInt(Date.now());
     return encodeEphemeralStates(
       [...this.#states]
-        .filter(([, state]) => now - state.timestamp <= this.#timeout)
+        .filter(([, state]) => !isBigIntExpired(now, state.timestamp, this.#timeout))
         .map(([key, state]) => ({ key, ...state })),
     );
   }
@@ -482,9 +500,9 @@ export class EphemeralStoreWasm<T extends Value = Value> {
     const added: string[] = [];
     const updated: string[] = [];
     const removed: string[] = [];
-    const now = Date.now();
+    const now = BigInt(Date.now());
     for (const state of decoded) {
-      if (now - state.timestamp > this.#timeout) continue;
+      if (isBigIntExpired(now, state.timestamp, this.#timeout)) continue;
       const old = this.#states.get(state.key);
       if (old !== undefined && old.timestamp >= state.timestamp) continue;
       this.#states.set(state.key, { value: state.value, timestamp: state.timestamp });
@@ -496,10 +514,10 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   }
 
   removeOutdated(): void {
-    const now = Date.now();
+    const now = BigInt(Date.now());
     const removed: string[] = [];
     for (const [key, state] of this.#states) {
-      if (now - state.timestamp <= this.#timeout) continue;
+      if (!isBigIntExpired(now, state.timestamp, this.#timeout)) continue;
       this.#states.delete(key);
       if (state.value !== undefined) removed.push(key);
     }
@@ -524,18 +542,29 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   }
 
   private setLocal(key: string, value: EncodedLoroValue | undefined): void {
+    const nextState: EphemeralState = { value, timestamp: BigInt(Date.now()) };
+    // Encode before mutating #states so failures never corrupt store state.
+    const bytes = encodeEphemeralStates([{ key, ...nextState }]);
     const old = this.#states.get(key);
-    this.#states.set(key, { value, timestamp: Date.now() });
-    const bytes = this.encode(key);
+    this.#states.set(key, nextState);
     this.#localUpdates.emit(bytes);
 
     const isDelete = value === undefined;
-    this.#events.emit({
-      by: "local",
-      added: old === undefined && !isDelete ? [key] : [],
-      updated: old !== undefined && !isDelete ? [key] : [],
-      removed: old !== undefined && isDelete ? [key] : [],
-    });
+    if (old !== undefined) {
+      this.#events.emit({
+        by: "local",
+        added: [],
+        updated: !isDelete ? [key] : [],
+        removed: isDelete ? [key] : [],
+      });
+    } else if (!isDelete) {
+      this.#events.emit({
+        by: "local",
+        added: [key],
+        updated: [],
+        removed: [],
+      });
+    }
   }
 }
 
@@ -628,7 +657,7 @@ function decodeAwarenessStates(bytes: Uint8Array): EncodedAwarenessState[] {
   const states = reader.readArray((input) => ({
     peer: input.readU64(),
     counter: input.readI32(),
-    value: readPostcardValue(input),
+    value: readPostcardValue(input, EPHEMERAL_VALUE_MAX_DEPTH),
   }));
   reader.assertEnd();
   return states;
@@ -639,8 +668,8 @@ function encodeEphemeralStates(states: readonly EncodedEphemeralState[]): Uint8A
   writer.writeUsize(states.length);
   for (const state of states) {
     writer.writeString(state.key);
-    writer.writeOption(state.value, writePostcardValue);
-    writer.writeI64(BigInt(state.timestamp));
+    writer.writeOption(state.value, (w, v) => writePostcardValue(w, v));
+    writer.writeI64(state.timestamp);
   }
   return writer.toUint8Array();
 }
@@ -649,15 +678,14 @@ function decodeEphemeralStates(bytes: Uint8Array): EncodedEphemeralState[] {
   const reader = new PostcardReader(bytes);
   const states = reader.readArray((input) => ({
     key: input.readString(),
-    value: input.readOption(readPostcardValue),
-    timestamp: Number(input.readI64()),
+    value: input.readOption((r) => readPostcardValue(r, EPHEMERAL_VALUE_MAX_DEPTH)),
+    timestamp: input.readI64(),
   }));
   reader.assertEnd();
   return states;
 }
 
-function valueToEncoded(value: unknown, depth = 0): EncodedLoroValue {
-  if (depth > 512) throw new RangeError("LoroValue nesting depth exceeded");
+function encodePrimitiveOrLeaf(value: unknown): EncodedLoroValue | undefined {
   if (value === null || value === undefined) return { type: "null" };
   if (typeof value === "boolean") return { type: "bool", value };
   if (typeof value === "number") {
@@ -671,49 +699,183 @@ function valueToEncoded(value: unknown, depth = 0): EncodedLoroValue {
       : { type: "string", value };
   }
   if (value instanceof Uint8Array) return { type: "binary", value: value.slice() };
-  if (Array.isArray(value)) {
-    return { type: "list", value: value.map((item) => valueToEncoded(item, depth + 1)) };
-  }
-  if (value instanceof Map) {
-    return {
-      type: "map",
-      value: [...value].map(([key, item]) => {
-        if (typeof key !== "string") throw new TypeError("Map keys must be strings");
-        return [key, valueToEncoded(item, depth + 1)] as const;
-      }),
-    };
-  }
-  if (typeof value === "object") {
-    return {
-      type: "map",
-      value: Object.entries(value).map(
-        ([key, item]) => [key, valueToEncoded(item, depth + 1)] as const,
-      ),
-    };
-  }
+  if (typeof value === "object") return undefined;
   throw new TypeError(`unsupported LoroValue type: ${typeof value}`);
 }
 
-function encodedToValue(value: EncodedLoroValue): Value {
-  switch (value.type) {
-    case "null":
-      return null;
-    case "bool":
-    case "double":
-    case "string":
-      return value.value;
-    case "i64":
-      return Number(value.value);
-    case "binary":
-      return value.value.slice();
-    case "list":
-      return value.value.map(encodedToValue);
-    case "map":
-      return Object.fromEntries(
-        value.value.map(([key, item]) => [key, encodedToValue(item)]),
-      );
-    case "container":
-      return formatContainerId(value.value);
+function valueToEncoded(root: unknown): EncodedLoroValue {
+  type Frame =
+    | {
+        readonly kind: "list";
+        readonly source: object;
+        readonly items: readonly unknown[];
+        readonly out: EncodedLoroValue[];
+        index: number;
+      }
+    | {
+        readonly kind: "map";
+        readonly source: object;
+        readonly entries: readonly (readonly [string, unknown])[];
+        readonly out: [string, EncodedLoroValue][];
+        index: number;
+      };
+  const ancestors = new Set<object>();
+  const stack: Frame[] = [];
+  let pending: unknown = root;
+  for (;;) {
+    let encoded = encodePrimitiveOrLeaf(pending);
+    if (encoded === undefined) {
+      const obj = pending as object;
+      if (ancestors.has(obj)) {
+        throw new RangeError("LoroValue contains a circular reference");
+      }
+      if (Array.isArray(obj)) {
+        if (obj.length === 0) {
+          encoded = { type: "list", value: [] };
+        } else {
+          ancestors.add(obj);
+          stack.push({ kind: "list", source: obj, items: obj, out: [], index: 0 });
+          pending = obj[0];
+          continue;
+        }
+      } else if (obj instanceof Map) {
+        const entries: [string, unknown][] = [];
+        for (const [key, item] of obj) {
+          if (typeof key !== "string") throw new TypeError("Map keys must be strings");
+          entries.push([key, item]);
+        }
+        if (entries.length === 0) {
+          encoded = { type: "map", value: [] };
+        } else {
+          ancestors.add(obj);
+          stack.push({ kind: "map", source: obj, entries, out: [], index: 0 });
+          pending = entries[0]![1];
+          continue;
+        }
+      } else {
+        const entries = Object.entries(obj as Record<string, unknown>);
+        if (entries.length === 0) {
+          encoded = { type: "map", value: [] };
+        } else {
+          ancestors.add(obj);
+          stack.push({ kind: "map", source: obj, entries, out: [], index: 0 });
+          pending = entries[0]![1];
+          continue;
+        }
+      }
+    }
+    while (encoded !== undefined) {
+      const top = stack.at(-1);
+      if (top === undefined) return encoded;
+      if (top.kind === "list") {
+        top.out.push(encoded);
+        top.index += 1;
+        if (top.index < top.items.length) {
+          pending = top.items[top.index];
+          encoded = undefined;
+          break;
+        }
+        stack.pop();
+        ancestors.delete(top.source);
+        encoded = { type: "list", value: top.out };
+      } else {
+        const key = top.entries[top.index]![0];
+        top.out.push([key, encoded]);
+        top.index += 1;
+        if (top.index < top.entries.length) {
+          pending = top.entries[top.index]![1];
+          encoded = undefined;
+          break;
+        }
+        stack.pop();
+        ancestors.delete(top.source);
+        encoded = { type: "map", value: top.out };
+      }
+    }
+  }
+}
+
+function encodedToValue(root: EncodedLoroValue): Value {
+  type Frame =
+    | {
+        readonly kind: "list";
+        readonly items: readonly EncodedLoroValue[];
+        readonly out: Value[];
+        index: number;
+      }
+    | {
+        readonly kind: "map";
+        readonly entries: readonly (readonly [string, EncodedLoroValue])[];
+        readonly out: [string, Value][];
+        index: number;
+      };
+  const stack: Frame[] = [];
+  let pending: EncodedLoroValue = root;
+  for (;;) {
+    let decoded: Value | undefined;
+    switch (pending.type) {
+      case "null":
+        decoded = null;
+        break;
+      case "bool":
+      case "double":
+      case "string":
+        decoded = pending.value;
+        break;
+      case "i64":
+        decoded = Number(pending.value);
+        break;
+      case "binary":
+        decoded = pending.value.slice();
+        break;
+      case "container":
+        decoded = formatContainerId(pending.value);
+        break;
+      case "list":
+        if (pending.value.length === 0) {
+          decoded = [];
+        } else {
+          stack.push({ kind: "list", items: pending.value, out: [], index: 0 });
+          pending = pending.value[0]!;
+          continue;
+        }
+        break;
+      case "map":
+        if (pending.value.length === 0) {
+          decoded = {};
+        } else {
+          stack.push({ kind: "map", entries: pending.value, out: [], index: 0 });
+          pending = pending.value[0]![1];
+          continue;
+        }
+        break;
+    }
+    while (decoded !== undefined) {
+      const top = stack.at(-1);
+      if (top === undefined) return decoded;
+      if (top.kind === "list") {
+        top.out.push(decoded);
+        top.index += 1;
+        if (top.index < top.items.length) {
+          pending = top.items[top.index]!;
+          decoded = undefined;
+          break;
+        }
+        stack.pop();
+        decoded = top.out;
+      } else {
+        const key = top.entries[top.index]![0];
+        top.out.push([key, decoded]);
+        top.index += 1;
+        if (top.index < top.entries.length) {
+          pending = top.entries[top.index]![1];
+          decoded = undefined;
+          break;
+        }
+        stack.pop();
+        decoded = Object.fromEntries(top.out);
+      }
+    }
   }
 }
 

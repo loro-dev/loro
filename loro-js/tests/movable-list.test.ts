@@ -469,8 +469,8 @@ describe("MovableList cursors", () => {
     expect(d.getCursorPos(cursor)?.offset).toBe(1);
     list.move(1, 2);
     d.commit();
-    // "b"'s old list item was deleted by the move; the cursor now points at "c".
-    expect(d.getCursorPos(cursor)?.offset).toBe(1);
+    // Like Rust, a move leaves the old position unpointed so its cursor resolves to undefined.
+    expect(d.getCursorPos(cursor)).toBeUndefined();
     expect(list.toJSON()).toEqual(["a", "c", "b"]);
     const end = list.getCursor(3)!;
     expect(end.pos()).toBeUndefined();
@@ -568,7 +568,7 @@ describe("shallow imports", () => {
     a.getMovableList("list").push("b");
     a.commit();
     expect(a.getAllChanges().get("3")).toHaveLength(1);
-    expect(() => shallow.import(a.export({ mode: "update" }))).toThrow(/outdated/u);
+    expect(() => shallow.import(a.export({ mode: "update" }))).toThrow(/trimmed/u);
     expect(shallow.toJSON()).toEqual({ list: ["a", "x"] });
   });
 
@@ -581,7 +581,7 @@ describe("shallow imports", () => {
     const other = makeDoc(2);
     other.getMovableList("list").push("y");
     other.commit();
-    expect(() => shallow.import(other.export({ mode: "update" }))).toThrow(/outdated/u);
+    expect(() => shallow.import(other.export({ mode: "update" }))).toThrow(/trimmed/u);
     const next = makeDoc(4);
     exchangeUpdates(a, next);
     next.getMovableList("list").push("z");

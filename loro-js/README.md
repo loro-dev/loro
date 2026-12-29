@@ -155,33 +155,48 @@ The following paths are checked against the Rust implementation:
 - Map, list, movable-list, text/rich-text, tree, counter, nested-container, and
   mergeable-container state.
 - Concurrent Fugue text updates, concurrent container updates, and cursor bytes.
-- JSON update import/export and the postcard Awareness/EphemeralStore protocols.
+- Rust-parity `UndoManager` (`undo-diff.ts`, `undo-ownership.ts`, `undo-text-styles.ts`,
+  `movable-list-undo.ts`): ownership rules, Rule 3 losing concurrent writes, container
+  and element remapping, dead-step skipping, checkout fallback, rich-text style
+  recovery, reply commits, `groupStart`/`groupEnd`, `maxUndoBytes`/`usedBytes`, and
+  multi-peer MovableList identity undo.
+- RFC 9535 `JSONPath` parser/evaluator and conservative NFA `subscribeJsonpath()`.
+- JSON update import/export, `importBatchDetailed`, `deleteRootContainer`, shallow
+  snapshots with critical-root validation, mergeable containers, unknown containers,
+  and the postcard Awareness/EphemeralStore protocols (including depth limits,
+  saturating `i64` timestamps, FIFO reentrant delivery, and tombstone handling).
 - Rust-produced fixtures imported by TypeScript and TypeScript-produced fixtures
   imported by Rust.
 - Randomized multi-peer text and rich-text edits run side by side with the
   `loro-crdt` WASM build (`tests/richtext-differential.test.ts`): positions, deletes,
   marks with every expand mode, concurrency, checkout, snapshots, cursors, events,
-  and `revertTo`. Style anchors are text-sequence elements, as in Rust, so every op
-  position counts them.
+  `revertTo`, and concurrent undo/redo (`undoParity: true`).
+- Dual-runtime parity suites against the compiled `loro-crdt` Node.js WASM build:
+  `api-parity`, `container-parity`, `events-diff-parity`, `shallow-import-parity`,
+  `import-validation-parity`, `undo-parity`, `jsonpath-parity`, `ephemeral-parity`,
+  `differential/movable-list` (10 profiles including multi-peer undo), and
+  `differential-fuzz` (all containers in lockstep with Rust).
 
 This is not yet a claim of complete behavioral equivalence with every `loro-crdt`
 edge case. Important current limits are:
 
-- Legacy/outdated Loro update and snapshot modes are not decoded; use a current Loro
-  release to migrate them first.
+- Legacy/outdated Loro update and snapshot modes (v0.16 mode 1/2) are not decoded;
+  use a current Loro release to migrate them first.
 - Encoded updates and snapshots are wire-compatible, but their byte layout is not
   canonical. TypeScript output can differ byte-for-byte and be larger than Rust output.
-- Importing a snapshot into a document that already has history is less complete than
-  importing into a new document or using `LoroDoc.fromSnapshot()`.
-- `diff()` preserves parent-before-child ordering, but independent containers at the
-  same depth can appear in a different order than Rust's internal hash-map iteration.
-- `UndoManager` uses ID-span-based semantic undo for sequence edits, marks, and
-  common map/tree/counter changes. It does not transform an undo against later remote
-  edits like Rust's, and movable-list move/set undo still uses simplified behavior.
-- The hardest concurrent movable-list cases still use simplified metadata compared
-  with the Rust implementation.
-- `subscribeJsonpath()` deliberately uses broad invalidation, so its callback can have
-  false positives.
+- WASM/native memory-budget and allocator internals (`fromSnapshotPaged`,
+  `setMemoryBudget`, `setGlobalMemoryBudget`, `memoryStats`, `reclaimMemory`,
+  `setDecodedValueCacheLimit`, `setJsonCacheEnabled`, `freeHistoryCache`,
+  `freeDiffCalculator`, `compactChangeStore`) are not implemented.
+- `diff()` and multi-container undo/revert preserve parent-before-child ordering, but
+  independent containers at the same depth can appear in a different order than
+  Rust's internal `FxHashMap` iteration.
+- `subscribeJsonpath()` uses conservative event-path invalidation matching Rust's
+  implementation, so its callback can have false positives and can miss mutations
+  inside nested filter predicates (for example, `$.items[?@.nested.flag == true].title`
+  when `nested.flag` changes).
+- `JSONPath` mirrors Rust's current unimplemented errors for `match()`, `search()`,
+  and tree length/traversal.
 
 Treat the package as experimental when data can be produced by untrusted or older
 clients. Keep a `loro-crdt` interoperability test for the formats and operations your
@@ -206,6 +221,10 @@ can read differently after the upgrade:
   resolves one character earlier, whatever the characters are (on `abc`, the end
   cursor is at 3 in 0.2 and 2 in 0.3; a side-1 cursor on `b` at 2 and 1). Other
   cursors resolve as before. Get new cursors from the upgraded document.
+- **`LoroTreeNode` nullable return types.** To match `loro-crdt` WASM,
+  `children()`, `index()`, and `getLastMoveId()` now return `| undefined` when a
+  node has no children, is deleted, or is missing. Update strict TypeScript
+  callers to handle `undefined` explicitly.
 
 Documents also edited by `loro-crdt` peers already disagreed with Rust in these cases;
 0.3 makes them agree.

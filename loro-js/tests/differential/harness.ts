@@ -248,19 +248,13 @@ export function canonicalDiff(diff: unknown): unknown {
 }
 
 /**
- * Normalizes an event batch for comparison. Two known differences unrelated to
- * the data model are folded away:
- *
- * - Rust labels checkout events with origin `"checkout"`; loro.js leaves the
- *   origin empty.
- * - Rust commits both undo and redo with origin `"undo"`; loro.js uses
- *   `"redo"` for redo.
+ * Normalizes an event batch for comparison without folding away origins:
+ * checkout uses origin `"checkout"`, and both undo and redo use origin `"undo"`.
  */
 export function canonicalBatch(batch: LoroEventBatch): CanonicalBatch {
-  const origin = batch.by === "checkout" ? "" : (batch.origin ?? "");
   return {
     by: batch.by,
-    origin: origin === "redo" ? "undo" : origin,
+    origin: batch.origin ?? "",
     events: batch.events
       .map((event) => ({
         target: event.target,

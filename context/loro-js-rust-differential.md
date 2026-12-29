@@ -1,6 +1,6 @@
 # loro-js Differential Tests Against Rust
 
-Verified against code 2026-09-29.
+Verified against code 2026-12-29.
 
 `loro-js/tests/richtext-differential.test.ts` runs random multi-peer Text
 scenarios in loro.js and in Rust (`loro-crdt`, nodejs WASM build) side by side
@@ -63,9 +63,11 @@ events must rebuild the loro.js state; Rust events are not checked (see below).
 
 `revertTo` must produce the same state on forks of both runtimes, but its ops
 may differ, so the replica runs it in one runtime and the other imports the
-change. Undo/redo run in loro.js and Rust imports the result: loro.js's
-`UndoManager` does not transform against remote edits like Rust's, so exact undo
-parity is only an option (`undoParity`).
+change. `tests/richtext-differential.test.ts` also runs `undoParity: true`
+suites for both rich text and plain text (with `movableList: false`,
+`revert: false`, `crossRuntimeSync: false`, `compareOps: false` so peers stay
+synchronized step by step); on 2026-12-29, `LORO_DIFF_SEEDS=60` passed 150/150
+tests (including 30 rich-text and 30 plain-text concurrent undo/redo seeds).
 
 ## Shrinking a failure
 

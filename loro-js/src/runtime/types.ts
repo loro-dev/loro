@@ -21,6 +21,79 @@ export interface OpId {
   readonly counter: number;
 }
 
+export interface ElemId {
+  readonly peer: PeerID;
+  readonly lamport: number;
+}
+
+export type ContainerTreeTextFormat = "plain" | "delta";
+export interface ContainerTreeOptions<
+  T extends ContainerTreeTextFormat = ContainerTreeTextFormat,
+> {
+  text?: T;
+}
+export interface DocumentContainerTreeOptions<
+  T extends ContainerTreeTextFormat = ContainerTreeTextFormat,
+> extends ContainerTreeOptions<T> {
+  roots?: readonly string[];
+}
+export type ValueNode = { type: "Value"; value: Value };
+export type ContainerTreeNode<
+  T extends ContainerTreeTextFormat = ContainerTreeTextFormat,
+> = ContainerNode<T> | ValueNode;
+export type ContainerNode<T extends ContainerTreeTextFormat = ContainerTreeTextFormat> =
+  | { type: "Map"; cid: ContainerID; value: Record<string, ContainerTreeNode<T>> }
+  | { type: "List"; cid: ContainerID; value: ContainerTreeNode<T>[] }
+  | { type: "MovableList"; cid: ContainerID; value: ContainerTreeNode<T>[] }
+  | {
+      type: "Text";
+      cid: ContainerID;
+      value: T extends "delta" ? Delta<string>[] : string;
+    }
+  | { type: "Tree"; cid: ContainerID; value: TreeNodeSnapshot<T>[] }
+  | { type: "Counter"; cid: ContainerID; value: number };
+export interface TreeNodeSnapshot<
+  T extends ContainerTreeTextFormat = ContainerTreeTextFormat,
+> {
+  id: TreeID;
+  parent: TreeID | null;
+  index: number;
+  fractional_index: string;
+  meta: Extract<ContainerNode<T>, { type: "Map" }>;
+  children: TreeNodeSnapshot<T>[];
+}
+export interface ContainerTreeSlice<
+  T extends ContainerTreeTextFormat = ContainerTreeTextFormat,
+> {
+  cid: ContainerID;
+  start: number;
+  totalLength: number;
+  items: ContainerTreeNode<T>[];
+}
+export type ContainerTreeText<O> = O extends {
+  text: infer T extends ContainerTreeTextFormat;
+}
+  ? T
+  : O extends { text?: infer T }
+    ? Extract<T, ContainerTreeTextFormat> | "plain"
+    : "plain";
+export type DocumentContainerTree<O> = O extends {
+  roots: readonly (infer R extends string)[];
+}
+  ? Partial<Record<R, ContainerNode<ContainerTreeText<O>>>>
+  : Record<string, ContainerNode<ContainerTreeText<O>>>;
+
+export type ImportBlobOutcome =
+  | { readonly type: "imported"; readonly status: ImportStatus }
+  | { readonly type: "failed"; readonly error: string }
+  | { readonly type: "rolledBack" };
+
+export interface ImportBatchDetail {
+  readonly blobs: ImportBlobOutcome[];
+  readonly status: ImportStatus;
+  readonly rollbackError: string | null;
+}
+
 export type Frontiers = OpId[];
 
 export type Value =
@@ -32,6 +105,11 @@ export type Value =
   | Uint8Array
   | readonly Value[]
   | undefined;
+
+export type ValueWithContainerID = {
+  cid: ContainerID;
+  value: Value;
+};
 
 export type Delta<T> =
   | { readonly insert: T; readonly attributes?: Readonly<Record<string, Value>> }
@@ -168,12 +246,13 @@ export interface UndoItemValue {
 export interface UndoConfig {
   readonly mergeInterval?: number;
   readonly maxUndoSteps?: number;
+  readonly maxUndoBytes?: number;
   readonly excludeOriginPrefixes?: string[];
   readonly onPush?: (
     isUndo: boolean,
     counterRange: CounterSpan,
     event?: LoroEventBatch,
-  ) => UndoItemValue | undefined;
+  ) => { readonly value: Value; readonly cursors?: Cursor[] } | undefined;
   readonly onPop?: (
     isUndo: boolean,
     value: UndoItemValue,

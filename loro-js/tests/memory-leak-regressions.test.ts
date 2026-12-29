@@ -176,6 +176,7 @@ describe("memory leak regressions", () => {
     const child = ml.insertContainer(0, new LoroMap());
     child.set("k", 1);
     docA.commit();
+    vi.advanceTimersByTime(2000);
     ml.delete(0, 1);
     docA.commit();
     expect(undo._trackedRangeCount()).toBeGreaterThan(0);
