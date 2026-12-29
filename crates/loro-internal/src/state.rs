@@ -643,13 +643,22 @@ enum EventTarget {
 pub(crate) enum Recording {
     #[default]
     Events,
+    /// For [`LoroDoc::diff`](crate::LoroDoc::diff): what events report, but net.
+    Diff,
     Revert,
     History,
 }
 
 impl Recording {
     fn changes_only(&self) -> bool {
-        !matches!(self, Self::Events)
+        !matches!(self, Self::Events | Self::Diff)
+    }
+
+    /// The diff is applied as new ops, so it must not have what happened only between the
+    /// two versions: each revert would write those steps again, and the next one would
+    /// have to go through them too.
+    pub(crate) fn is_net(&self) -> bool {
+        matches!(self, Self::Diff | Self::Revert)
     }
 
     fn retains(&self, recovery: Recovery, by_import: bool) -> bool {
@@ -2250,7 +2259,7 @@ impl DocState {
         }
     }
 
-    fn recording(&self) -> &Recording {
+    pub(crate) fn recording(&self) -> &Recording {
         self.event_recorder
             .explicit
             .as_ref()

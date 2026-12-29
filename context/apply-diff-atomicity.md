@@ -27,7 +27,7 @@ A stale tree diff used to panic on a parent the doc doesn't have
 
 ## How it works
 
-`LoroDoc::apply_diff_all_or_nothing` runs the batch in the current transaction,
+`LoroDoc::all_or_nothing` runs the batch in the current transaction,
 after any uncommitted edits, which must survive a rollback. Committing them first would have been simpler, but it
 turns N `apply_diff` calls before one `commit` into N commits (N events, N undo
 steps).

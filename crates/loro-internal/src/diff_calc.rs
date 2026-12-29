@@ -111,6 +111,9 @@ pub struct DiffCalculator {
     concurrent_import_cache: Option<ConcurrentImportCache>,
     access_tick: u64,
     retain_mode: DiffCalculatorRetainMode,
+    /// Report how the two versions of a tree differ rather than each op between them.
+    /// Set for the diffs that are written back as ops (`Recording::is_net`).
+    pub(crate) net_tree_diffs: bool,
 }
 
 #[derive(Debug)]
@@ -167,6 +170,8 @@ pub(crate) struct DiffCalcVersionInfo<'a> {
     /// nothing above it is concurrent with anything below it. See
     /// `OpLog::try_iter_from_replay_base_causally`.
     replay_base_is_critical: bool,
+    /// See [`DiffCalculator::net_tree_diffs`].
+    net_tree_diffs: bool,
 }
 
 impl DiffCalcVersionInfo<'_> {
@@ -212,6 +217,7 @@ impl DiffCalculator {
             } else {
                 DiffCalculatorRetainMode::Once { used: false }
             },
+            net_tree_diffs: false,
         }
     }
 
@@ -439,6 +445,7 @@ impl DiffCalculator {
                                 to_frontiers: after_frontiers,
                                 replay_base_vv: &cache.base_vv,
                                 replay_base_is_critical: true,
+                                net_tree_diffs: false,
                             };
                             let mut ordered: Vec<_> = changed
                                 .into_iter()
@@ -763,6 +770,7 @@ impl DiffCalculator {
             to_frontiers: after_frontiers,
             replay_base_vv: &replay_base,
             replay_base_is_critical,
+            net_tree_diffs: self.net_tree_diffs,
         };
         let should_capture_cache = capture_concurrent_cache
             && is_once

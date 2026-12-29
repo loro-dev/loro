@@ -167,7 +167,8 @@ over graceful degradation.
   each new op still covers `base_vv` before trusting the cached base. The tree
   calculator's cache transitions:
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
-  Which tree diff modes carry raw ops, and how tree events are built for each:
+  Which tree diff modes carry raw ops, how tree events are built for each, and why
+  `revert_to`/`diff` must use net diffs (`tree/net.rs`), not the steps in between:
   [../../context/tree-events.md](../../context/tree-events.md).
 - `src/undo/tree_revive.rs`, `txn.rs` `tree_op_inverse`, the tree arm of
   `Handler::apply_diff`: a deleted tree node comes back as it is; never append a

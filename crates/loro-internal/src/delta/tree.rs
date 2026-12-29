@@ -67,6 +67,9 @@ impl TreeDiff {
 #[derive(Clone, Default)]
 pub struct TreeDelta {
     pub(crate) diff: Vec<TreeDeltaItem>,
+    /// The items lead from one version to the other directly instead of following the
+    /// history between them. A move that leaves its node in place gets no event.
+    pub(crate) net: bool,
 }
 
 impl Debug for TreeDelta {

@@ -1,6 +1,6 @@
 # Tree Events
 
-Verified against code 2026-11-23.
+Verified against code 2026-12-29.
 
 Tree events (`TreeExternalDiff::{Create, Move, Delete}`) describe only the
 alive tree, the nodes reachable from the root. Applied in order, the events of
@@ -53,6 +53,47 @@ The raw path only runs when the op log has no concurrency with the current
 state (`Linear`), or when the new ops all follow the state's version
 (`ImportGreaterUpdates`), for example a peer that only receives updates. Two-
 or three-peer repros that sync both ways usually take the `Checkout` path.
+
+## Net diffs
+
+`revert_to` and `LoroDoc::diff` (`Recording::is_net`) report how two versions of
+a tree differ, not each op between them. `TreeDiffCalculator` then records only
+the old placement of the nodes the transition touched (`Record::OldPlacements`)
+and `net_items` (`diff_calc/tree/net.rs`) builds the items from the two trees.
+Checkout and import events and undo's own checkouts still step through the ops.
+
+Until 2026-12-29 they stepped as well. A node created and deleted between the two
+versions came as `Create` + `Delete`, and `revert_to` wrote both as ops. The next
+revert had to go back through those too, so the ops doubled with each one
+(1, 3, 7, ..., 65535 after 16), even with the document already at the target.
+
+The rules of the events above hold, and in addition:
+
+- A node that is in the same place in both versions has no item, whatever
+  happened in between, so its metadata is reported as a plain change.
+- Each other node has one item at most. New places come before deletions, and
+  parents before children, so no step makes a cycle (a parent and child that trade
+  places) or deletes a node that survives elsewhere.
+- One exception: a hidden child that the target lacks, below a deleted node that
+  the target shows. Moving the parent back brings the child back, so it has a
+  `Create` and a `Delete`. The deletion is written once; after it the child is
+  deleted by itself and does not come back again.
+- `TreeDelta::net` makes the state drop the event of a move that only changes
+  which op placed the node.
+
+The order of siblings with the same fractional index (two peers created a node at
+the same place) comes from the ops that placed them. A revert writes new ops, so
+`revert_to` reads these groups at the target (`tied_tree_siblings`) and places the
+siblings that belong behind a rewritten one again
+(`TreeHandler::restore_tied_order`). `apply_diff` does not do this.
+
+What does not grow, and was left as it is: undo and redo. A step only covers its own
+ops, so a node it creates and deletes costs the same ops each time. Text and map
+changes are compared by op rather than by value: reverting to the same version
+twice writes the same map value or text again, a constant number of ops.
+
+Tests: `crates/loro/tests/tree_revert_op_count.rs`
+(`TREE_REVERT_SEEDS=0..3000` for a wider sweep).
 
 ## Re-sent metadata is not a change
 

@@ -2270,15 +2270,66 @@ impl LoroDoc {
         // TODO: test when the doc is readonly
         // TODO: test when the doc is detached but enabled editing
         let f = self.state_frontiers();
-        let diff = self.diff_events(&f, target, Recording::Revert)?;
+        let mut tied = Vec::new();
+        let diff = self.diff_events_at_target(&f, target, Recording::Revert, |events| {
+            tied = self.tied_tree_siblings(events)
+        })?;
         // This doc kept the state of the mergeable children and of the tree nodes the
         // target re-activates, so apply their actual changes rather than the full states
         // `diff` reports.
-        self.apply_diff_all_or_nothing(
-            DiffBatch::from_changes(diff),
-            &mut Default::default(),
-            false,
-        )
+        self.all_or_nothing(|| {
+            let remap = &mut Default::default();
+            self._apply_diff(DiffBatch::from_changes(diff), remap, false)?;
+            self.restore_tied_tree_siblings(tied, remap)
+        })
+    }
+
+    /// The groups of siblings with the same fractional index that the tree diffs in
+    /// `events` place a node in, in the order they have now, at the target of the diffs.
+    fn tied_tree_siblings(
+        &self,
+        events: &[DocDiff],
+    ) -> Vec<(ContainerID, Vec<loro_common::TreeID>)> {
+        let mut groups = Vec::new();
+        for container in events.iter().flat_map(|e| e.diff.iter()) {
+            let crate::event::Diff::Tree(diff) = &container.diff else {
+                continue;
+            };
+            let mut state = self.state.lock();
+            state.with_state(container.idx, |state| {
+                let tree = state.as_tree_state().unwrap();
+                let mut seen = FxHashSet::default();
+                for item in diff.iter() {
+                    if seen.contains(&item.target) {
+                        continue;
+                    }
+                    let group = tree.siblings_at_same_position(&item.target);
+                    seen.extend(group.iter().copied());
+                    if group.len() > 1 {
+                        groups.push((container.id.clone(), group));
+                    }
+                }
+            });
+        }
+        groups
+    }
+
+    fn restore_tied_tree_siblings(
+        &self,
+        groups: Vec<(ContainerID, Vec<loro_common::TreeID>)>,
+        remap: &FxHashMap<ContainerID, ContainerID>,
+    ) -> LoroResult<()> {
+        for (tree, mut siblings) in groups {
+            let (tree, _) = resolve_container_remap(tree, remap);
+            let Some(Handler::Tree(tree)) = self.get_handler(tree) else {
+                continue;
+            };
+            for node in &mut siblings {
+                crate::handler::remap_tree_id(node, remap);
+            }
+            tree.restore_tied_order(&siblings)?;
+        }
+        Ok(())
     }
 
     /// Calculate the diff between two versions so that apply diff on a will make the state same as b.
@@ -2286,7 +2337,7 @@ impl LoroDoc {
     /// NOTE: This method will make the doc enter the **detached mode**.
     // FIXME: This method needs testing (no event should be emitted during processing this)
     pub fn diff(&self, a: &Frontiers, b: &Frontiers) -> LoroResult<DiffBatch> {
-        let mut batch = DiffBatch::new(self.diff_events(a, b, Recording::Events)?);
+        let mut batch = DiffBatch::new(self.diff_events(a, b, Recording::Diff)?);
         batch.full_state = true;
         Ok(batch)
     }
@@ -2468,6 +2519,11 @@ impl LoroDoc {
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
     ) -> LoroResult<()> {
+        self.all_or_nothing(|| self._apply_diff(diff, container_remap, skip_unreachable))
+    }
+
+    /// Run `write`, which adds ops to the current transaction, and take them back if it fails.
+    fn all_or_nothing(&self, write: impl FnOnce() -> LoroResult<()>) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
@@ -2483,7 +2539,7 @@ impl LoroDoc {
         self.touch_access_tick();
         let linear_before = wasm_linear_memory_bytes();
         let scope = self.begin_apply_diff_scope();
-        let mut result = self._apply_diff(diff, container_remap, skip_unreachable);
+        let mut result = write();
         if result.is_ok() {
             let guard = self.txn.lock();
             if let Some(txn) = guard.as_ref() {
@@ -4455,14 +4511,11 @@ impl LoroDoc {
             ));
         };
 
-        let (diff, diff_mode) = calc.try_calc_diff_internal(
-            &oplog,
-            &before,
-            &state.frontiers,
-            after,
-            &frontiers,
-            None,
-        )?;
+        calc.net_tree_diffs = state.recording().is_net();
+        let diff =
+            calc.try_calc_diff_internal(&oplog, &before, &state.frontiers, after, &frontiers, None);
+        calc.net_tree_diffs = false;
+        let (diff, diff_mode) = diff?;
         self.set_detached(true);
         // A forward checkout can revive map/list children queried while state
         // lagged behind history, even when the public event is an import.

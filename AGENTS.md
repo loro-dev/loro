@@ -101,8 +101,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/text-delta-chunking.md](context/text-delta-chunking.md).
 - Tree diff cache transitions and why their lamport window comes from the two
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
-- Tree event invariants (revived subtrees get `Create`s) and the two event
-  paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Tree event invariants (revived subtrees get `Create`s), the two event
+  paths, diff-calculator vs raw ops, and the net diffs of `revert_to` and `diff`: [context/tree-events.md](context/tree-events.md).
 - Undo/redo of tree deletions: the subtree comes back as it is with one move,
   recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
   already has; which tree items an undo applies next to a peer's moves:
