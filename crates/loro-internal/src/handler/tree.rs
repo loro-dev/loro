@@ -600,6 +600,40 @@ impl TreeHandler {
         Ok(true)
     }
 
+    /// Puts `siblings`, which share a parent and a fractional index, in this order.
+    ///
+    /// The ops that placed them decide it, so a node that was moved back comes after the
+    /// others. Those that belong behind it are placed again where they are.
+    pub(crate) fn restore_tied_order(&self, siblings: &[TreeID]) -> LoroResult<()> {
+        let MaybeDetached::Attached(a) = &self.inner else {
+            unreachable!();
+        };
+        let mut last = None;
+        let mut rewrite = false;
+        for &target in siblings {
+            let placed_by =
+                a.with_state(|s| s.as_tree_state().unwrap().get_last_move_idlp(&target));
+            rewrite |= placed_by <= last;
+            last = placed_by;
+            if !rewrite {
+                continue;
+            }
+            let (Some(parent), Some(position), Some(old_index)) = (
+                self.get_node_parent(&target),
+                self.get_position_by_tree_id(&target),
+                self.get_index_by_tree_id(&target),
+            ) else {
+                return Err(LoroTreeError::TreeNodeDeletedOrNotExist(target).into());
+            };
+            // It leaves its old place first.
+            let index = self.index_for_position(&parent, &position) - 1;
+            a.with_txn(|txn| {
+                self.mov_with_position(a, txn, target, parent, index, position, old_index)
+            })?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_generated_position(
         &self,

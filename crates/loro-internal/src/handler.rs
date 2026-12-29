@@ -267,6 +267,19 @@ fn visit_detached_graph(
     Ok(())
 }
 
+/// The node that stands for `id` in this document, if the batch or an undo recreated it.
+pub(crate) fn remap_tree_id(
+    id: &mut TreeID,
+    container_remap: &FxHashMap<ContainerID, ContainerID>,
+) {
+    let (map_id, remapped) =
+        crate::loro::resolve_container_remap(id.associated_meta_container(), container_remap);
+    if remapped {
+        let (peer, counter, _) = map_id.as_normal().unwrap();
+        *id = TreeID::new(*peer, *counter);
+    }
+}
+
 fn ensure_no_regular_container_value(value: &LoroValue) -> LoroResult<()> {
     // Fast path: scalar values can never transitively hold a container, so we
     // skip the heap allocation + traversal below. This is the common case on
@@ -1724,19 +1737,6 @@ impl Handler {
                 x.apply_delta(delta, container_remap)?;
             }
             Self::Tree(x) => {
-                fn remap_tree_id(
-                    id: &mut TreeID,
-                    container_remap: &FxHashMap<ContainerID, ContainerID>,
-                ) {
-                    let (map_id, remapped) = crate::loro::resolve_container_remap(
-                        id.associated_meta_container(),
-                        container_remap,
-                    );
-                    if remapped {
-                        let (peer, counter, _) = map_id.as_normal().unwrap();
-                        *id = TreeID::new(*peer, *counter);
-                    }
-                }
                 let tree_diff = expect_diff!(Tree, "tree");
                 // In an undo/redo step a move that puts a node back restores
                 // an earlier op's placement, and is recorded so.

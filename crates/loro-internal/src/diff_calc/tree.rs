@@ -19,6 +19,8 @@ use crate::{
 
 use super::{DiffCalcVersionInfo, DiffCalculatorMemory, DiffCalculatorTrait, DiffMode};
 
+mod net;
+
 #[derive(Debug)]
 pub(crate) struct TreeDiffCalculator {
     container: ContainerIdx,
@@ -28,8 +30,8 @@ pub(crate) struct TreeDiffCalculator {
 #[derive(Debug)]
 enum TreeDiffCalculatorMode {
     Crdt,
-    Linear(TreeDelta),
-    ImportGreaterUpdates(TreeDelta),
+    Linear(Vec<TreeDeltaItem>),
+    ImportGreaterUpdates(Vec<TreeDeltaItem>),
 }
 
 impl DiffCalculatorTrait for TreeDiffCalculator {
@@ -37,9 +39,9 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
         self.mode = match mode {
             DiffMode::Checkout | DiffMode::Import => TreeDiffCalculatorMode::Crdt,
             DiffMode::ImportGreaterUpdates => {
-                TreeDiffCalculatorMode::ImportGreaterUpdates(TreeDelta::default())
+                TreeDiffCalculatorMode::ImportGreaterUpdates(Vec::new())
             }
-            DiffMode::Linear => TreeDiffCalculatorMode::Linear(TreeDelta::default()),
+            DiffMode::Linear => TreeDiffCalculatorMode::Linear(Vec::new()),
         };
     }
 
@@ -86,7 +88,7 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
                 },
             ),
         };
-        delta.diff.push(TreeDeltaItem {
+        delta.push(TreeDeltaItem {
             target,
             action,
             last_effective_move_op_id: id_full,
@@ -104,6 +106,10 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
         info: DiffCalcVersionInfo,
         on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
+        if info.net_tree_diffs {
+            // The raw ops of the linear modes are steps too.
+            self.mode = TreeDiffCalculatorMode::Crdt;
+        }
         match &mut self.mode {
             TreeDiffCalculatorMode::Crdt => {
                 let diff = self.diff(oplog, info);
@@ -118,17 +124,27 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
                 (InternalDiff::Tree(diff), DiffMode::Checkout)
             }
             TreeDiffCalculatorMode::Linear(ans) => {
-                (InternalDiff::Tree(std::mem::take(ans)), DiffMode::Linear)
+                let diff = std::mem::take(ans);
+                (
+                    InternalDiff::Tree(TreeDelta { diff, net: false }),
+                    DiffMode::Linear,
+                )
             }
             TreeDiffCalculatorMode::ImportGreaterUpdates(ans) => {
                 let mut ans = std::mem::take(ans);
-                loro_common::compact_sort::sort_unstable_by_key(&mut ans.diff, |a| {
+                loro_common::compact_sort::sort_unstable_by_key(&mut ans, |a| {
                     (
                         a.last_effective_move_op_id.lamport,
                         a.last_effective_move_op_id.peer,
                     )
                 });
-                (InternalDiff::Tree(ans), DiffMode::ImportGreaterUpdates)
+                (
+                    InternalDiff::Tree(TreeDelta {
+                        diff: ans,
+                        net: false,
+                    }),
+                    DiffMode::ImportGreaterUpdates,
+                )
             }
         }
     }
@@ -157,23 +173,35 @@ impl TreeDiffCalculator {
                 info.from_vv,
                 || self.get_max_lamport_by_frontiers(info.from_frontiers, oplog),
                 oplog,
-                None,
+                Record::Nothing,
             );
             debug_assert_eq!(&tree_cache.current_vv, info.from_vv);
             let mut diffs = Vec::new();
+            let mut old_placements = FxHashMap::default();
+            let record = if info.net_tree_diffs {
+                Record::OldPlacements(&mut old_placements)
+            } else {
+                Record::Steps(&mut diffs)
+            };
             Self::transition_cache(
                 &mut tree_cache,
                 ops,
                 info.to_vv,
                 || self.get_max_lamport_by_frontiers(info.to_frontiers, oplog),
                 oplog,
-                Some(&mut diffs),
+                record,
             );
-            TreeDelta { diff: diffs }
+            if info.net_tree_diffs {
+                diffs = net::net_items(&tree_cache, old_placements);
+            }
+            TreeDelta {
+                diff: diffs,
+                net: info.net_tree_diffs,
+            }
         })
     }
 
-    /// Moves `tree_cache` to `to`, optionally recording diffs into `diffs`.
+    /// Moves `tree_cache` to `to`, recording what `record` asks for.
     ///
     /// CORRECTNESS: `effected` (the cycle check) of each cached op depends on
     /// every op ordered before it, so the cache must always hold ops applied in
@@ -189,12 +217,12 @@ impl TreeDiffCalculator {
         to: &VersionVector,
         to_max_lamport: impl FnOnce() -> Lamport,
         oplog: &OpLog,
-        mut diffs: Option<&mut Vec<TreeDeltaItem>>,
+        mut record: Record,
     ) {
-        let s = if diffs.is_some() {
-            tracing::span!(tracing::Level::INFO, "checkout_diff")
-        } else {
+        let s = if matches!(record, Record::Nothing) {
             tracing::span!(tracing::Level::INFO, "checkout")
+        } else {
+            tracing::span!(tracing::Level::INFO, "checkout_diff")
         };
         let _e = s.enter();
         if to == &tree_cache.current_vv {
@@ -214,12 +242,22 @@ impl TreeDiffCalculator {
             else {
                 continue;
             };
-            let Some(diffs) = diffs.as_deref_mut() else {
-                continue;
-            };
             if !op.effected {
                 continue;
             }
+            let diffs = match &mut record {
+                Record::Nothing => continue,
+                Record::OldPlacements(old) => {
+                    // Newest first: the first one placed the node in the old version.
+                    old.entry(op.op.target()).or_insert_with(|| net::Placement {
+                        parent: op.op.parent_id(),
+                        position: op.op.fractional_index(),
+                        id: op.id,
+                    });
+                    continue;
+                }
+                Record::Steps(diffs) => diffs,
+            };
             let (old_parent, position, last_effective_move_op_id) =
                 tree_cache.get_parent_with_id(op.op.target());
             tree_cache.push_diff_item(
@@ -246,20 +284,34 @@ impl TreeDiffCalculator {
                 op: op.value.clone(),
                 effected: false,
             };
-            if let Some(diffs) = diffs.as_deref_mut() {
-                let old_parent = tree_cache.get_parent_only(op.op.target());
-                if tree_cache.apply(op.clone()) {
-                    tree_cache.push_diff_item(
-                        diffs,
-                        op.op.target(),
-                        op.op.parent_id(),
-                        old_parent,
-                        op.id,
-                        op.op.fractional_index(),
-                    );
+            match &mut record {
+                Record::Nothing => {
+                    tree_cache.apply(op);
                 }
-            } else {
-                tree_cache.apply(op);
+                Record::OldPlacements(old) => {
+                    let target = op.op.target();
+                    if old.contains_key(&target) {
+                        tree_cache.apply(op);
+                    } else {
+                        let placement = tree_cache.placement(target);
+                        if tree_cache.apply(op) {
+                            old.insert(target, placement);
+                        }
+                    }
+                }
+                Record::Steps(diffs) => {
+                    let old_parent = tree_cache.get_parent_only(op.op.target());
+                    if tree_cache.apply(op.clone()) {
+                        tree_cache.push_diff_item(
+                            diffs,
+                            op.op.target(),
+                            op.op.parent_id(),
+                            old_parent,
+                            op.id,
+                            op.op.fractional_index(),
+                        );
+                    }
+                }
             }
         }
 
@@ -273,6 +325,15 @@ impl TreeDiffCalculator {
             .max()
             .unwrap_or(Lamport::MAX)
     }
+}
+
+/// What [`TreeDiffCalculator::transition_cache`] records on its way.
+enum Record<'a> {
+    Nothing,
+    /// What each op that is retreated or applied does to the tree.
+    Steps(&'a mut Vec<TreeDeltaItem>),
+    /// Where the nodes such an op moves were before the transition.
+    OldPlacements(&'a mut FxHashMap<TreeID, net::Placement>),
 }
 
 impl TreeOpGroup {
@@ -291,7 +352,7 @@ impl TreeOpGroup {
             to,
             to_max_lamport,
             oplog,
-            None,
+            Record::Nothing,
         );
         tree_cache
     }
@@ -731,7 +792,7 @@ impl DiffCalculatorMemory for TreeDiffCalculator {
             TreeDiffCalculatorMode::Crdt => 0,
             TreeDiffCalculatorMode::Linear(delta)
             | TreeDiffCalculatorMode::ImportGreaterUpdates(delta) => {
-                delta.diff.capacity() * std::mem::size_of::<TreeDeltaItem>()
+                delta.capacity() * std::mem::size_of::<TreeDeltaItem>()
             }
         };
         std::mem::size_of::<Self>().saturating_add(mode_bytes)

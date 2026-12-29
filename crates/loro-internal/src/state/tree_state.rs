@@ -1084,6 +1084,31 @@ impl TreeState {
         self.trees.get(id).map(|x| x.last_move_op.id())
     }
 
+    /// The siblings that share `id`'s fractional index, in order and including it. The
+    /// ops that placed them decide their order. Empty when `id` is not alive.
+    pub(crate) fn siblings_at_same_position(&self, id: &TreeID) -> Vec<TreeID> {
+        let siblings = self
+            .parent(id)
+            .filter(|_| self.is_node_deleted(id) == Some(false))
+            .and_then(|p| self.children.get(&p));
+        let Some((siblings, index)) =
+            siblings.and_then(|x| x.get_index_by_child_id(id).map(|i| (x, i)))
+        else {
+            return Vec::new();
+        };
+        let position = &siblings.get_node_position_at(index).unwrap().position;
+        let same = |i: &usize| {
+            siblings
+                .get_node_position_at(*i)
+                .is_some_and(|x| &x.position == position)
+        };
+        let start = (0..index).rev().take_while(same).last().unwrap_or(index);
+        (start..)
+            .take_while(same)
+            .map(|i| siblings.get_id_at(i).unwrap())
+            .collect()
+    }
+
     /// The move that places the node now.
     pub(crate) fn get_last_move_idlp(&self, id: &TreeID) -> Option<IdLp> {
         self.trees.get(id).map(|x| x.last_move_op.idlp())
@@ -1433,7 +1458,9 @@ impl TreeState {
                     });
                 }
                 TreeInternalDiff::Move { parent, position } => {
-                    let old_parent = self.trees.get(&target).unwrap().parent;
+                    let old = self.trees.get(&target).unwrap();
+                    let old_parent = old.parent;
+                    let same_position = old.position.as_ref() == Some(position);
                     let old_index = self.get_index_by_tree_id(&target);
                     let was_alive = !self.is_node_deleted(&target).unwrap();
                     self.mov(target, *parent, last_move_op, Some(position.clone()), false)?;
@@ -1441,6 +1468,15 @@ impl TreeState {
                         continue;
                     }
                     let index = self.get_index_by_tree_id(&target).unwrap();
+                    if tree.net
+                        && was_alive
+                        && old_parent == *parent
+                        && old_index == Some(index)
+                        && same_position
+                    {
+                        // Another op put it in the same place.
+                        continue;
+                    }
                     let action = if was_alive {
                         TreeExternalDiff::Move {
                             parent: *parent,
@@ -1491,12 +1527,7 @@ impl TreeState {
                         }
                     }
                     if let Some(node) = self.trees.remove(&target) {
-                        if !node.parent.is_deleted() {
-                            self.children
-                                .get_mut(&node.parent)
-                                .unwrap()
-                                .delete_child(&target);
-                        }
+                        self.try_delete_position_cache(&node.parent, &target);
                     }
                 }
             }
