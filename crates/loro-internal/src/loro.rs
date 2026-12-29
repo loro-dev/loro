@@ -5298,9 +5298,8 @@ impl LoroDoc {
         ids: &[ID],
         f: &mut dyn FnMut(ChangeMeta) -> ControlFlow<()>,
     ) -> Result<(), ChangeTravelError> {
-        let (options, guard) = self.implicit_commit_then_stop();
-        let notifications = self.take_deferred_notifications();
-        drop(guard);
+        // Only commit: `f` is user code, so neither a lock nor an event waits for it.
+        self.with_barrier(|| {});
         struct PendingNode(ChangeMeta);
         impl PartialEq for PendingNode {
             fn eq(&self, other: &Self) -> bool {
@@ -5367,8 +5366,6 @@ impl LoroDoc {
 
             Ok(())
         })();
-        self.renew_txn_if_auto_commit(options);
-        self.notify_deferred(notifications);
         ans
     }
 
@@ -8679,8 +8676,9 @@ impl Drop for TxnBarrierGuard<'_> {
     fn drop(&mut self) {
         if let Some(txn) = self.txn.take() {
             let options = self.options.take();
+            // Taken also after a panic, or their turns would hold back later events.
+            let notifications = self.doc.take_deferred_notifications();
             if !std::thread::panicking() {
-                let notifications = self.doc.take_deferred_notifications();
                 self.doc._renew_txn_if_auto_commit_with_guard(options, txn);
                 self.doc.notify_deferred(notifications);
             }

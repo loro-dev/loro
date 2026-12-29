@@ -1530,3 +1530,40 @@ fn a_panic_in_the_last_implicit_commit_does_not_hold_its_event_back() {
         );
     });
 }
+
+/// The callback of a traversal is user code too: it can edit the document, and a panic in it
+/// neither loses an event nor stops later edits.
+#[test]
+fn the_callback_of_a_traversal_can_edit_and_panic() {
+    must_return("travel", || {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        edit(&doc, "a");
+        let (commits, events) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let commits2 = commits.clone();
+        let _pre = doc.subscribe_pre_commit(Box::new(move |_| {
+            commits2.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        let (doc2, events2) = (doc.clone(), events.clone());
+        let _root = doc.subscribe_root(Arc::new(move |_| {
+            let n = events2.fetch_add(1, Ordering::SeqCst) as i64;
+            doc2.get_map("m").insert("revision", n).unwrap();
+        }));
+        doc.get_text("t").insert(0, "b").unwrap();
+        let ids = [loro::ID::new(1, 0)];
+        let travel = AssertUnwindSafe(|| {
+            doc.travel_change_ancestors(&ids, &mut |_| {
+                doc.get_text("t").insert(0, "c").unwrap();
+                panic!("from the callback")
+            })
+        });
+        assert!(catch_unwind(travel).is_err());
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            commits.load(Ordering::SeqCst)
+        );
+        edit(&doc, "d");
+        assert_eq!(doc.get_text("t").to_string(), "dcba");
+    });
+}
