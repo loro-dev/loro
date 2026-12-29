@@ -64,6 +64,8 @@ pub mod id;
 #[cfg(feature = "jsonpath")]
 pub mod jsonpath;
 pub mod kv_store;
+mod last_handle;
+pub use last_handle::{drop_except_last_handles, LastHandles};
 pub mod loro;
 pub mod memory;
 pub mod op;
@@ -294,6 +296,15 @@ impl Drop for LoroDoc {
                         continue;
                     }
                 }
+            }
+
+            if last_handle::is_keeping() {
+                // SAFETY: `self.inner` is not used after this. `user_handles` still counts it.
+                let inner = unsafe { std::mem::ManuallyDrop::take(&mut self.inner) };
+                last_handle::keep(Self {
+                    inner: std::mem::ManuallyDrop::new(inner),
+                });
+                return;
             }
 
             struct ReleaseOnUnwind(*mut std::mem::ManuallyDrop<Arc<LoroDocInner>>);

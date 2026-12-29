@@ -76,6 +76,7 @@ pub use loro_internal::version::{Frontiers, VersionRange, VersionVector, Version
 pub use loro_internal::ApplyDiff;
 pub use loro_internal::Subscription;
 pub use loro_internal::UndoManager as InnerUndoManager;
+pub use loro_internal::{drop_except_last_handles, LastHandles};
 pub use loro_internal::{
     global_memory_budget, global_memory_stats, reclaim_global_memory, set_global_memory_budget,
     try_reclaim_global_to_budget, wasm_linear_memory_exceeded, DocMemoryStats, GlobalMemoryBudget,
