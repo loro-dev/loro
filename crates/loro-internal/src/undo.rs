@@ -1630,7 +1630,8 @@ impl LoroDoc {
         // Other threads that edit without committing could keep this going, so after some
         // attempts their edits are committed under the gate.
         for attempt in 0.. {
-            if commit_pending {
+            // Most undos find nothing to commit. The next check is under the gate.
+            if commit_pending && self.has_pending_edits() {
                 // An implicit commit preserves next-commit options across an empty commit.
                 if attempt == 0 {
                     // With the replies of subscribers, or they would come after the undo.
