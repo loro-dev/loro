@@ -110,7 +110,7 @@ Remote ops:
   `text-mark`/`text-mark-end` ops with the inserts and sends the checkout to a
   rebuild; `diff` rebuilds its `from` state in the same case. Missing that
   threw `duplicate sequence id` on `attach` after a snapshot import and two
-  checkouts.
+  checkouts. It counts `movable-list-move` too, since a move also adds a position.
 - Undoing a mark uses `loro-js/src/runtime/undo-text-styles.ts`
   (`restyleTextDiffs`, `findSurvivingStyle`, `DeferredStyles`) inside the
   unified Rust-parity `UndoManager` (`undo.ts`, `undo-ownership.ts`), matching

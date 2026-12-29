@@ -143,6 +143,11 @@ const DIR_LEFT = 0;
 const DIR_UP = 1;
 const DIR_UP_LEFT = 2;
 
+/**
+ * Takes entries of equal cost in the order of Rust's `std::collections::BinaryHeap`.
+ * That order decides between diffs of equal cost, such as whether a replacement
+ * inserts or deletes first, and so which styles the new text gets.
+ */
 class MinHeap {
   readonly #costs: number[] = [];
   readonly #points: number[] = [];
@@ -156,7 +161,11 @@ class MinHeap {
     this.#costs.push(cost);
     this.#points.push(point);
     this.#dirs.push(dir);
-    let i = this.#costs.length - 1;
+    this.#siftUp(this.#costs.length - 1);
+  }
+
+  #siftUp(index: number): void {
+    let i = index;
     while (i > 0) {
       const parent = (i - 1) >> 1;
       if (this.#costs[parent]! <= this.#costs[i]!) break;
@@ -176,18 +185,18 @@ class MinHeap {
       this.#points[0] = lastP;
       this.#costs[0] = lastC;
       this.#dirs[0] = lastD;
-      let i = 0;
+      // Walk the hole to the bottom along the cheaper child, the right one on a
+      // tie, then sift up.
       const len = this.#costs.length;
-      while (true) {
-        let smallest = i;
-        const left = i * 2 + 1;
-        const right = left + 1;
-        if (left < len && this.#costs[left]! < this.#costs[smallest]!) smallest = left;
-        if (right < len && this.#costs[right]! < this.#costs[smallest]!) smallest = right;
-        if (smallest === i) break;
-        this.#swap(i, smallest);
-        i = smallest;
+      let i = 0;
+      let child = 1;
+      while (child < len) {
+        if (child + 1 < len && this.#costs[child + 1]! <= this.#costs[child]!) child += 1;
+        this.#swap(i, child);
+        i = child;
+        child = i * 2 + 1;
       }
+      this.#siftUp(i);
     }
     return [point, cost, dir];
   }

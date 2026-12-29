@@ -1118,6 +1118,22 @@ export class UndoDiffBatch {
     return out;
   }
 
+  /** The entries that `keep` accepts, sharing their diffs with this batch. */
+  filter(keep: (cid: ContainerID, diff: UndoDiff) => boolean): UndoDiffBatch {
+    const dropped = this.order.filter((cid) => !keep(cid, this.entries.get(cid)!));
+    if (dropped.length === 0) return this;
+    const out = new UndoDiffBatch();
+    out.changesOnly = this.changesOnly;
+    out.tracksLocalMarks = this.tracksLocalMarks;
+    out.beforeHidden = this.beforeHidden;
+    out.returned = this.returned;
+    out.originalOnly = this.originalOnly;
+    for (const [cid, diff] of this.entries) out.upsert(cid, diff);
+    for (const cid of dropped) out.entries.delete(cid);
+    out.order = out.order.filter((cid) => out.entries.has(cid));
+    return out;
+  }
+
   upsert(cid: ContainerID, diff: UndoDiff): void {
     if (!this.entries.has(cid)) {
       this.order.push(cid);

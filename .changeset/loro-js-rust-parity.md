@@ -2,7 +2,7 @@
 "loro.js": minor
 ---
 
-Bring `loro.js` into broad behavioral parity with `loro-rs` (`loro-crdt` 1.21.3): full Rust-parity `UndoManager` (ownership rules, Rule 3 losing concurrent writes, container/element remaps, dead-step skipping, exact `CounterSum` undo deltas, rich-text style recovery, multi-peer `MovableList` identity undo, `maxUndoBytes`/`usedBytes`), RFC 9535 `JSONPath` parser/evaluator and conservative NFA `subscribeJsonpath`, `EphemeralStore`/`Awareness` protocol and lifecycle parity, `importBatchDetailed`, `deleteRootContainer`, `toContainerTree`, shallow snapshot critical-root validation, mergeable containers, unknown containers, and codec/import validation.
+Bring `loro.js` into broad behavioral parity with `loro-rs` (`loro-crdt` 1.21.4): full Rust-parity `UndoManager` (ownership rules, Rule 3 losing concurrent writes, container/element remaps, dead-step skipping, exact `CounterSum` undo deltas, rich-text style recovery, multi-peer `MovableList` identity undo, `maxUndoBytes`/`usedBytes`), RFC 9535 `JSONPath` parser/evaluator and conservative NFA `subscribeJsonpath`, `EphemeralStore`/`Awareness` protocol and lifecycle parity, `importBatchDetailed`, `deleteRootContainer`, `toContainerTree`, shallow snapshot critical-root validation, mergeable containers, unknown containers, and codec/import validation.
 
 Breaking changes, all to match `loro-crdt`:
 
@@ -31,6 +31,7 @@ Breaking changes, all to match `loro-crdt`:
 - `setPeerId()` clears the undo and redo stacks.
 - `undo()` commits pending edits first, so it reverts them instead of the step before.
 - `undo()` and `redo()` skip steps that other peers' edits left without effect and perform the next one that has an effect. Before, such a step returned `false` and stayed on top of the stack.
+- `groupStart()` throws if a group is already open. Before, the call was accepted. Call `groupEnd()` first.
 
 **Containers and values**
 

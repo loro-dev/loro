@@ -270,6 +270,11 @@ export function treeMetaCid(nodeId: TreeID): ContainerID {
   return `cid:${nodeId}:Map`;
 }
 
+/** The node whose data map is `cid`. */
+export function treeNodeOfMeta(cid: ContainerID): TreeID {
+  return cid.slice("cid:".length, cid.lastIndexOf(":")) as TreeID;
+}
+
 function isContainerNewerThanStep(
   cid: ContainerID,
   peer: bigint,
@@ -734,6 +739,23 @@ export function keepOwnedTreePositions(
       }
       continue;
     }
+    // The nodes of a copy stand for the original's nodes that the step names.
+    const nodeNow = (node: TreeID): TreeID =>
+      treeNodeOfMeta(resolveRemap(view.map, treeMetaCid(node)));
+    if (doc._containerPresence(targetCid) === "gone") {
+      // The step recreates the tree or leaves it out. A new copy starts empty
+      // and needs every item: the winners in the original decide nothing. Each
+      // node is still placed by the op that placed it there.
+      const restores = new Map<TreeID, IdLp | undefined>();
+      for (const item of d.diff) {
+        const writer = container._nodes.get(nodeNow(item.target))?.writer;
+        if (item.action !== "delete" && writer !== undefined) {
+          restores.set(item.target, { peer: writer.peer, lamport: writer.lamport });
+        }
+      }
+      treeRestores.set(targetCid, restores);
+      continue;
+    }
     const kept: UndoTreeDiffItem[] = [];
     const depsForTree =
       treePlacementsAtDeps.get(cid) ?? treePlacementsAtDeps.get(targetCid);
@@ -750,12 +772,21 @@ export function keepOwnedTreePositions(
     const placementNow = (node: TreeID): Placed | undefined => {
       const known = placed.get(node);
       if (known !== undefined) return known;
-      const record = container._nodes.get(node);
+      let record = container._nodes.get(node);
+      if (record === undefined) {
+        // A copy made while the node was deleted does not have it. It comes
+        // back from the original, with the nodes below it.
+        const original = doc.getContainerById(treeMetaCid(node))?.parent();
+        if (original instanceof LoroTree) record = original._nodes.get(node);
+      }
       return record === undefined
         ? undefined
         : {
             deleted: record.deleted,
-            parent: record.parent === undefined ? undefined : formatTreeId(record.parent),
+            parent:
+              record.parent === undefined
+                ? undefined
+                : nodeNow(formatTreeId(record.parent)),
             position: bytesToHex(record.position),
           };
     };
@@ -783,7 +814,17 @@ export function keepOwnedTreePositions(
     };
     // A node's winner is read once: its later items follow its first one.
     const owned = new Map<TreeID, boolean>();
-    for (const item of d.diff) {
+    for (const named of d.diff) {
+      const item: UndoTreeDiffItem =
+        view.map.size === 0
+          ? named
+          : named.action === "delete"
+            ? { ...named, target: nodeNow(named.target) }
+            : {
+                ...named,
+                target: nodeNow(named.target),
+                parent: named.parent === undefined ? undefined : nodeNow(named.parent),
+              };
       let isOwned = owned.get(item.target);
       if (isOwned === undefined) {
         const record = container._nodes.get(item.target);
@@ -831,7 +872,7 @@ export function keepOwnedTreePositions(
 
       kept.push(item);
       placed.set(item.target, next);
-      const placedBy = item.placedBy ?? depsForTree?.get(item.target)?.placedBy;
+      const placedBy = item.placedBy ?? depsForTree?.get(named.target)?.placedBy;
       if (restoreMap === undefined) {
         restoreMap = new Map();
         treeRestores.set(targetCid, restoreMap);
