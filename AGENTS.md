@@ -77,6 +77,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/version-input-contract.md](context/version-input-contract.md).
 - `apply_diff`/`revert_to` rollback of a failed batch, reused op ids, other
   threads: [context/apply-diff-atomicity.md](context/apply-diff-atomicity.md).
+- Operations that check the state out for a while (`diff`, `fork_at`, some exports) hide it
+  from other threads: [context/temporary-checkouts.md](context/temporary-checkouts.md).
 - Movable-list `Move`/`Set` import validation, and why a move of a deleted element
   is applied rather than rejected:
   [context/movable-list-op-validation.md](context/movable-list-op-validation.md).

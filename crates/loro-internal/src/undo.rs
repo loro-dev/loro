@@ -1604,13 +1604,53 @@ pub(crate) struct HeldDeliveries {
     checkpoint: Option<HookCall>,
 }
 
-/// The undo gate. Releasing it calls the subscribers of the commits made under it.
-struct UndoExclusive<'a> {
+/// The undo gate, see [`LoroDoc::lock_exclusive`]. Releasing it calls the subscribers of the
+/// commits made under it.
+pub(crate) struct Exclusive<'a> {
     doc: &'a LoroDoc,
     gate: Option<crate::lock::TxnExclusiveGuard<'a>>,
 }
 
-impl Drop for UndoExclusive<'_> {
+impl LoroDoc {
+    /// Keep other threads' writers out, with every event of theirs recorded and, with
+    /// `commit_pending`, the open transaction committed. An event is delivered after its
+    /// commit released the transaction lock, so taking the gate alone could undo a step
+    /// while a later edit is still missing from the stacks.
+    ///
+    /// User code must not run under the gate: it could wait for a thread that wants to
+    /// write. So the pending edits are committed before, and the subscribers of commits
+    /// made under it are called when it is released.
+    ///
+    /// Fails in a pre-commit or first-commit callback of the commit that is in progress.
+    pub(crate) fn lock_exclusive(&self, commit_pending: bool) -> LoroResult<Exclusive<'_>> {
+        let txn = &self.txn;
+        if txn.is_held_by_current_thread() || txn.is_exclusive_to_current_thread() {
+            return Err(LoroError::DuplicatedTransactionError);
+        }
+        // Other threads that edit without committing could keep this going, so after some
+        // attempts their edits are committed under the gate.
+        for attempt in 0.. {
+            if commit_pending {
+                // An implicit commit preserves next-commit options across an empty commit.
+                self.with_barrier(|| {});
+            }
+            self.observer.settle_undo();
+            let gate = txn.lock_exclusive();
+            // A writer that passed the gate before it closed finishes first.
+            let is_pending = self.has_pending_edits();
+            if self.observer.is_undo_settled() && !(commit_pending && is_pending && attempt < 8) {
+                *self.held_deliveries.lock() = Some(HeldDeliveries::default());
+                return Ok(Exclusive {
+                    doc: self,
+                    gate: Some(gate),
+                });
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for Exclusive<'_> {
     fn drop(&mut self) {
         let held = self.doc.held_deliveries.lock().take().unwrap_or_default();
         self.gate.take();
@@ -3402,44 +3442,6 @@ impl UndoManager {
         self.doc.observer.settle_undo();
     }
 
-    /// Keep other threads' writers out, with every event of theirs recorded and, with
-    /// `commit_pending`, the open transaction committed. An event is delivered after its
-    /// commit released the transaction lock, so taking the gate alone could undo a step
-    /// while a later edit is still missing from the stacks.
-    ///
-    /// User code must not run under the gate: it could wait for a thread that wants to
-    /// write. So the pending edits are committed before, and the subscribers of commits
-    /// made under it are called when it is released.
-    ///
-    /// Fails in a pre-commit or first-commit callback of the commit that is in progress.
-    fn lock_exclusive(&self, commit_pending: bool) -> LoroResult<UndoExclusive<'_>> {
-        let txn = &self.doc.txn;
-        if txn.is_held_by_current_thread() || txn.is_exclusive_to_current_thread() {
-            return Err(LoroError::DuplicatedTransactionError);
-        }
-        // Other threads that edit without committing could keep this going, so after some
-        // attempts their edits are committed under the gate.
-        for attempt in 0.. {
-            if commit_pending {
-                // An implicit commit preserves next-commit options across an empty commit.
-                self.doc.with_barrier(|| {});
-            }
-            self.settle();
-            let gate = txn.lock_exclusive();
-            // A writer that passed the gate before it closed finishes first.
-            let is_pending = self.doc.has_pending_edits();
-            if self.doc.observer.is_undo_settled() && !(commit_pending && is_pending && attempt < 8)
-            {
-                *self.doc.held_deliveries.lock() = Some(HeldDeliveries::default());
-                return Ok(UndoExclusive {
-                    doc: &self.doc,
-                    gate: Some(gate),
-                });
-            }
-        }
-        unreachable!()
-    }
-
     fn id(&self) -> reply::UndoneBy {
         self.id
     }
@@ -3703,7 +3705,7 @@ impl UndoManager {
     }
 
     pub fn record_new_checkpoint(&self) -> LoroResult<()> {
-        let _exclusive = self.lock_exclusive(true)?;
+        let _exclusive = self.doc.lock_exclusive(true)?;
         self.record_checkpoint_under_gate();
         Ok(())
     }
@@ -3757,7 +3759,7 @@ impl UndoManager {
             return Ok(false);
         }
         let doc = &self.doc.clone();
-        let exclusive = self.lock_exclusive(true)?;
+        let exclusive = self.doc.lock_exclusive(true)?;
         // Marks the commit of this step, and with that the replies of its subscribers.
         let reply = reply::reply_scope(Some(self.id()));
         // When in the undo/redo loop, the new undo/redo stack item should restore the selection
@@ -4279,7 +4281,7 @@ impl UndoManager {
         // two threads could leave the document detached: the second read
         // started between the first one's release of the transaction lock
         // and its re-attaching, and took the document for a detached one.
-        let Ok(_exclusive) = self.lock_exclusive(false) else {
+        let Ok(_exclusive) = self.doc.lock_exclusive(false) else {
             // In a pre-commit callback. The next undo/redo reads it.
             return;
         };

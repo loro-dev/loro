@@ -262,6 +262,8 @@ coverage under `crates/fuzz` and ask before running long fuzz targets.
 - Snapshot/import paths must be atomic: if decode or state application fails,
   rollback must leave the document usable.
 - Preserve attached/detached document state when export paths temporarily
-  checkout another version.
+  checkout another version, and hide it from other threads with
+  `LoroDoc::hide_checkouts`; see
+  [temporary checkouts](../../context/temporary-checkouts.md).
 - If a change affects `crates/loro` or `crates/loro-wasm` behavior, add or update
   tests at the wrapper layer as well as the internal layer when practical.

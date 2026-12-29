@@ -20,7 +20,7 @@
 //! and helpers are compiled out.
 #[cfg(debug_assertions)]
 use crate::sync::ThreadLocal;
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 use std::backtrace::Backtrace;
 use std::fmt::Debug;
@@ -61,6 +61,8 @@ pub struct LoroMutex<T> {
     /// and must get an error rather than wait for itself. A plain std atomic like
     /// `TxnGate::active`: only the holder writes its own mark.
     holder: std::sync::atomic::AtomicUsize,
+    /// Shared by the locks of a group, used by the `OpLog` and `DocState` locks.
+    view: Arc<ViewGate>,
     /// The owning document's statistics flag, set on every acquisition. See
     /// [`crate::loro::DocStatsDirty`].
     stats_dirty: std::sync::OnceLock<Arc<crate::loro::DocStatsDirty>>,
@@ -103,7 +105,7 @@ impl TxnGate {
         self.exclusive.lock_ignoring_poison()
     }
 
-    fn is_owned_by_current_thread(&self) -> bool {
+    pub(crate) fn is_owned_by_current_thread(&self) -> bool {
         let me = crate::sync::thread::current().id();
         matches!(*self.owner(), Some((owner, _)) if owner == me)
     }
@@ -112,6 +114,126 @@ impl TxnGate {
     /// thread's compound operation.
     fn must_wait(&self) -> bool {
         self.active.load(Ordering::SeqCst) && !self.is_owned_by_current_thread()
+    }
+}
+
+/// Keeps other threads from reading the document while one thread has temporarily checked its
+/// state out at another version (`LoroDoc::hide_checkouts`). Such an operation releases the
+/// `DocState` lock in between, and a reader would silently get the content of that version.
+///
+/// It is closed under the `OpLog` and `DocState` locks. So no other thread has one of them at
+/// that point or gets one until it opens, and a waiting thread holds nothing that the owner
+/// needs. The owner runs no user code, so it always ends.
+#[derive(Debug, Default)]
+pub(crate) struct ViewGate {
+    /// The [`crate::sync::thread_mark`] of the thread that closed the gate, or 0. Written
+    /// under both locks, so it is a plain std atomic like [`TxnGate::active`].
+    owner: std::sync::atomic::AtomicUsize,
+    /// Odd while the gate is closed.
+    epoch: std::sync::atomic::AtomicUsize,
+    /// Whether the document was detached when the gate closed.
+    was_detached: std::sync::atomic::AtomicBool,
+    state: Mutex<ViewState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ViewState {
+    is_closed: bool,
+    /// Threads that found the gate closed and do not have their lock yet.
+    waiting: usize,
+}
+
+impl ViewGate {
+    fn must_wait(&self) -> bool {
+        let owner = self.owner.load(Ordering::SeqCst);
+        owner != 0 && owner != crate::sync::thread_mark()
+    }
+
+    pub(crate) fn is_owned_by_current_thread(&self) -> bool {
+        self.owner.load(Ordering::SeqCst) == crate::sync::thread_mark()
+    }
+
+    /// The threads that wait until the gate opens get their lock before it closes again. Else
+    /// one temporary checkout after the other could keep them waiting forever.
+    pub(crate) fn let_waiters_first(&self) {
+        let mut state = self.state.lock_ignoring_poison();
+        while state.waiting > 0 && !state.is_closed {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Call it with the `OpLog` and `DocState` locks. `None` if this thread has closed it
+    /// already.
+    pub(crate) fn close(&self, is_detached: bool) -> Option<ClosedView<'_>> {
+        if self.is_owned_by_current_thread() {
+            return None;
+        }
+        self.state.lock_ignoring_poison().is_closed = true;
+        self.was_detached.store(is_detached, Ordering::SeqCst);
+        self.owner
+            .store(crate::sync::thread_mark(), Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        Some(ClosedView(self))
+    }
+
+    #[cold]
+    fn wait_until_open(&self) -> WaitingForView<'_> {
+        let mut state = self.state.lock_ignoring_poison();
+        state.waiting += 1;
+        while state.is_closed {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        WaitingForView(self)
+    }
+
+    /// Read the document's detached flag. A temporary checkout sets it too, which other
+    /// threads must not see.
+    #[inline]
+    pub(crate) fn read_detached(&self, flag: &crate::sync::AtomicBool) -> bool {
+        loop {
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            if epoch % 2 == 1 && self.must_wait() {
+                return self.was_detached.load(Ordering::SeqCst);
+            }
+            let is_detached = flag.load(Ordering::SeqCst);
+            if self.epoch.load(Ordering::SeqCst) == epoch {
+                return is_detached;
+            }
+        }
+    }
+}
+
+/// Opens the gate again. Drop it after the state and the detached flag are restored.
+#[must_use]
+pub(crate) struct ClosedView<'a>(&'a ViewGate);
+
+impl Drop for ClosedView<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock_ignoring_poison();
+        self.0.epoch.fetch_add(1, Ordering::SeqCst);
+        self.0.owner.store(0, Ordering::SeqCst);
+        state.is_closed = false;
+        let has_waiting = state.waiting > 0;
+        drop(state);
+        if has_waiting {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+/// Ends the wait in [`ViewGate::let_waiters_first`] once its thread has the lock.
+struct WaitingForView<'a>(&'a ViewGate);
+
+impl Drop for WaitingForView<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock_ignoring_poison();
+        state.waiting -= 1;
+        let is_last = state.waiting == 0;
+        drop(state);
+        if is_last {
+            self.0.changed.notify_all();
+        }
     }
 }
 
@@ -185,6 +307,7 @@ struct LockOrderToken;
 pub struct LoroLockGroup {
     #[cfg(debug_assertions)]
     g: Arc<ThreadLocal<Mutex<LockInfo>>>,
+    view: Arc<ViewGate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,6 +334,7 @@ impl LoroLockGroup {
         LoroLockGroup {
             #[cfg(debug_assertions)]
             g: Arc::new(ThreadLocal::new()),
+            view: Default::default(),
         }
     }
 
@@ -225,6 +349,7 @@ impl LoroLockGroup {
             kind: kind as u8,
             txn_gate: TxnGate::new(),
             turnstile: Mutex::new(()),
+            view: self.view.clone(),
             holder: std::sync::atomic::AtomicUsize::new(0),
             stats_dirty: std::sync::OnceLock::new(),
         }
@@ -312,10 +437,39 @@ impl<T> LoroMutex<T> {
                 self.lock.lock_with_kind("LoroMutex")
             }
         };
-        if self.kind != LockKind::Txn as u8 || !self.txn_gate.must_wait() {
+        if self.kind != LockKind::Txn as u8 {
+            if self.is_hidden() {
+                return self.acquire_after_view(guard);
+            }
+            return guard;
+        }
+        if !self.txn_gate.must_wait() {
             return guard;
         }
         self.acquire_after_exclusive(guard)
+    }
+
+    /// Whether another thread hides what this lock protects.
+    #[inline]
+    fn is_hidden(&self) -> bool {
+        (self.kind == LockKind::OpLog as u8 || self.kind == LockKind::DocState as u8)
+            && self.view.must_wait()
+    }
+
+    /// Checking after taking the mutex is enough: the gate is closed under it.
+    #[cold]
+    fn acquire_after_view<'a>(&'a self, mut guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        while self.is_hidden() {
+            drop(guard);
+            let waiting = self.view.wait_until_open();
+            guard = self.lock.lock_with_kind("LoroMutex");
+            drop(waiting);
+        }
+        guard
+    }
+
+    pub(crate) fn view(&self) -> &ViewGate {
+        &self.view
     }
 
     /// Let a thread that already waits for the `Txn` lock have it first. For operations that
@@ -431,7 +585,7 @@ impl<T> LoroMutex<T> {
         }
         let order = self.begin_order_check(false)?;
         let guard = self.lock.try_lock()?;
-        if self.kind == LockKind::Txn as u8 && self.txn_gate.must_wait() {
+        if (self.kind == LockKind::Txn as u8 && self.txn_gate.must_wait()) || self.is_hidden() {
             drop(guard);
             return None;
         }

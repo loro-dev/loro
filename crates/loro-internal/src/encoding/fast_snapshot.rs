@@ -490,6 +490,12 @@ fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
         rollback_failed_snapshot_import(doc, &mut oplog, &mut state, arena_checkpoint);
         return Err(e);
     }
+    // The state is at the shallow root until the replay is done. The gate is closed before
+    // the locks are released, so no other thread reads it.
+    let is_detached = doc.is_detached();
+    let _hidden = need_calc
+        .then(|| doc.oplog().view().close(is_detached))
+        .flatten();
     drop(state);
     drop(oplog);
     if need_calc {
@@ -586,6 +592,8 @@ fn encode_sections<T: SnapshotOutput>(
             }
         }
     }
+    // Dropped after `restore_guard` has restored the state.
+    let mut _hidden = None;
     let mut restore_guard = CheckoutRestoreGuard {
         doc,
         frontiers: None,
@@ -613,6 +621,7 @@ fn encode_sections<T: SnapshotOutput>(
         let latest = oplog.frontiers().clone();
         drop(state);
         drop(oplog);
+        _hidden = doc.hide_checkouts();
         // The op log can hold history the state rejects, imported while detached.
         doc._checkout_without_emitting(&latest, false, true)
             .map_err(LoroEncodeError::from)?;

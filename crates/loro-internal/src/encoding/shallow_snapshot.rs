@@ -237,6 +237,7 @@ fn export_shallow_by_checkout(
     root_vv: &VersionVector,
     include_overlay: bool,
 ) -> Result<Snapshot, LoroEncodeError> {
+    doc.debug_assert_checkouts_hidden();
     doc._checkout_without_emitting(start_from, false, false)
         .map_err(LoroEncodeError::from)?;
     let (shallow_root_state_kv, mut alive_c_bytes) = {
@@ -311,7 +312,6 @@ pub(crate) fn export_shallow_snapshot_inner(
 
     let latest_frontiers = oplog.frontiers().clone();
     let state_frontiers = doc.state_frontiers();
-    let is_attached = !doc.is_detached();
     let oplog_bytes = oplog.export_change_store_from(&start_vv, &start_from);
     let latest_vv = oplog.vv();
     let ops_num: usize = latest_vv.sub_iter(&start_vv).map(|x| x.atom_len()).sum();
@@ -432,6 +432,7 @@ pub(crate) fn export_shallow_snapshot_inner(
     }
     drop(oplog);
     let mut pre_root_updates = pre_root_updates;
+    let mut checkout = None;
     let result = (|| -> Result<Snapshot, LoroEncodeError> {
         if let Some(pre_root_updates) = pre_root_updates.take() {
             // The live state is already at the latest version: build the root
@@ -502,6 +503,7 @@ pub(crate) fn export_shallow_snapshot_inner(
             );
         }
 
+        checkout = Some(TemporaryCheckout::new(doc));
         export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -512,7 +514,7 @@ pub(crate) fn export_shallow_snapshot_inner(
         )
     })();
 
-    let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+    let restore_result = checkout.map_or(Ok(()), TemporaryCheckout::restore);
     let snapshot = result?;
     restore_result?;
     Ok((snapshot, start_from))
@@ -764,9 +766,8 @@ fn export_state_only_snapshot_with_clamp(
     let to_vv = frontiers_to_vv_for_export(&oplog, target_frontiers, "export_state_only_snapshot")?;
     let oplog_bytes =
         oplog.export_change_store_in_range(&start_vv, &start_from, &to_vv, target_frontiers);
-    let state_frontiers = doc.state_frontiers();
-    let is_attached = !doc.is_detached();
     drop(oplog);
+    let checkout = TemporaryCheckout::new(doc);
     let result = export_shallow_by_checkout(
         doc,
         oplog_bytes,
@@ -776,7 +777,7 @@ fn export_state_only_snapshot_with_clamp(
         true,
     );
 
-    let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+    let restore_result = checkout.restore();
     let snapshot = result?;
     restore_result?;
     Ok((snapshot, start_from))
@@ -804,20 +805,61 @@ fn frontiers_to_vv_for_export(
     })
 }
 
-fn restore_export_doc_state(
-    doc: &LoroDoc,
-    state_frontiers: &Frontiers,
-    was_attached: bool,
-) -> Result<(), LoroEncodeError> {
-    let checkout_result = if &doc.state_frontiers() != state_frontiers {
-        doc._checkout_without_emitting(state_frontiers, false, false)
-            .map_err(LoroEncodeError::from)
-    } else {
-        Ok(())
-    };
-    doc.set_detached(!was_attached);
-    doc.drop_pending_events();
-    checkout_result
+/// Lets an export check the document out at other versions, hidden from other threads. The
+/// document is restored before they see it again, also after an early return or a panic.
+struct TemporaryCheckout<'a> {
+    doc: &'a LoroDoc,
+    state_frontiers: Frontiers,
+    was_detached: bool,
+    is_restored: bool,
+    /// Dropped after `Drop::drop` has restored the document.
+    _hidden: Option<crate::lock::ClosedView<'a>>,
+}
+
+impl<'a> TemporaryCheckout<'a> {
+    fn new(doc: &'a LoroDoc) -> Self {
+        let hidden = doc.hide_checkouts();
+        Self {
+            doc,
+            state_frontiers: doc.state_frontiers(),
+            was_detached: doc.is_detached(),
+            is_restored: false,
+            _hidden: hidden,
+        }
+    }
+
+    fn restore(mut self) -> Result<(), LoroEncodeError> {
+        self.restore_inner()
+    }
+
+    fn restore_inner(&mut self) -> Result<(), LoroEncodeError> {
+        self.is_restored = true;
+        let doc = self.doc;
+        let checkout_result = if doc.state_frontiers() != self.state_frontiers {
+            doc._checkout_without_emitting(&self.state_frontiers, false, false)
+                .map_err(LoroEncodeError::from)
+        } else {
+            Ok(())
+        };
+        doc.set_detached(self.was_detached);
+        doc.drop_pending_events();
+        checkout_result
+    }
+}
+
+impl Drop for TemporaryCheckout<'_> {
+    fn drop(&mut self) {
+        // After a panic that poisoned a lock, nobody can read the document any more, and
+        // locking it here would abort.
+        let is_poisoned = || {
+            self.doc.oplog.is_poisoned()
+                || self.doc.state.is_poisoned()
+                || self.doc.diff_calculator.is_poisoned()
+        };
+        if !self.is_restored && !is_poisoned() {
+            let _ = self.restore_inner();
+        }
+    }
 }
 
 /// Picks the shallow root for an export at `frontiers`.
@@ -976,14 +1018,13 @@ pub(crate) fn export_multi_head_shallow_snapshot_for_test(
         let (start_from, root_vv, start_vv) =
             resolve_shallow_start_vvs(&oplog, start_from, "multi_head_shallow_test")?;
         let latest_frontiers = oplog.frontiers().clone();
-        let state_frontiers = doc.state_frontiers();
-        let is_attached = !doc.is_detached();
         let oplog_bytes = oplog.export_change_store_from(&start_vv, &start_from);
         let ops_num: usize = oplog.vv().sub_iter(&start_vv).map(|x| x.atom_len()).sum();
         let include_overlay =
             force_overlay.unwrap_or(ops_num > MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE);
         drop(oplog);
 
+        let checkout = TemporaryCheckout::new(doc);
         let result = export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -992,7 +1033,7 @@ pub(crate) fn export_multi_head_shallow_snapshot_for_test(
             &root_vv,
             include_overlay,
         );
-        let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+        let restore_result = checkout.restore();
         let snapshot = result?;
         restore_result?;
         let bytes = super::encode_snapshot_envelope(&snapshot)?;
@@ -1018,10 +1059,9 @@ pub(crate) fn export_multi_head_state_only_snapshot_for_test(
             frontiers_to_vv_for_export(&oplog, target_frontiers, "multi_head_state_only_test")?;
         let oplog_bytes =
             oplog.export_change_store_in_range(&start_vv, &start_from, &to_vv, target_frontiers);
-        let state_frontiers = doc.state_frontiers();
-        let is_attached = !doc.is_detached();
         drop(oplog);
 
+        let checkout = TemporaryCheckout::new(doc);
         let result = export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -1030,7 +1070,7 @@ pub(crate) fn export_multi_head_state_only_snapshot_for_test(
             &root_vv,
             true,
         );
-        let restore_result = restore_export_doc_state(doc, &state_frontiers, is_attached);
+        let restore_result = checkout.restore();
         let snapshot = result?;
         restore_result?;
         let bytes = super::encode_snapshot_envelope(&snapshot)?;
@@ -1092,8 +1132,7 @@ pub(super) fn encode_snapshot_at_inner(
     doc: &LoroDoc,
     frontiers: &Frontiers,
 ) -> Result<Snapshot, LoroEncodeError> {
-    let is_attached = !doc.is_detached();
-    let version_before_start = doc.state_frontiers().clone();
+    let checkout = TemporaryCheckout::new(doc);
     // The caller already resolved the same minimal frontier for history and state.
     doc._checkout_without_emitting(frontiers, false, false)
         .map_err(LoroEncodeError::from)?;
@@ -1124,7 +1163,7 @@ pub(super) fn encode_snapshot_at_inner(
         let state_kv = prepare_snapshot_container_state(&mut state, &version)?;
         Snapshot::from_stores(oplog_bytes, Some(&state_kv), None)
     })();
-    let restore_result = restore_export_doc_state(doc, &version_before_start, is_attached);
+    let restore_result = checkout.restore();
     let snapshot = result?;
     restore_result?;
     Ok(snapshot)

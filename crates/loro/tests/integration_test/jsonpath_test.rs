@@ -459,3 +459,25 @@ fn quoted_slash_root_does_not_alias_a_nested_path() {
         .unwrap();
     assert!(absent.jsonpath("$['a/b']").unwrap().is_empty());
 }
+
+/// These used to panic.
+#[test]
+fn what_is_not_implemented_is_an_error() {
+    use loro::jsonpath::ParsedJsonPath;
+    let doc = LoroDoc::new();
+    doc.get_tree("tree").create(None).unwrap();
+    doc.get_map("map").insert("a", "hello").unwrap();
+    for path in [
+        "$..*",
+        "$.tree[*]",
+        r#"$[?match(@.a, "h.*")]"#,
+        r#"$[?search(@.a, "h.*")]"#,
+    ] {
+        let error = doc.jsonpath(path).unwrap_err().to_string();
+        assert!(error.contains("not implemented"), "{path}: {error}");
+        let query = ParsedJsonPath::parse(path).unwrap();
+        assert!(doc.try_jsonpath_parsed(&query).is_err(), "{path}");
+    }
+    let query = ParsedJsonPath::parse("$.map.a").unwrap();
+    assert_eq!(doc.try_jsonpath_parsed(&query).unwrap().len(), 1);
+}

@@ -1569,6 +1569,11 @@ impl LoroDoc {
         /// documents and observes their current values on every call. Results retain
         /// the same ordering and duplicates as [`Self::jsonpath`].
         ///
+        /// # Panics
+        ///
+        /// If the query needs something that is not implemented. Use
+        /// [`Self::try_jsonpath_parsed`] for queries you do not control.
+        ///
         /// ```
         /// use loro::{jsonpath::ParsedJsonPath, LoroDoc};
         ///
@@ -1579,6 +1584,11 @@ impl LoroDoc {
         /// ```
         #[cfg(feature = "jsonpath")]
         pub fn jsonpath_parsed(&self, query: &jsonpath::ParsedJsonPath) -> Vec<ValueOrContainer> => self.doc.jsonpath_parsed(query).into_iter().map(ValueOrContainer::from).collect();
+        /// Like [`Self::jsonpath_parsed`], but fails if the query needs something that is not
+        /// implemented: `match()`, `search()`, or the length or the children of a tree
+        /// container.
+        #[cfg(feature = "jsonpath")]
+        pub fn try_jsonpath_parsed(&self, query: &jsonpath::ParsedJsonPath) -> Result<Vec<ValueOrContainer>, JsonPathError> => self.doc.try_jsonpath_parsed(query).map(|v| v.into_iter().map(ValueOrContainer::from).collect());
         /// Subscribe to updates that might affect the given JSONPath query.
         ///
         /// The callback:
