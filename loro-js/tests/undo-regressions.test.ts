@@ -453,6 +453,61 @@ for (const [name, engine] of getRuntimeCases()) {
       },
     );
 
+    test("undoing a write that a peer's equal write decides leaves the key to the peer", () => {
+      const a = makeDoc(1);
+      const b = makeDoc(2);
+      const map = a.getMap("m");
+      map.set("k", "start");
+      a.commit();
+      send(a, b);
+      const undo = track(a);
+      map.delete("k");
+      a.commit();
+      b.getMap("m").set("k", "older");
+      b.getMap("m").set("k", "same");
+      b.commit();
+      // Later in lamport order than the peer's write, so ours wins.
+      map.set("x", 1);
+      map.set("y", 1);
+      map.set("k", "same");
+      a.commit();
+      send(b, a);
+      expect(undo.undo()).toBe(true);
+      expect(map.toJSON()).toEqual({ k: "same" });
+      // The key is the peer's now, so undoing our delete changes nothing.
+      expect(undo.undo()).toBe(false);
+      expect(map.toJSON()).toEqual({ k: "same" });
+      sync(a, b);
+    });
+
+    test("undoing two styles keeps a peer's equal style below them", () => {
+      const a = makeDoc(1);
+      const b = makeDoc(2);
+      a.getText("t").insert(0, "0123456789");
+      a.commit();
+      send(a, b);
+      const undo = track(a);
+      const text = a.getText("t");
+      text.mark({ start: 2, end: 8 }, "bold", "light");
+      a.commit();
+      text.mark({ start: 4, end: 10 }, "bold", true);
+      a.commit();
+      b.getText("t").insert(0, "x");
+      b.getText("t").mark({ start: 4, end: 10 }, "bold", true);
+      b.commit();
+      send(b, a);
+      expect(undo.undo()).toBe(true);
+      expect(undo.undo()).toBe(true);
+      expect(text.toDelta()).toEqual([
+        { insert: "x012" },
+        { insert: "345678", attributes: { bold: true } },
+        { insert: "9" },
+      ]);
+      expect(undo.redo()).toBe(true);
+      expect(undo.redo()).toBe(true);
+      sync(a, b);
+    });
+
     test("undoing a merged step writes nothing into the containers it created", () => {
       const doc = makeDoc(1);
       const undo = track(doc);

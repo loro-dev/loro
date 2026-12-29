@@ -6139,7 +6139,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
                     }
                   }
                 } else {
-                  container.set(key, cloneRuntimeValue(entry.value as RuntimeValue));
+                  // Even an equal value is written, as in Rust: from here on the
+                  // key holds the restored write, which can be a peer's, and no
+                  // longer ours. Later undos must see that.
+                  this._mapSet(
+                    container,
+                    key,
+                    cloneRuntimeValue(entry.value as RuntimeValue),
+                    true,
+                  );
                 }
                 if (
                   restoredFrom !== undefined &&
@@ -6970,9 +6978,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     );
   }
 
-  _mapSet(container: LoroMap, key: string, value: unknown): void {
+  /** A value that the key already has is not written again, unless `evenIfSame`. */
+  _mapSet(container: LoroMap, key: string, value: unknown, evenIfSame = false): void {
     const current = container._entries.get(key);
     if (
+      !evenIfSame &&
       current !== undefined &&
       !current.deleted &&
       eventValuesEqual(current.value, normalizeComparableValue(value))

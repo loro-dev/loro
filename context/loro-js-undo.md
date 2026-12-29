@@ -66,6 +66,17 @@ the original list at the step's deps, not its present content.
 A restored child container's provenance belongs to the op that places it, not to the last
 op that filled it.
 
+## Equal values
+
+An undo that restores a value another peer also wrote must still hand the target over,
+or the next undo sees our own op as the winner and overrides the peer:
+
+- Map keys are written even when the value does not change (`_mapSet(..., evenIfSame)`,
+  Rust's `insert_without_skipping`), and the write is recorded as the peer's.
+- Style marks are not written again. The old mark is noted as *relinquished*
+  (`RelinquishedStyleEntry`), and `resolveRelinquishedMatch` finds the earlier writer of
+  the same value on each run. That writer, not the mark on top, decides who owns the run.
+
 ## Cost
 
 - `#captureUndoDeletion` makes undoing a delete independent of document size.
@@ -80,5 +91,12 @@ op that filled it.
 change op counters and lamports, so a later concurrent write can win in one implementation
 and lose in the other. Compare the ops of each step before treating such a difference as an
 undo bug.
+
+In these cases 1.21.3 is wrong and loro.js does not copy it:
+
+- `revertTo` can leave a tree child that the target version does not have.
+- One step of several commits that deletes an already deleted key and then sets it: undoing
+  it leaves the key deleted, although a peer's concurrent write should decide it. The
+  first commit's entry is pruned on its own, so the step's deps writer is lost.
 
 Tests: `loro-js/tests/undo-regressions.test.ts` runs on both implementations.

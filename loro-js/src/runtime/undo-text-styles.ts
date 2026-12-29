@@ -598,7 +598,7 @@ export class MarkedText {
             baseMatch.kind === "relinquished"
               ? resolveRelinquishedMatch(history, style, baseMatch.cutoff, ownership)
               : baseMatch;
-          if (match === undefined) return;
+          if (match.kind === "outside") return;
           const run: SequenceIdRun = {
             start: { peer, counter: start },
             length: end - start,
@@ -862,15 +862,19 @@ function originalsIn(
   return out;
 }
 
+/**
+ * What a mark that an equal-valued undo gave up stands for on one run: the
+ * earlier writer of the same value. `outside` names that writer, if there is
+ * one; it, not the physical mark, says whether a step may change the run.
+ */
 function resolveRelinquishedMatch(
   history: readonly TextStyle[],
   style: TextStyle,
   initialCutoff: number,
   ownership: Ownership,
 ):
-  | { readonly kind: "in-step" }
   | { readonly kind: "restored"; readonly original: IdLp }
-  | undefined {
+  | { readonly kind: "outside"; readonly prior: TextStyle | undefined } {
   let cutoff = initialCutoff;
   const targetVal = style.value ?? null;
   for (;;) {
@@ -885,13 +889,15 @@ function resolveRelinquishedMatch(
       prior = op;
       break;
     }
-    if (prior === undefined) return undefined;
-    if (!deepValuesEqual(prior.value ?? null, targetVal, STYLE_EQ_OPTS)) {
-      return undefined;
+    if (
+      prior === undefined ||
+      !deepValuesEqual(prior.value ?? null, targetVal, STYLE_EQ_OPTS)
+    ) {
+      return { kind: "outside", prior: undefined };
     }
     const pm = ownership.effectiveStyleOp(prior);
     if (pm.kind === "relinquished") {
-      if (pm.cutoff >= cutoff) return undefined;
+      if (pm.cutoff >= cutoff) return { kind: "outside", prior };
       cutoff = pm.cutoff;
       continue;
     }
@@ -902,7 +908,7 @@ function resolveRelinquishedMatch(
       };
     }
     if (pm.kind === "restored") return pm;
-    return undefined;
+    return { kind: "outside", prior };
   }
 }
 
@@ -1094,7 +1100,7 @@ export function restyleTextDiffs(
             baseMatch.kind === "relinquished"
               ? resolveRelinquishedMatch(history, style, baseMatch.cutoff, ownership)
               : baseMatch;
-          if (match === undefined) return;
+          if (match.kind === "outside") return;
 
           const visibleRanges: TextRange[] = [];
           if (match.kind === "restored" && peer === match.original.peer) {
@@ -1187,17 +1193,21 @@ export function restyleTextDiffs(
             const winner = history[history.length - 1];
             if (winner === undefined) continue;
             const baseMatch = ownership.effectiveStyleOp(winner);
-            const match =
+            const relinquished =
               baseMatch.kind === "relinquished"
                 ? resolveRelinquishedMatch(history, winner, baseMatch.cutoff, ownership)
-                : baseMatch;
-            if (match !== undefined && match.kind !== "outside") {
+                : undefined;
+            const match = relinquished ?? baseMatch;
+            const priorWriter =
+              relinquished?.kind === "outside" ? relinquished.prior : undefined;
+            if (match.kind !== "outside") {
               // Handled in Step A (or skipped as copy for Pass 2).
               continue;
             }
+            const writer = priorWriter ?? winner;
             const winnerId: IdLp = {
-              peer: winner.startId.peer,
-              lamport: winner.lamport,
+              peer: writer.startId.peer,
+              lamport: writer.lamport,
             };
             if (!ownership.ownsValue(winnerId)) {
               planKeepEntries.push({ start: s, end: e, key, hasUnchanged: false });
