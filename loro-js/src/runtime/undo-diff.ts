@@ -1376,6 +1376,71 @@ export interface SealedInverse {
 /** Stands for a child container in `LocalInverse.mapValuesAfter`; equals no value. */
 export const CHILD_CONTAINER = Symbol("child container");
 
+interface InversePart {
+  readonly inverse: LocalInverse;
+  readonly commits: number;
+}
+
+/**
+ * The recorded inverse of a step that one or more commits were merged into.
+ *
+ * Combining two inverses copies both, so adding each commit to one inverse would
+ * take quadratic time. Neighbours are combined only when they stand for equally
+ * many commits: a step of n commits keeps O(log n) parts and copies each entry
+ * O(log n) times. Instances are immutable; a commit's inverse is shared between
+ * undo managers.
+ */
+export class StepInverse {
+  readonly #parts: readonly InversePart[];
+
+  private constructor(parts: readonly InversePart[]) {
+    this.#parts = parts;
+  }
+
+  static of(inverse: LocalInverse | undefined): StepInverse | undefined {
+    return inverse?.valid ? new StepInverse([{ inverse, commits: 1 }]) : undefined;
+  }
+
+  /** This step followed by `next`, or `undefined` if undo has to check out. */
+  chain(next: LocalInverse | undefined): StepInverse | undefined {
+    if (next === undefined || !this.#parts.at(-1)!.inverse.canChain(next)) {
+      return undefined;
+    }
+    // Movable lists that two commits edited cannot be combined.
+    if (
+      next.movable.length > 0 &&
+      this.#parts.some(({ inverse }) => inverse.movable.length > 0)
+    ) {
+      return undefined;
+    }
+    const parts = [...this.#parts];
+    let last = { inverse: next, commits: 1 };
+    while (parts.length > 0 && parts.at(-1)!.commits <= last.commits) {
+      const before = parts.pop()!;
+      const inverse = before.inverse.chain(last.inverse);
+      if (inverse === undefined) return undefined;
+      last = { inverse, commits: before.commits + last.commits };
+    }
+    parts.push(last);
+    return new StepInverse(parts);
+  }
+
+  /** The inverse of the whole step. */
+  seal(): SealedInverse | undefined {
+    let whole = this.#parts.at(-1)!.inverse;
+    for (let index = this.#parts.length - 2; index >= 0; index -= 1) {
+      const combined = this.#parts[index]!.inverse.chain(whole);
+      if (combined === undefined) return undefined;
+      whole = combined;
+    }
+    return whole.seal();
+  }
+
+  estimatedBytes(): number {
+    return this.#parts.reduce((sum, { inverse }) => sum + inverse.estimatedBytes(), 0);
+  }
+}
+
 /** Single-run recorded inverse built on local commits for fast undo & dead-step skipping. */
 export class LocalInverse {
   peer: bigint;
@@ -1421,14 +1486,18 @@ export class LocalInverse {
     this.#valid = false;
   }
 
-  /** Chain a subsequent adjacent local inverse (`next` ran immediately after `this`). */
-  chain(next: LocalInverse | undefined): LocalInverse | undefined {
-    if (!this.#valid || next === undefined || !next.#valid) return undefined;
-    if (this.peer !== next.peer || this.span.end !== next.span.start) return undefined;
-    // Only chain when next depends strictly on this commit's tail (single causal run).
-    if (next.deps.length !== 1) return undefined;
+  /** Whether `next` ran right after `this`, and on nothing else. */
+  canChain(next: LocalInverse): boolean {
+    if (!this.#valid || !next.#valid) return false;
+    if (this.peer !== next.peer || this.span.end !== next.span.start) return false;
+    if (next.deps.length !== 1) return false;
     const dep = next.deps[0]!;
-    if (dep.peer !== this.peer || dep.counter !== this.span.end - 1) return undefined;
+    return dep.peer === this.peer && dep.counter === this.span.end - 1;
+  }
+
+  /** The inverse of `this` followed by `next`. See `StepInverse` for many of them. */
+  chain(next: LocalInverse | undefined): LocalInverse | undefined {
+    if (next === undefined || !this.canChain(next)) return undefined;
 
     // Combine inverses in reverse execution order: next's inverse runs first, then this's.
     const combinedDiff = next.diff.clone();

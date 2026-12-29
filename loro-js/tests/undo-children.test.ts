@@ -414,33 +414,375 @@ for (const [name, engine] of getRuntimeCases()) {
     );
   });
 
-  // Copying what a commit deleted so far on every deletion took 16 times as long
-  // for 4 times as many. The bound leaves room for a busy machine.
-  test.runIf(name === "loro.js")(
-    `${name} records many single deletions of one commit in linear time`,
-    () => {
-      const measure = (count: number, front: boolean): number => {
-        const doc = makeDoc(1);
-        const list = doc.getList("list");
-        for (let i = 0; i < count; i += 1) list.push(i);
-        doc.commit();
-        const before = doc.toJSON();
-        const undo = track(doc);
-        const start = performance.now();
-        for (let i = 0; i < count; i += 1) list.delete(front ? 0 : list.length - 1, 1);
-        doc.commit();
-        const elapsed = performance.now() - start;
-        undo.undo();
-        expect(doc.toJSON()).toEqual(before);
-        return elapsed;
+  // Counts what is copied, so a slow or busy machine cannot fail it.
+  describe.runIf(name === "loro.js")(`${name} cost of recording`, () => {
+    /** How many elements `run` copies through iterators and `Map.set`. */
+    function copies(run: () => void): number {
+      let count = 0;
+      const iterator = Object.getPrototypeOf([][Symbol.iterator]()) as {
+        next: () => unknown;
       };
-      for (const front of [true, false]) {
-        const best = (count: number) =>
-          Math.min(...[0, 1, 2].map(() => measure(count, front)));
-        expect(best(20_000) / best(5_000)).toBeLessThan(9);
+      const next = Reflect.get(iterator, "next") as () => unknown;
+      const set = Reflect.get(Map.prototype, "set") as typeof Map.prototype.set;
+      iterator.next = function (this: unknown) {
+        count += 1;
+        return next.call(this);
+      };
+      Map.prototype.set = function (this: Map<unknown, unknown>, key, value) {
+        count += 1;
+        return set.call(this, key, value);
+      };
+      try {
+        run();
+      } finally {
+        iterator.next = next;
+        Map.prototype.set = set;
       }
+      return count;
+    }
+
+    /** Four times as much work may copy four times as much, and a little more. */
+    function expectLinear(measure: (count: number) => number): void {
+      expect(measure(2_000) / measure(500)).toBeLessThan(6);
+    }
+
+    test.each([true, false])(
+      "many deletions in one commit, at the front: %s",
+      (front) => {
+        expectLinear((count) => {
+          const doc = makeDoc(1);
+          const list = doc.getList("list");
+          for (let i = 0; i < count; i += 1) list.push(i);
+          doc.commit();
+          const before = doc.toJSON();
+          const undo = track(doc);
+          const copied = copies(() => {
+            for (let i = 0; i < count; i += 1)
+              list.delete(front ? 0 : list.length - 1, 1);
+            doc.commit();
+          });
+          undo.undo();
+          expect(doc.toJSON()).toEqual(before);
+          return copied;
+        });
+      },
+    );
+
+    test("many commits that merge into one step", () => {
+      expectLinear((count) => {
+        const doc = makeDoc(1);
+        const map = doc.getMap("map");
+        const undo = new UndoManager(doc, { mergeInterval: 1e9 });
+        const copied = copies(() => {
+          for (let i = 0; i < count; i += 1) {
+            map.set(`key${i}`, i);
+            doc.commit();
+          }
+        });
+        undo.undo();
+        expect(doc.toJSON()).toEqual({ map: {} });
+        return copied;
+      });
+    });
+  });
+
+  describe(`${name} mergeable children of a node that comes back`, () => {
+    const cases = (["snapshot", "update"] as const).flatMap((mode) =>
+      KINDS.flatMap((kind) =>
+        (["delete", "replace"] as const).map((how) => [kind, how, mode] as const),
+      ),
+    );
+    const setup = (
+      kind: Kind,
+      how: "delete" | "replace",
+      mode: "snapshot" | "update",
+    ) => {
+      const doc = load(mode, (source) => {
+        const node = source.getTree("tree").createNode();
+        fill(node.data[`ensureMergeable${kind}`]("child"));
+        node.data
+          .ensureMergeableMap("nest")
+          .ensureMergeableText("text")
+          .insert(0, "deep");
+      });
+      const before = { frontiers: doc.frontiers(), content: content(doc) };
+      const tree = doc.getTree("tree");
+      const node = tree.roots()[0]!;
+      if (how === "delete") node.data.delete("child");
+      else node.data.set("child", 7);
+      node.data.delete("nest");
+      doc.commit();
+      tree.delete(node.id);
+      doc.commit();
+      return { doc, before };
+    };
+
+    test.each(cases)("revertTo brings back a %s once, after a %s (%s)", (...args) => {
+      const { doc, before } = setup(...args);
+      doc.revertTo(before.frontiers);
+      expect(content(doc)).toEqual(before.content);
+      expectSoundHistory(doc);
+    });
+
+    // loro-crdt doubles the content here.
+    test.runIf(name === "loro.js").each(cases)(
+      "applyDiff brings back a %s once, after a %s (%s)",
+      (...args) => {
+        const { doc, before } = setup(...args);
+        doc.applyDiff(doc.diff(doc.frontiers(), before.frontiers));
+        expect(content(doc)).toEqual(before.content);
+        expectSoundHistory(doc);
+      },
+    );
+  });
+
+  // loro-crdt 1.21.4 loses what the undone step had changed below the node.
+  test.runIf(name === "loro.js").each([...KINDS, "node data", "child node"] as const)(
+    "undo of a revertTo that brought back a node and changed its %s",
+    (kind) => {
+      const doc = makeDoc(1);
+      const tree = doc.getTree("tree");
+      const node = tree.createNode();
+      const { id } = node;
+      const { data } = kind === "child node" ? node.createNode() : node;
+      const inData = kind === "node data" || kind === "child node";
+      const child = inData ? data : data.setContainer("c", newChild(kind));
+      fill(child as Js.Container);
+      doc.commit();
+      const old = doc.frontiers();
+      edit(child as Js.Container);
+      doc.commit();
+      const undo = track(doc);
+      const states = [content(doc)];
+      tree.delete(id);
+      doc.commit();
+      states.push(content(doc));
+      doc.revertTo(old);
+      states.push(content(doc));
+      for (const [call, state] of [
+        ["undo", 1],
+        ["undo", 0],
+        ["redo", 1],
+        ["redo", 2],
+        ["undo", 1],
+        ["undo", 0],
+      ] as const) {
+        expect(undo[call]()).toBe(true);
+        expect(content(doc)).toEqual(states[state]);
+      }
+      expectSoundHistory(doc);
     },
   );
+
+  test.runIf(name === "loro.js").each(KINDS)(
+    "undo of a revertTo that brought back a node without the %s it had later",
+    (kind) => {
+      const doc = makeDoc(1);
+      const tree = doc.getTree("tree");
+      const { data, id } = tree.createNode();
+      const old = doc.frontiers();
+      fill(data.setContainer("child", newChild(kind)));
+      doc.commit();
+      const undo = track(doc);
+      const states = [content(doc)];
+      tree.delete(id);
+      doc.commit();
+      states.push(content(doc));
+      doc.revertTo(old);
+      states.push(content(doc));
+      for (const [call, state] of [
+        ["undo", 1],
+        ["undo", 0],
+        ["redo", 1],
+        ["redo", 2],
+        ["undo", 1],
+        ["undo", 0],
+      ] as const) {
+        expect(undo[call]()).toBe(true);
+        expect(content(doc)).toEqual(states[state]);
+      }
+      expectSoundHistory(doc);
+    },
+  );
+
+  test.each(["map", "node"] as const)(
+    `${name} going back to a tree of a %s leaves out the nodes it did not have`,
+    (host) => {
+      const doc = makeDoc(1);
+      const holder = host === "map" ? undefined : doc.getTree("tree").createNode();
+      const parent = holder?.data ?? doc.getMap("map");
+      const tree = parent.ensureMergeableTree("child");
+      const node = tree.createNode();
+      node.data.set("title", "kept");
+      doc.commit();
+      const old = { frontiers: doc.frontiers(), content: content(doc) };
+      node.createNode().data.set("title", "later");
+      doc.commit();
+      tree.delete(node.id);
+      parent.delete("child");
+      doc.commit();
+      if (holder !== undefined) doc.getTree("tree").delete(holder.id);
+      doc.commit();
+      const replica = makeDoc(2);
+      send(doc, replica);
+      doc.revertTo(old.frontiers);
+      expect(content(doc)).toEqual(old.content);
+      if (name !== "loro.js") return; // loro-crdt keeps the later node
+      replica.applyDiff(replica.diff(replica.frontiers(), old.frontiers), {
+        fullState: true,
+      });
+      expect(content(replica)).toEqual(old.content);
+    },
+  );
+
+  // Every short sequence of undo, redo, and revertTo after a step that hides a
+  // child, against a plain stack of states. loro-crdt 1.21.4 fails some of them.
+  test
+    .runIf(name === "loro.js")
+    .each(
+      (["setContainer", "ensureMergeable"] as const).flatMap((make) =>
+        (["delete", "edit", "replace", "keep"] as const).map(
+          (how) => [make, how] as const,
+        ),
+      ),
+    )("all short sequences after a step that hides a child: %s, %s", (make, how) => {
+    const actions = ["undo", "redo", "old", "new"] as const;
+    const sequences = actions.flatMap((a) =>
+      actions.flatMap((b) =>
+        actions.flatMap((c) => actions.map((d) => [a, b, c, d] as const)),
+      ),
+    );
+    const failures: string[] = [];
+    for (const kind of KINDS) {
+      for (const sequence of sequences) {
+        const doc = makeDoc(1);
+        const tree = doc.getTree("tree");
+        const { data, id } = tree.createNode();
+        const child =
+          make === "setContainer"
+            ? data.setContainer("child", newChild(kind))
+            : data[`ensureMergeable${kind}`]("child");
+        fill(child);
+        doc.commit();
+        const undo = track(doc);
+        const shown = (): string => JSON.stringify(content(doc));
+        const versions = { old: [doc.frontiers(), shown()] as const };
+        const [past, future]: string[][] = [[shown()], []];
+        if (how === "delete") data.delete("child");
+        else if (how === "edit") edit(child);
+        else if (how === "replace") data.set("child", 9);
+        tree.delete(id);
+        doc.commit();
+        const after = [doc.frontiers(), shown()] as const;
+        let now = after[1];
+        for (const action of sequence) {
+          if (action === "undo" || action === "redo") {
+            const [from, to] = action === "undo" ? [past, future] : [future, past];
+            const next = from!.pop();
+            if (next === undefined) break;
+            to!.push(now);
+            now = next;
+            undo[action]();
+          } else {
+            const [frontiers, state] = action === "old" ? versions.old : after;
+            if (state === now) break;
+            doc.revertTo(frontiers);
+            past!.push(now);
+            future!.length = 0;
+            now = state;
+          }
+          if (shown() !== now) {
+            failures.push(`${kind}: ${sequence.join(" ")}, wrong after ${action}`);
+            break;
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  describe(`${name} checkouts between undo steps`, () => {
+    const setup = () => {
+      const doc = makeDoc(1);
+      const undo = track(doc);
+      for (const word of ["a", "b"]) {
+        doc.getText("text").push(word);
+        doc.commit();
+      }
+      undo.undo();
+      return { doc, undo };
+    };
+    // The document shows the same content all the time.
+    const quiet: [string, (doc: Js.LoroDoc) => void][] = [
+      ["detach", (doc) => doc.detach()],
+      ["checkout to this version", (doc) => doc.checkout(doc.frontiers())],
+      [
+        "checkout to an equal version",
+        (doc) => doc.checkout([{ peer: "1", counter: 0 }]),
+      ],
+    ];
+
+    test.each(quiet)("%s and attach keep both stacks", (_name, leave) => {
+      const { doc, undo } = setup();
+      leave(doc);
+      doc.attach();
+      expect([undo.canUndo(), undo.canRedo()]).toEqual([true, true]);
+      undo.undo();
+      expect(doc.getText("text").toString()).toBe("");
+      undo.redo();
+      undo.redo();
+      expect(doc.getText("text").toString()).toBe("ab");
+    });
+
+    test("detach and attach keep a group open", () => {
+      const { doc, undo } = setup();
+      undo.groupStart();
+      doc.getText("text").push("x");
+      doc.commit();
+      doc.detach();
+      doc.attach();
+      doc.getText("text").push("y");
+      doc.commit();
+      undo.groupEnd();
+      undo.undo();
+      expect(doc.getText("text").toString()).toBe("a");
+    });
+
+    test("a checkout that shows other content clears both stacks", () => {
+      const { doc, undo } = setup();
+      doc.checkout([]);
+      doc.attach();
+      expect([undo.canUndo(), undo.canRedo()]).toEqual([false, false]);
+    });
+
+    test("attach clears the stacks if an import changed the content", () => {
+      const { doc, undo } = setup();
+      const peer = makeDoc(2);
+      send(doc, peer);
+      peer.getText("text").insert(0, "P");
+      doc.detach();
+      send(peer, doc);
+      doc.attach();
+      expect([undo.canUndo(), undo.canRedo()]).toEqual([false, false]);
+    });
+  });
+
+  test(`${name} forgets the copies that no step can reach`, () => {
+    const doc = makeDoc(1);
+    const undo = new UndoManager(doc, { mergeInterval: 0, maxUndoSteps: 10 });
+    const map = doc.getMap("map");
+    const used: number[] = [];
+    for (let i = 1; i <= 1_000; i += 1) {
+      (map.setContainer("child", newChild("Text")) as Js.LoroText).insert(0, "abc");
+      doc.commit();
+      map.delete("child");
+      doc.commit();
+      undo.undo();
+      if (i % 250 === 0) used.push(undo.usedBytes());
+    }
+    expect(used[3]).toBeLessThan(used[0]! * 2);
+    expect(doc.toJSON()).toEqual({ map: { child: "abc" } });
+  });
 
   describe(`${name} other writes`, () => {
     test("a detached Tree keeps its nodes when it is attached", () => {

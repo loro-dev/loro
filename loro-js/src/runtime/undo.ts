@@ -1,6 +1,7 @@
 import type { Id as CodecId } from "../codec/types";
 import { LoroText, type Cursor, type LoroContainer } from "./containers";
 import type { LoroDoc } from "./document";
+import { parseContainerId } from "./ids";
 import {
   ElementRemap,
   hasMissingMovableAnchor,
@@ -18,6 +19,7 @@ import type {
 import {
   hasTextMark,
   LocalInverse,
+  StepInverse,
   UndoDiffBatch,
   type InternalUndoEvent,
   type UndoDiff,
@@ -48,7 +50,7 @@ const MAX_REPLY_COMMITS = 4;
 interface StackItem {
   span: CounterSpan;
   meta: UndoItemValue;
-  inverse: LocalInverse | undefined;
+  inverse: StepInverse | undefined;
   readonly cids: Set<ContainerID>;
   readonly textStyleCids: Set<ContainerID>;
   markedTexts: Map<ContainerID, MarkedText> | undefined;
@@ -296,7 +298,7 @@ class UndoStack {
     const item: StackItem = {
       span: { start: span.start, end: span.end },
       meta,
-      inverse,
+      inverse: StepInverse.of(inverse),
       cids,
       textStyleCids,
       markedTexts: undefined,
@@ -348,10 +350,7 @@ class UndoStack {
     }
 
     top.span = { start: top.span.start, end: span.end };
-    top.inverse =
-      top.inverse !== undefined && inverse !== undefined
-        ? top.inverse.chain(inverse)
-        : undefined;
+    top.inverse = top.inverse?.chain(inverse);
     for (const cid of cids) top.cids.add(cid);
     for (const cid of textStyleCids) top.textStyleCids.add(cid);
     this.#noteTouched({ cids, textStyleCids, meta: emptyMeta() });
@@ -643,6 +642,7 @@ export class UndoManager {
   #provenanceDirty = false;
   /** Provenance entries that the last scan kept. */
   #provenancePrunedTo = 32;
+  #remapPrunedTo = 32;
   #destroyed = false;
 
   readonly #unsubscribeUndo: () => void;
@@ -1208,7 +1208,7 @@ export class UndoManager {
     later: UndoDiffBatch,
   ): UndoDiffBatch | undefined {
     const inv = item.inverse;
-    if (inv === undefined || !inv.valid) return undefined;
+    if (inv === undefined) return undefined;
     if (inv.estimatedBytes() > MAX_JUDGED_INVERSE_BYTES) return undefined;
     const spans = this.#doc._splitSpanBasedOnDeps(peerBig, item.span);
     if (spans.length !== 1) return undefined;
@@ -1557,7 +1557,7 @@ export class UndoManager {
 
     // Fast path: single-run recorded LocalInverse matching exact span & deps.
     let sealed: SealedInverse | undefined;
-    if (spans.length === 1 && item.inverse !== undefined && item.inverse.valid) {
+    if (spans.length === 1 && item.inverse !== undefined) {
       const candidate = item.inverse.seal();
       const { span, deps } = spans[0]!;
       if (
@@ -1797,6 +1797,20 @@ export class UndoManager {
     this.#reconcileTables();
   }
 
+  /**
+   * Forgets copies older than every step on the stacks: only a step older than a
+   * copy looks for it (Rust's `expire_copies_before`). The ID of a mergeable copy
+   * does not tell its age, so it stays until the stacks are empty.
+   */
+  #expireCopiesBefore(counter: number): void {
+    for (const [original, copy] of this.#containerRemap) {
+      const id = parseContainerId(copy);
+      if (id.kind === "normal" && id.counter < counter) {
+        this.#containerRemap.delete(original);
+      }
+    }
+  }
+
   #reconcileTables(): void {
     if (this.#processingUndo) return;
     if (this.#undo.isEmpty) this.#undo.clear();
@@ -1808,6 +1822,7 @@ export class UndoManager {
       this.#elementRemap.clear();
       this.#provenance.clear();
       this.#provenancePrunedTo = 32;
+      this.#remapPrunedTo = 32;
       return;
     }
     const earliestCounter = Math.min(
@@ -1826,6 +1841,13 @@ export class UndoManager {
         ) {
           this.#provenance.prune(earliestLamport);
           this.#provenancePrunedTo = Math.max(32, this.#provenance.size);
+        }
+        if (
+          this.#maxUndoBytes !== Infinity ||
+          this.#containerRemap.size >= 2 * this.#remapPrunedTo
+        ) {
+          this.#expireCopiesBefore(earliestCounter);
+          this.#remapPrunedTo = Math.max(32, this.#containerRemap.size);
         }
         // Only expire element/container remaps created strictly before the earliest stacked item.
         this.#elementRemap.expireThrough(earliestLamport - 1);

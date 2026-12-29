@@ -60,6 +60,10 @@ everything. A return without edits (`returned`) ends the interval.
 An undo step edits a mergeable child even when its key shows another container at the
 step's deps (`event_target` in Rust): the key can show the child again, with the state left
 there. Such edits are written before the map entry hides the child (`#orderBeforeHiding`).
+The same holds for everything below a tree node that the undo deletes again, if it existed
+at the step's deps (`#keepsEditsWhileHidden`): after "delete a node, `revertTo` an older
+version", two undos must show the node as it was before the deletion. Rust 1.21.4 shows
+the older content there.
 
 A container that comes back has a full-content public diff. If an undo step wrote that,
 content would double, so `_diffUndoRange` also reports the actual change (`kept`) and
@@ -83,7 +87,10 @@ items of such a tree, as `keepOwnedMapKeys` does. Comparing them with the hidden
 finds every node in place and drops its `create`.
 
 **Order.** `_applyUndoStep` applies movable-list plans first, but a plan whose list is hidden
-waits until the tree and map entries have brought its host back. An entry whose container
+waits until the tree and map entries have brought its host back.
+An entry that hides something (a tree entry that deletes a node, a map entry that replaces a
+mergeable child) runs after the edits of what it hides, including what still waits:
+that can fill a copy below the hidden node. An entry whose container
 is not there yet is deferred in the same way, and dropped if nothing brings it back.
 
 `_captureContainerSnapshot` reads containers that may be unreachable, such as a peer's write
@@ -118,6 +125,13 @@ touch the group.
 `compose_remote_event` does. Otherwise an unrelated remote edit splits the user's next edit
 into a step of its own.
 
+## Checkouts
+
+A checkout clears the stacks if it changes what the document shows. `#emit` does not tell undo
+managers about one that changes nothing, such as `detach()` with `attach()`. Rust also clears
+them for a round trip to a version with equal content but other hidden or replaced
+containers; loro.js keeps them, since the steps still fit.
+
 ## When a step throws
 
 `_applyUndoStep` runs in a rollback scope, so the document and both stacks stay as they
@@ -141,6 +155,17 @@ or the next undo sees our own op as the winner and overrides the peer:
 
 ## Cost
 
+- `StepInverse` holds the inverse of a step that commits are merged into. It combines
+  neighbours that stand for equally many commits, so n merged commits take O(n log n).
+  Adding each commit to one combined inverse copied all of it every time.
+- The containers that a step names by an older id are followed through `#containerRemap`.
+  `#expireCopiesBefore` forgets a copy once every step is newer than it, when the table has
+  doubled, or at once with `maxUndoBytes`. Copies of mergeable children have no counter and
+  stay until the stacks are empty, as in Rust.
+- A step whose commits have a peer's changes between them is undone with one checkout per
+  run of commits. Each costs time in proportion to the history it crosses, so 400 such
+  commits in one step take about a second (Rust 40 ms). An open group or a merge interval
+  gets there only if the peer's changes are in containers the steps do not touch.
 - `DeletedRun` collects the deletions of a commit in two stacks. Copying the deleted values on
   every deletion made many `list.delete(0, 1)` calls in one commit quadratic.
 - `#captureUndoDeletion` makes undoing a delete independent of document size.
@@ -159,6 +184,11 @@ undo bug.
 In these cases Rust is wrong (checked with 1.21.3 and 1.21.4) and loro.js does not copy it:
 
 - `revertTo` can leave a tree child that the target version does not have (1.21.3 only).
+- `diff()` with `applyDiff()` doubles the content of a mergeable child in the data of a node
+  that comes back, and keeps nodes of a mergeable tree that the target version does not
+  have. loro.js aligns such a child with its state in the batch (`#alignFullState`).
+  In both, a plain `applyDiff()` adds to a hidden mergeable child of a map that was visible
+  all the time: `diff()` lists its whole state. Pass `fullState: true` to replace it.
 - `diff()` with `applyDiff()` can swap siblings that have the same fractional index. Peers 1
   and 2 each create a first root, `x` and `y`, and sync: the order is `x y`, both at `80`.
   Move `x` below `y`, then apply the diff back: Rust gives `y x`, because `x` returns to `80`
@@ -183,5 +213,6 @@ effect. The rule in the root `AGENTS.md` asks for the skip.
 
 Tests: `loro-js/tests/undo-regressions.test.ts` and `undo-children.test.ts` run on both
 implementations. `undo-children-fuzz.test.ts` needs no reference: without a peer, each undo
-must lead to a state the document had before. That oracle also finds Rust's errors.
+must lead to a state the document had before. Half of its shapes also call `revertTo`,
+`applyDiff`, `detach`, and `checkout` between the steps. That oracle also finds Rust's errors.
 `FUZZ_UNDO_SEEDS=<from>,<count>` runs more seeds.

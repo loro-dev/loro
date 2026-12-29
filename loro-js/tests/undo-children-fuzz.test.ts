@@ -21,6 +21,9 @@ import { makeDoc } from "./support/test-utils";
  * - Op ids are unique, and a tree node's id is the id of the op that creates it.
  * - Peers that exchange everything, or load it, show the same document.
  * - Without a peer, each undo or redo leads to a state the document had before.
+ * - `revertTo()`, and applying a diff, lead to the content of the target version.
+ * - Leaving the version and coming back changes no content. If nothing else was
+ *   shown in between, it leaves the stacks alone too.
  *
  * `FUZZ_UNDO_SEEDS=<from>,<count>` runs other seeds than the pinned ones.
  */
@@ -30,16 +33,20 @@ type Random = [number, number, number, number, number];
 type Step =
   | { kind: "edit"; edits: Random[]; as: "one commit" | "one group" | "own steps" }
   | { kind: "peer"; edits: Random[] }
-  | { kind: "sync" | "undo" | "redo" };
+  | { kind: "sync" | "undo" | "redo" }
+  /** Goes to the version after an earlier step; `to` picks the step. */
+  | { kind: "revert" | "apply" | "visit"; to: number }
+  | { kind: "detach" };
 
 const SMALL_SEEDS = 16;
 /** Seeds that failed while this suite was written. */
 const PINNED: Partial<Record<Host, number[]>> = {
-  MovableList: [13, 28, 147, 220, 323],
+  MovableList: [13, 28, 89, 147, 220, 323],
   Map: [100, 118, 197, 258, 323, 586],
   List: [323, 561],
-  mergeable: [36, 79, 150, 241, 341, 567],
-  any: [84, 153, 403],
+  mergeable: [36, 79, 150, 241, 341, 567, 1000005, 1020108, 1030120, 1040011],
+  "node data": [5, 36, 1000130, 1020007, 1040021],
+  any: [84, 153, 403, 1020023],
 };
 
 function generator(seed: number): (limit: number) => number {
@@ -52,7 +59,11 @@ function generator(seed: number): (limit: number) => number {
   };
 }
 
-function script(seed: number, withPeer: boolean): { base: Random[]; steps: Step[] } {
+function script(
+  seed: number,
+  withPeer: boolean,
+  travels: boolean,
+): { base: Random[]; steps: Step[] } {
   const next = generator(seed);
   const random = (): Random => [0, 0, 0, 0, 0].map(() => next(1 << 20)) as Random;
   const many = (length: number): Random[] => Array.from({ length }, random);
@@ -77,7 +88,14 @@ function script(seed: number, withPeer: boolean): { base: Random[]; steps: Step[
   for (const kind of ["undo", "undo", "undo", "redo", "undo"] as const) {
     steps.push({ kind });
   }
-  return { base, steps };
+  if (!travels) return { base, steps };
+  const kinds = ["revert", "revert", "revert", "apply", "visit", "detach"] as const;
+  const travelled = steps.flatMap((step): Step[] => {
+    if (next(3) > 0) return [step];
+    const kind = kinds[next(kinds.length)]!;
+    return [step, kind === "detach" ? { kind } : { kind, to: next(1 << 20) }];
+  });
+  return { base, steps: travelled };
 }
 
 const CHILDREN = {
@@ -289,8 +307,13 @@ function send(from: LoroDoc, to: LoroDoc): void {
   to.import(from.export({ mode: "update", from: to.version() }));
 }
 
-function run(seed: number, host: Host, withPeer: boolean, mode: "snapshot" | "update") {
-  const { base, steps } = script(seed, withPeer);
+function run(
+  seed: number,
+  host: Host,
+  { withPeer, travels }: { withPeer: boolean; travels: boolean },
+  mode: "snapshot" | "update",
+) {
+  const { base, steps } = script(seed, withPeer, travels);
   const source = makeDoc(3);
   for (const random of base) {
     edit(source, host, random);
@@ -301,6 +324,7 @@ function run(seed: number, host: Host, withPeer: boolean, mode: "snapshot" | "up
   b.import(source.export({ mode }));
   const undo = new UndoManager(a, { mergeInterval: 0 });
   const states = new Set([content(a)]);
+  const versions = [{ frontiers: a.frontiers(), shown: content(a) }];
   const commit = (): void => {
     a.commit();
     states.add(content(a));
@@ -322,6 +346,28 @@ function run(seed: number, host: Host, withPeer: boolean, mode: "snapshot" | "up
     } else if (step.kind === "sync") {
       send(b, a);
       send(a, b);
+    } else if (step.kind === "revert" || step.kind === "apply") {
+      const { frontiers, shown } = versions[step.to % versions.length]!;
+      if (step.kind === "revert") a.revertTo(frontiers);
+      // Without `fullState`, the state that a diff has for a mergeable child
+      // is added to what the child held when it was hidden.
+      else a.applyDiff(a.diff(a.frontiers(), frontiers), { fullState: true });
+      commit();
+      if (content(a) !== shown) {
+        throw new Error(`${step.kind} at step ${index}: ${content(a)} is not ${shown}`);
+      }
+    } else if (step.kind === "visit" || step.kind === "detach") {
+      const before = [content(a), undo.canUndo(), undo.canRedo()];
+      if (step.kind === "detach") a.detach();
+      else a.checkout(versions[step.to % versions.length]!.frontiers);
+      const quiet = step.kind === "detach";
+      a.attach();
+      const after = [content(a), undo.canUndo(), undo.canRedo()];
+      const same = quiet ? before.join() === after.join() : before[0] === after[0];
+      if (!same)
+        throw new Error(
+          `${step.kind} at step ${index}: ${before.join()} to ${after.join()}`,
+        );
     } else {
       // A step that changes nothing visible is used up: go on to one that does.
       const before = content(a);
@@ -335,6 +381,7 @@ function run(seed: number, host: Host, withPeer: boolean, mode: "snapshot" | "up
         throw new Error(`${step.kind} at step ${index} made a new state: ${content(a)}`);
       }
     }
+    versions.push({ frontiers: a.frontiers(), shown: content(a) });
   }
 
   expect(historyFaults(a)).toEqual([]);
@@ -350,24 +397,26 @@ function run(seed: number, host: Host, withPeer: boolean, mode: "snapshot" | "up
 
 const [firstSeed, seedCount] = (process.env["FUZZ_UNDO_SEEDS"] ?? "").split(",");
 
-describe.each([false, true])(
-  "random undo of child containers, with a peer: %s",
-  (peer) => {
-    test.each(HOSTS)("in %s", (host) => {
-      const seeds = firstSeed
-        ? Array.from({ length: Number(seedCount ?? 1) }, (_, i) => Number(firstSeed) + i)
-        : [...Array(SMALL_SEEDS).keys(), ...(PINNED[host] ?? [])];
-      const failures: string[] = [];
-      for (const seed of seeds) {
-        for (const mode of ["snapshot", "update"] as const) {
-          try {
-            run(seed, host, peer, mode);
-          } catch (error) {
-            failures.push(`seed ${seed}, loaded from ${mode}: ${String(error)}`);
-          }
+describe.each([
+  { withPeer: false, travels: false },
+  { withPeer: true, travels: false },
+  { withPeer: false, travels: true },
+  { withPeer: true, travels: true },
+])("random undo of child containers, %o", (shape) => {
+  test.each(HOSTS)("in %s", (host) => {
+    const seeds = firstSeed
+      ? Array.from({ length: Number(seedCount ?? 1) }, (_, i) => Number(firstSeed) + i)
+      : [...Array(SMALL_SEEDS).keys(), ...(PINNED[host] ?? [])];
+    const failures: string[] = [];
+    for (const seed of seeds) {
+      for (const mode of ["snapshot", "update"] as const) {
+        try {
+          run(seed, host, shape, mode);
+        } catch (error) {
+          failures.push(`seed ${seed}, loaded from ${mode}: ${String(error)}`);
         }
       }
-      expect(failures).toEqual([]);
-    });
-  },
-);
+    }
+    expect(failures).toEqual([]);
+  });
+});
