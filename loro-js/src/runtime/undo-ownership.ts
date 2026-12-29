@@ -17,6 +17,7 @@ import {
   sameIdLp,
   StepOps,
   type IdLp,
+  type RelinquishedStyleEntry,
   type RestoreLog,
   type StepMode,
   type TreePlacement,
@@ -335,6 +336,29 @@ export class ProvenanceCore {
     }
   }
 
+  /** Whether `op` is itself a recorded restore op in this provenance table. */
+  hasLiveRestore(op: IdLp): boolean {
+    return this.#restored.has(idLpKey(op));
+  }
+
+  /**
+   * Walks `op`'s restore chain, stopping at the first write inside `step`
+   * (matching Rust `ProvenanceCore::effective_op`).
+   */
+  effectiveOpForStep(step: StepOps, op: IdLp): IdLp {
+    let cur = op;
+    const seen = new Set<string>();
+    while (!step.contains(cur)) {
+      const k = idLpKey(cur);
+      if (seen.has(k)) break;
+      seen.add(k);
+      const entry = this.#restored.get(k);
+      if (entry === undefined) break;
+      cur = entry.target;
+    }
+    return cur;
+  }
+
   /** Whether `op` is a live target restored by some later op of this peer. */
   hasRestoreOf(op: IdLp): boolean {
     for (const entry of this.#restored.values()) {
@@ -391,12 +415,20 @@ export class ProvenanceCore {
 export class ProvenancePair {
   readonly values = new ProvenanceCore();
   readonly positions = new ProvenanceCore();
-  /** Marks relinquished as equal-value duplicates (`idLpKey(op)` -> lamport). */
-  readonly relinquished = new Map<string, number>();
+  /** Marks relinquished as equal-value duplicates (`idLpKey(op)` -> lamport + cutoff). */
+  readonly relinquished = new Map<
+    string,
+    { readonly lamport: number; readonly firstLamport: number }
+  >();
   /** Restored text-style start anchors per container for indexed undo style queries. */
   readonly #restoredStylesByCid = new Map<
     ContainerID,
     { readonly startId: CodecId; readonly written: IdLp }[]
+  >();
+  /** Relinquished text-style start anchors per container for indexed undo style queries. */
+  readonly #relinquishedStylesByCid = new Map<
+    ContainerID,
+    { readonly startId: CodecId; readonly id: IdLp; readonly firstLamport: number }[]
   >();
 
   clear(): void {
@@ -404,6 +436,7 @@ export class ProvenancePair {
     this.positions.clear();
     this.relinquished.clear();
     this.#restoredStylesByCid.clear();
+    this.#relinquishedStylesByCid.clear();
   }
 
   recordLog(log: RestoreLog): void {
@@ -424,7 +457,20 @@ export class ProvenancePair {
       }
     }
     for (const rel of log.relinquished) {
-      this.relinquished.set(idLpKey(rel), rel.lamport);
+      this.relinquished.set(idLpKey(rel.id), {
+        lamport: rel.id.lamport,
+        firstLamport: rel.firstLamport,
+      });
+      let list = this.#relinquishedStylesByCid.get(rel.cid);
+      if (list === undefined) {
+        list = [];
+        this.#relinquishedStylesByCid.set(rel.cid, list);
+      }
+      list.push({
+        startId: rel.styleStartId,
+        id: rel.id,
+        firstLamport: rel.firstLamport,
+      });
     }
   }
 
@@ -434,16 +480,25 @@ export class ProvenancePair {
     return this.#restoredStylesByCid.get(cid) ?? [];
   }
 
+  relinquishedStyleStartIds(cid: ContainerID): readonly {
+    readonly startId: CodecId;
+    readonly id: IdLp;
+    readonly firstLamport: number;
+  }[] {
+    return this.#relinquishedStylesByCid.get(cid) ?? [];
+  }
+
   prune(earliestLamport: number): void {
     this.values.prune(earliestLamport);
     this.positions.prune(earliestLamport);
     if (earliestLamport === Infinity) {
       this.relinquished.clear();
       this.#restoredStylesByCid.clear();
+      this.#relinquishedStylesByCid.clear();
     } else {
       if (this.relinquished.size >= 64) {
-        for (const [k, lp] of this.relinquished) {
-          if (lp < earliestLamport) this.relinquished.delete(k);
+        for (const [k, entry] of this.relinquished) {
+          if (entry.lamport < earliestLamport) this.relinquished.delete(k);
         }
       }
       for (const [cid, list] of this.#restoredStylesByCid) {
@@ -454,10 +509,21 @@ export class ProvenancePair {
         const kept = list.filter(
           (entry) =>
             entry.written.lamport >= earliestLamport ||
-            this.values.effectiveOp(entry.written) !== entry.written,
+            this.values.hasLiveRestore(entry.written),
         );
         if (kept.length === 0) this.#restoredStylesByCid.delete(cid);
         else if (kept.length !== list.length) this.#restoredStylesByCid.set(cid, kept);
+      }
+      for (const [cid, list] of this.#relinquishedStylesByCid) {
+        if (list.length === 0) {
+          this.#relinquishedStylesByCid.delete(cid);
+          continue;
+        }
+        const kept = list.filter((entry) => this.relinquished.has(idLpKey(entry.id)));
+        if (kept.length === 0) this.#relinquishedStylesByCid.delete(cid);
+        else if (kept.length !== list.length) {
+          this.#relinquishedStylesByCid.set(cid, kept);
+        }
       }
     }
   }
@@ -467,10 +533,13 @@ export class ProvenancePair {
     for (const [cid, list] of this.#restoredStylesByCid) {
       styleBytes += 32 + cid.length * 2 + list.length * 48;
     }
+    for (const [cid, list] of this.#relinquishedStylesByCid) {
+      styleBytes += 32 + cid.length * 2 + list.length * 48;
+    }
     return (
       this.values.estimatedBytes() +
       this.positions.estimatedBytes() +
-      this.relinquished.size * 32 +
+      this.relinquished.size * 40 +
       styleBytes
     );
   }
@@ -480,7 +549,7 @@ export type StyleStepMatch =
   | { readonly kind: "outside" }
   | { readonly kind: "in-step" }
   | { readonly kind: "restored"; readonly original: IdLp }
-  | { readonly kind: "relinquished" };
+  | { readonly kind: "relinquished"; readonly cutoff: number };
 
 export class Ownership {
   constructor(
@@ -499,31 +568,25 @@ export class Ownership {
 
   /**
    * Determines whether a covering style op `winner` belongs to `this.step`
-   * (directly or via a later local restore chain), was relinquished, or is outside.
+   * (stopping at the first write inside `this.step`, matching Rust
+   * `Ownership::effective_style_op`), was relinquished, or is outside.
    */
   effectiveStyleOp(style: TextStyle): StyleStepMatch {
     const id: IdLp = { peer: style.startId.peer, lamport: style.lamport };
-    if (this.provenance.relinquished.has(idLpKey(id))) {
-      return { kind: "relinquished" };
-    }
-    if (this.step.contains(id)) {
+    if (!this.step.isBefore(id)) {
+      if (!this.step.contains(id)) return { kind: "outside" };
+      if (this.provenance.values.hasLiveRestore(id)) {
+        return { kind: "restored", original: id };
+      }
       return { kind: "in-step" };
     }
-    if (this.step.isBefore(id)) {
-      // Follow restoration chain to see if this later op restored one of the step's marks.
-      let cur = id;
-      const seen = new Set<string>();
-      while (true) {
-        const k = idLpKey(cur);
-        if (seen.has(k)) break;
-        seen.add(k);
-        const eff = this.provenance.values.effectiveOp(cur);
-        if (this.step.contains(eff)) {
-          return { kind: "restored", original: eff };
-        }
-        break;
-      }
-      return { kind: "outside" };
+    const source = this.provenance.values.effectiveOpForStep(this.step, id);
+    if (this.step.contains(source)) {
+      return { kind: "restored", original: source };
+    }
+    const rel = this.provenance.relinquished.get(idLpKey(source));
+    if (rel !== undefined) {
+      return { kind: "relinquished", cutoff: rel.firstLamport };
     }
     return { kind: "outside" };
   }
@@ -582,7 +645,7 @@ export interface DecideResult {
   readonly styleWrites: StyleWrites;
   readonly mapRestores: Map<string, IdLp>;
   readonly treeRestores: Map<ContainerID, Map<TreeID, IdLp | undefined>>;
-  readonly relinquishedStyleOps: IdLp[];
+  readonly relinquishedStyleOps: RelinquishedStyleEntry[];
   readonly isCompletelyEmpty: boolean;
 }
 

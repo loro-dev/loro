@@ -6,6 +6,7 @@ import {
   encodeFastUpdatesBody,
   EncodeMode,
   type DecodedChange,
+  type DecodedOperation,
 } from "../src/codec/index";
 import {
   Awareness as JsAwareness,
@@ -511,6 +512,247 @@ for (const [name, engine] of getRuntimeCases()) {
       expect(doc.JSONPath("$.items[?@.nested.flag == true].title")).toEqual(["yes"]);
       expect(calls).toBe(0);
     });
+
+    test("B3: undoing deleted plain roots restores the root without skipping to earlier edits", () => {
+      for (const kind of [
+        "Text",
+        "List",
+        "Map",
+        "Counter",
+        "MovableList",
+        "Tree",
+      ] as const) {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        let rootId: ContainerID;
+        let expected: unknown;
+        if (kind === "Text") {
+          const c = doc.getText("x");
+          c.insert(0, "hi");
+          rootId = c.id;
+          expected = "hi";
+        } else if (kind === "List") {
+          const c = doc.getList("x");
+          c.push(1);
+          rootId = c.id;
+          expected = [1];
+        } else if (kind === "Map") {
+          const c = doc.getMap("x");
+          c.set("k", 1);
+          rootId = c.id;
+          expected = { k: 1 };
+        } else if (kind === "Counter") {
+          const c = doc.getCounter("x");
+          c.increment(5);
+          rootId = c.id;
+          expected = 5;
+        } else if (kind === "MovableList") {
+          const c = doc.getMovableList("x");
+          c.push(1);
+          rootId = c.id;
+          expected = [1];
+        } else {
+          const c = doc.getTree("x");
+          const node = c.createNode();
+          rootId = c.id;
+          expected = [
+            {
+              id: node.id,
+              parent: null,
+              index: 0,
+              fractional_index: node.fractionalIndex(),
+              meta: {},
+              children: [],
+            },
+          ];
+        }
+        doc.commit();
+        const fBefore = doc.frontiers();
+
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        doc.getText("other").insert(0, "keep");
+        doc.commit();
+
+        doc.deleteRootContainer(rootId);
+        doc.commit();
+
+        expect(undo.undo()).toBe(true);
+        expect(doc.getText("other").toString()).toBe("keep");
+        expect(doc.toJSON().x).toEqual(expected);
+        expect(fBefore.length).toBe(1);
+      }
+
+      // diff across deleteRootContainer for Map.
+      {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        const map = doc.getMap("x");
+        map.set("k", 1);
+        doc.commit();
+        const fKeep = doc.frontiers();
+        doc.deleteRootContainer(map.id);
+        doc.commit();
+        const fAfter = doc.frontiers();
+        expect(doc.diff(fKeep, fAfter)).toEqual([[map.id, { type: "map", updated: {} }]]);
+        expect(doc.diff(fAfter, fKeep)).toEqual([
+          [map.id, { type: "map", updated: { k: 1 } }],
+        ]);
+      }
+
+      // Repopulating a deleted map, undoing, and redoing preserves the map.
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      const map = doc.getMap("m");
+      map.set("a", 1);
+      doc.commit();
+      doc.deleteRootContainer(map.id);
+      doc.commit();
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      map.set("back", 2);
+      doc.commit();
+      expect(undo.undo()).toBe(true);
+      expect(doc.toJSON()).toEqual({});
+      expect(undo.redo()).toBe(true);
+      expect(doc.toJSON()).toEqual({ m: { back: 2 } });
+    });
+
+    test("M11: overlapping style marks support full repeated undo/redo cycles", () => {
+      // 2, 3, and 4 full-range overlapping marks.
+      for (const values of [
+        ["a", "b"],
+        ["a", "b", "c"],
+        ["a", "b", "c", "d"],
+      ]) {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        const text = doc.getText("t");
+        text.insert(0, "abc");
+        doc.commit();
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        for (const v of values) {
+          text.mark({ start: 0, end: 3 }, "bold", v);
+          doc.commit();
+        }
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+          for (let i = values.length - 1; i >= 0; i -= 1) {
+            expect(undo.undo()).toBe(true);
+            const expected =
+              i === 0
+                ? [{ insert: "abc" }]
+                : [{ insert: "abc", attributes: { bold: values[i - 1] } }];
+            expect(text.toDelta()).toEqual(expected);
+          }
+          for (let i = 0; i < values.length; i += 1) {
+            expect(undo.redo()).toBe(true);
+            expect(text.toDelta()).toEqual([
+              { insert: "abc", attributes: { bold: values[i] } },
+            ]);
+          }
+        }
+      }
+
+      // Partial-range overlapping marks + unmark + equal-value mark.
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      const text = doc.getText("t");
+      text.insert(0, "abcdef");
+      doc.commit();
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      text.mark({ start: 0, end: 6 }, "bold", "a");
+      doc.commit();
+      text.mark({ start: 1, end: 5 }, "bold", "b");
+      doc.commit();
+      text.mark({ start: 2, end: 4 }, "bold", "b");
+      doc.commit();
+      text.mark({ start: 2, end: 4 }, "bold", null);
+      doc.commit();
+
+      const snap0 = [{ insert: "abcdef" }];
+      const snap1 = [{ insert: "abcdef", attributes: { bold: "a" } }];
+      const snap2 = [
+        { insert: "a", attributes: { bold: "a" } },
+        { insert: "bcde", attributes: { bold: "b" } },
+        { insert: "f", attributes: { bold: "a" } },
+      ];
+      const snap4 = [
+        { insert: "a", attributes: { bold: "a" } },
+        { insert: "b", attributes: { bold: "b" } },
+        { insert: "cd" },
+        { insert: "e", attributes: { bold: "b" } },
+        { insert: "f", attributes: { bold: "a" } },
+      ];
+
+      expect(text.toDelta()).toEqual(snap4);
+      expect(undo.undo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap2);
+      expect(undo.undo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap1);
+      expect(undo.undo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap0);
+      expect(undo.redo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap1);
+      expect(undo.redo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap2);
+      expect(undo.redo()).toBe(true);
+      expect(text.toDelta()).toEqual(snap4);
+    });
+
+    test("M12: identical astral Unicode history with different op segmentation imports in linear time", () => {
+      const count = 16_000;
+      const singleOpDoc = new LoroDoc();
+      singleOpDoc.setPeerId(1);
+      singleOpDoc.getText("t").insert(0, "😀".repeat(count));
+      singleOpDoc.commit();
+
+      const segmentedOps: DecodedOperation[] = [];
+      for (let i = 0; i < count; i += 1) {
+        segmentedOps.push({
+          container: { kind: "root", name: "t", containerType: ContainerType.Text },
+          counter: i,
+          length: 1,
+          content: { type: "text-insert", position: i, value: "😀" },
+        });
+      }
+      const segmentedBlob = makeFastUpdate(
+        [
+          {
+            id: { peer: 1n, counter: 0 },
+            dependencies: [],
+            lamport: 0,
+            timestamp: 0n,
+            message: undefined,
+            operations: segmentedOps,
+          },
+        ],
+        [],
+      );
+
+      const start = performance.now();
+      singleOpDoc.import(segmentedBlob);
+      const elapsed = performance.now() - start;
+      expect(singleOpDoc.getText("t").length).toBe(count * 2);
+      expect(elapsed).toBeLessThan(name === "loro.js" ? 250 : 10_000);
+    });
+
+    test("m6: mergeInterval handles Infinity, negative/NaN, and fractional values like WASM", () => {
+      const check = (mergeInterval: number, expectedAfterOneUndo: string): void => {
+        const doc = new LoroDoc();
+        const undo = new UndoManager(doc, { mergeInterval });
+        doc.getText("t").insert(0, "a");
+        doc.commit();
+        doc.getText("t").insert(1, "b");
+        doc.commit();
+        expect(undo.undo()).toBe(true);
+        expect(doc.getText("t").toString()).toBe(expectedAfterOneUndo);
+      };
+      check(Infinity, "");
+      check(-Infinity, "a");
+      check(Number.NaN, "a");
+      check(-1, "a");
+      check(0, "a");
+      check(0.9, "a");
+      check(5000.9, "");
+    });
   });
 }
 
@@ -624,6 +866,60 @@ describe("loro.js review regression specifics", () => {
     expect(() => atomicAwareness.setLocalState(circular as Value)).toThrow(/circular/iu);
     expect(atomicAwareness.getLocalState()).toEqual({ ok: true });
     expect(() => atomicAwareness.encodeAll()).not.toThrow();
+  });
+
+  test("M13: EphemeralStore and Awareness preserve own __proto__ keys", () => {
+    const payload = JSON.parse('{"__proto__":{"flag":true},"a":3}') as Value;
+
+    const s1 = new JsEphemeralStore();
+    s1.set("k", payload);
+    const s2 = new JsEphemeralStore();
+    s2.apply(s1.encodeAll());
+    const decodedStore = s2.get("k") as Record<string, unknown>;
+    expect(Object.hasOwn(decodedStore, "__proto__")).toBe(true);
+    expect(decodedStore.flag).toBeUndefined();
+    expect(JSON.stringify(decodedStore)).toBe('{"__proto__":{"flag":true},"a":3}');
+
+    const a1 = new JsAwareness(1);
+    a1.setLocalState(payload);
+    const a2 = new JsAwareness(2);
+    a2.apply(a1.encodeAll());
+    const decodedAwareness = a2.getAllStates()["1"] as Record<string, unknown>;
+    expect(Object.hasOwn(decodedAwareness, "__proto__")).toBe(true);
+    expect(decodedAwareness.flag).toBeUndefined();
+    expect(JSON.stringify(decodedAwareness)).toBe('{"__proto__":{"flag":true},"a":3}');
+  });
+
+  test("M14: throwing onPush during ordinary commits still enforces undo limits", () => {
+    const d1 = new JsLoroDoc();
+    const u1 = new JsUndoManager(d1, {
+      mergeInterval: 0,
+      maxUndoSteps: 0,
+      onPush() {
+        throw new Error("callback failed");
+      },
+    });
+    for (let i = 0; i < 4; i += 1) {
+      d1.getText("t").insert(i, "x");
+      expect(() => d1.commit()).toThrow("callback failed");
+    }
+    expect(u1.canUndo()).toBe(false);
+    expect(u1.usedBytes()).toBeLessThan(200);
+
+    const d2 = new JsLoroDoc();
+    const u2 = new JsUndoManager(d2, {
+      mergeInterval: 0,
+      maxUndoBytes: 0,
+      onPush() {
+        throw new Error("callback failed");
+      },
+    });
+    for (let i = 0; i < 4; i += 1) {
+      d2.getText("t").insert(i, "x");
+      expect(() => d2.commit()).toThrow("callback failed");
+    }
+    expect(u2.canUndo()).toBe(false);
+    expect(u2.usedBytes()).toBeLessThan(200);
   });
 });
 

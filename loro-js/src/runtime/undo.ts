@@ -467,9 +467,11 @@ export class UndoManager {
     this.#mergeInterval =
       rawMerge === undefined
         ? 1000
-        : !Number.isFinite(rawMerge)
-          ? 0
-          : Math.max(0, rawMerge);
+        : rawMerge === Infinity
+          ? Infinity
+          : !Number.isFinite(rawMerge)
+            ? 0
+            : Math.max(0, Math.trunc(rawMerge));
     const rawSteps = config.maxUndoSteps;
     this.#maxUndoSteps =
       rawSteps === undefined
@@ -873,13 +875,16 @@ export class UndoManager {
     this.#nextCounter = latestCounter;
 
     // Item is ALREADY on the stack when onPush runs (so canUndo() is true inside onPush).
-    if (this.#onPush !== undefined) {
-      const meta = normalizeMeta(
-        this.#onPush(true, { start: span.start, end: span.end }, event.publicEvent),
-      );
-      this.#undo.setMeta(meta, span);
+    try {
+      if (this.#onPush !== undefined) {
+        const meta = normalizeMeta(
+          this.#onPush(true, { start: span.start, end: span.end }, event.publicEvent),
+        );
+        this.#undo.setMeta(meta, span);
+      }
+    } finally {
+      this.#shrinkToFit();
     }
-    this.#shrinkToFit();
   }
 
   #recordExcluded(event: InternalUndoEvent, latestCounter: number): void {

@@ -806,7 +806,7 @@ function encodedToValue(root: EncodedLoroValue): Value {
     | {
         readonly kind: "map";
         readonly entries: readonly (readonly [string, EncodedLoroValue])[];
-        readonly out: Record<string, Value>;
+        readonly out: [string, Value][];
         index: number;
       };
   const stack: Frame[] = [];
@@ -844,7 +844,7 @@ function encodedToValue(root: EncodedLoroValue): Value {
         if (pending.value.length === 0) {
           decoded = {};
         } else {
-          stack.push({ kind: "map", entries: pending.value, out: {}, index: 0 });
+          stack.push({ kind: "map", entries: pending.value, out: [], index: 0 });
           pending = pending.value[0]![1];
           continue;
         }
@@ -865,7 +865,7 @@ function encodedToValue(root: EncodedLoroValue): Value {
         decoded = top.out;
       } else {
         const key = top.entries[top.index]![0];
-        top.out[key] = decoded;
+        top.out.push([key, decoded]);
         top.index += 1;
         if (top.index < top.entries.length) {
           pending = top.entries[top.index]![1];
@@ -873,7 +873,7 @@ function encodedToValue(root: EncodedLoroValue): Value {
           break;
         }
         stack.pop();
-        decoded = top.out;
+        decoded = Object.fromEntries(top.out);
       }
     }
   }

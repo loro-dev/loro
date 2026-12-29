@@ -6,6 +6,7 @@ import {
   idLpKey,
   sameIdLp,
   type IdLp,
+  type RelinquishedStyleEntry,
   type RestoreLog,
   type StepMode,
   type UndoAttributes,
@@ -69,7 +70,7 @@ export class DeferredStyles {
 export class StyleWrites {
   readonly visible: [ContainerID, UndoTextStyleMark[]][] = [];
   readonly deferred = new Map<ContainerID, UndoTextStyleMark[]>();
-  readonly relinquished: IdLp[] = [];
+  readonly relinquished: RelinquishedStyleEntry[] = [];
 
   isEmpty(): boolean {
     return this.visible.length === 0 && this.deferred.size === 0;
@@ -188,6 +189,50 @@ export class MarkedText {
   }
 }
 
+function resolveRelinquishedMatch(
+  history: readonly TextStyle[],
+  style: TextStyle,
+  initialCutoff: number,
+  ownership: Ownership,
+):
+  | { readonly kind: "in-step" }
+  | { readonly kind: "restored"; readonly original: IdLp }
+  | undefined {
+  let cutoff = initialCutoff;
+  const targetVal = style.value ?? null;
+  for (;;) {
+    let prior: TextStyle | undefined;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const op = history[i]!;
+      if (op.startId.peer === style.startId.peer) {
+        if (op.lamport >= cutoff) continue;
+      } else if (!deepValuesEqual(op.value ?? null, targetVal, STYLE_EQ_OPTS)) {
+        continue;
+      }
+      prior = op;
+      break;
+    }
+    if (prior === undefined) return undefined;
+    if (!deepValuesEqual(prior.value ?? null, targetVal, STYLE_EQ_OPTS)) {
+      return undefined;
+    }
+    const pm = ownership.effectiveStyleOp(prior);
+    if (pm.kind === "relinquished") {
+      if (pm.cutoff >= cutoff) return undefined;
+      cutoff = pm.cutoff;
+      continue;
+    }
+    if (pm.kind === "in-step") {
+      return {
+        kind: "restored",
+        original: { peer: prior.startId.peer, lamport: prior.lamport },
+      };
+    }
+    if (pm.kind === "restored") return pm;
+    return undefined;
+  }
+}
+
 function findSurvivingStyle(
   history: readonly TextStyle[],
   winner: TextStyle,
@@ -198,17 +243,17 @@ function findSurvivingStyle(
 ): TextStyle | undefined {
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const candidate = history[i]!;
-    if (
-      match.kind === "restored" &&
-      candidate.startId.peer === winner.startId.peer &&
-      candidate.lamport > match.original.lamport
-    ) {
+    if (candidate.startId.peer !== winner.startId.peer) {
+      return candidate;
+    }
+    if (match.kind === "restored" && candidate.lamport > match.original.lamport) {
       continue;
     }
     const candMatch = ownership.effectiveStyleOp(candidate);
-    if (candMatch.kind === "outside") {
-      return candidate;
+    if (candMatch.kind === "in-step" || candMatch.kind === "restored") {
+      continue;
     }
+    return candidate;
   }
   return undefined;
 }
@@ -311,12 +356,15 @@ export function restyleTextDiffs(
     for (const { startId } of ownership.provenance.restoredStyleStartIds(cid)) {
       addCandidate(container._styleAt(startId));
     }
+    for (const { startId } of ownership.provenance.relinquishedStyleStartIds(cid)) {
+      addCandidate(container._styleAt(startId));
+    }
     if (candidateStyles.length === 0) continue;
 
     const rawMarksByKey = new Map<string, UndoTextStyleMark[]>();
     for (const style of candidateStyles) {
-      const match = ownership.effectiveStyleOp(style);
-      if (match.kind !== "in-step" && match.kind !== "restored") continue;
+      const baseMatch = ownership.effectiveStyleOp(style);
+      if (baseMatch.kind === "outside") continue;
       const memberRuns = container._styleMemberRuns(style);
       if (memberRuns.length === 0) continue;
       const key = style.key;
@@ -329,6 +377,11 @@ export function restyleTextDiffs(
         key,
         (peer, start, end, history) => {
           if (history[history.length - 1] !== style) return;
+          const match =
+            baseMatch.kind === "relinquished"
+              ? resolveRelinquishedMatch(history, style, baseMatch.cutoff, ownership)
+              : baseMatch;
+          if (match === undefined) return;
           const run: SequenceIdRun = {
             start: { peer, counter: start },
             length: end - start,
@@ -347,10 +400,16 @@ export function restyleTextDiffs(
 
           // Equal-value mark: record relinquished provenance rather than writing a no-op mark.
           if (deepValuesEqual(style.value ?? null, targetValue, STYLE_EQ_OPTS)) {
-            const rk = idLpKey(winnerId);
+            const relId = match.kind === "restored" ? match.original : winnerId;
+            const rk = idLpKey(relId);
             if (!relinquishedKeys.has(rk)) {
               relinquishedKeys.add(rk);
-              writes.relinquished.push(winnerId);
+              writes.relinquished.push({
+                id: relId,
+                firstLamport: ownership.step.first,
+                cid,
+                styleStartId: style.startId,
+              });
             }
             return;
           }

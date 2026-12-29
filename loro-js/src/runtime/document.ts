@@ -2930,8 +2930,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       const id = current._codecId;
       if (id?.kind === "root" && !isMergeableContainerId(id)) {
-        const formatted = formatContainerId(id);
-        return this.#roots.has(formatted) && !this.#isRootHidden(formatted, current);
+        return this.#roots.has(formatContainerId(id));
       }
       if (this._isContainerDeleted(current)) return false;
       const parent = current.parent();
@@ -3521,9 +3520,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #peekDiffContainer(id: ContainerID): Container | undefined {
     const parsed = parseContainerId(id);
     if (parsed.kind === "root" && !isMergeableContainerId(parsed)) {
-      const existing = this.#roots.get(id);
-      if (existing === undefined || this.#isRootHidden(id, existing)) return undefined;
-      return existing as Container;
+      return this.#roots.get(id) as Container | undefined;
     }
     const existing = this.getContainerById(id);
     return existing !== undefined &&
@@ -4833,7 +4830,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   _containerPresence(cid: ContainerID): UndoPresence {
     const parsed = parseContainerId(cid);
     if (parsed.kind === "root" && !isMergeableContainerId(parsed)) {
-      return this.#isRootHidden(cid) ? "gone" : "alive";
+      // Top-level roots remain alive for undo ownership even when deleted/hidden.
+      return "alive";
     }
     const container = this.getContainerById(cid);
     if (container === undefined) return "gone";
@@ -15795,24 +15793,121 @@ function firstRecordMismatch(
     else bIdx = idx;
     return undefined;
   };
+  let aCurOp: DecodedOperation | undefined;
+  let aScalar = 0;
+  let aUtf16 = 0;
+  let bCurOp: DecodedOperation | undefined;
+  let bScalar = 0;
+  let bUtf16 = 0;
   let ctr = start;
   while (ctr < end) {
     const aOp = opAt(aOps, ctr, true);
     const bOp = opAt(bOps, ctr, false);
     if (aOp === undefined || bOp === undefined) return ctr;
+    if (aOp !== aCurOp) {
+      aCurOp = aOp;
+      aScalar = 0;
+      aUtf16 = 0;
+    }
+    if (bOp !== bCurOp) {
+      bCurOp = bOp;
+      bScalar = 0;
+      bUtf16 = 0;
+    }
     const len = Math.min(
       end - ctr,
       aOp.counter + aOp.length - ctr,
       bOp.counter + bOp.length - ctr,
     );
-    const aSlice = sliceOpIfNeeded(aOp, ctr, len);
-    const bSlice = sliceOpIfNeeded(bOp, ctr, len);
-    if (!operationEqual(a, b, aSlice, bSlice, jsonLossy)) {
-      return firstOperationMismatch(a, b, aOp, bOp, ctr, len, jsonLossy);
+    const ac = aOp.content;
+    const bc = bOp.content;
+    if (!containerIdsEqual(aOp.container, bOp.container) || ac.type !== bc.type) {
+      return ctr;
+    }
+    const aFrom = ctr - aOp.counter;
+    const bFrom = ctr - bOp.counter;
+    if (ac.type === "text-insert" && bc.type === "text-insert") {
+      if (ac.position + aFrom !== bc.position + bFrom) return ctr;
+      aUtf16 = advanceScalarUtf16Offset(ac.value, aScalar, aUtf16, aFrom, aOp.length);
+      bUtf16 = advanceScalarUtf16Offset(bc.value, bScalar, bUtf16, bFrom, bOp.length);
+      for (let i = 0; i < len; i += 1) {
+        const aCp = ac.value.codePointAt(aUtf16);
+        const bCp = bc.value.codePointAt(bUtf16);
+        if (aCp !== bCp || aCp === undefined || bCp === undefined) return ctr + i;
+        aUtf16 += aCp > 0xffff ? 2 : 1;
+        bUtf16 += bCp > 0xffff ? 2 : 1;
+      }
+      aScalar = aFrom + len;
+      bScalar = bFrom + len;
+    } else if (
+      (ac.type === "list-insert" || ac.type === "movable-list-insert") &&
+      bc.type === ac.type
+    ) {
+      if (ac.position + aFrom !== bc.position + bFrom) return ctr;
+      for (let i = 0; i < len; i += 1) {
+        if (
+          !changeLoroValuesEqual(
+            a.keys,
+            b.keys,
+            ac.values[aFrom + i]!,
+            bc.values[bFrom + i]!,
+            jsonLossy,
+          )
+        ) {
+          return ctr + i;
+        }
+      }
+    } else if (
+      (ac.type === "text-delete" ||
+        ac.type === "list-delete" ||
+        ac.type === "movable-list-delete") &&
+      bc.type === ac.type
+    ) {
+      const aPositive = ac.length >= 0n;
+      const bPositive = bc.length >= 0n;
+      for (let i = 0; i < len; i += 1) {
+        const aPos = aPositive ? ac.position : ac.position - (aFrom + i);
+        const bPos = bPositive ? bc.position : bc.position - (bFrom + i);
+        const aStartCounter =
+          ac.startId.counter + (aPositive ? aFrom + i : aOp.length - (aFrom + i + 1));
+        const bStartCounter =
+          bc.startId.counter + (bPositive ? bFrom + i : bOp.length - (bFrom + i + 1));
+        if (
+          aPos !== bPos ||
+          ac.startId.peer !== bc.startId.peer ||
+          aStartCounter !== bStartCounter
+        ) {
+          return ctr + i;
+        }
+      }
+    } else {
+      const aSlice = sliceOpIfNeeded(aOp, ctr, len);
+      const bSlice = sliceOpIfNeeded(bOp, ctr, len);
+      if (!operationEqual(a, b, aSlice, bSlice, jsonLossy)) {
+        return ctr;
+      }
     }
     ctr += len;
   }
   return undefined;
+}
+
+function advanceScalarUtf16Offset(
+  str: string,
+  curScalar: number,
+  curUtf16: number,
+  targetScalar: number,
+  totalScalars: number,
+): number {
+  if (targetScalar <= 0) return 0;
+  if (str.length === totalScalars) return targetScalar;
+  let off = targetScalar >= curScalar ? curUtf16 : 0;
+  let scalar = targetScalar >= curScalar ? curScalar : 0;
+  while (scalar < targetScalar && off < str.length) {
+    off += str.codePointAt(off)! > 0xffff ? 2 : 1;
+    scalar += 1;
+  }
+  return off;
 }
 
 function clonePendingOperation(operation: DecodedOperation): DecodedOperation {
@@ -15858,87 +15953,6 @@ function sliceUnicodeScalars(
     utf16To += str.codePointAt(utf16To)! > 0xffff ? 2 : 1;
   }
   return str.slice(utf16From, utf16To);
-}
-
-function firstOperationMismatch(
-  aRecord: HistoryRecord,
-  bRecord: HistoryRecord,
-  aOp: DecodedOperation,
-  bOp: DecodedOperation,
-  ctr: number,
-  len: number,
-  jsonLossy: boolean,
-): number {
-  if (
-    !containerIdsEqual(aOp.container, bOp.container) ||
-    aOp.content.type !== bOp.content.type
-  ) {
-    return ctr;
-  }
-  const aFrom = ctr - aOp.counter;
-  const bFrom = ctr - bOp.counter;
-  const ac = aOp.content;
-  const bc = bOp.content;
-  switch (ac.type) {
-    case "text-insert": {
-      const other = bc as typeof ac;
-      if (ac.position + aFrom !== other.position + bFrom) return ctr;
-      let aOff = scalarUtf16Offset(ac.value, aFrom, aOp.length);
-      let bOff = scalarUtf16Offset(other.value, bFrom, bOp.length);
-      for (let i = 0; i < len; i += 1) {
-        const aCp = ac.value.codePointAt(aOff);
-        const bCp = other.value.codePointAt(bOff);
-        if (aCp !== bCp || aCp === undefined || bCp === undefined) return ctr + i;
-        aOff += aCp > 0xffff ? 2 : 1;
-        bOff += bCp > 0xffff ? 2 : 1;
-      }
-      return ctr;
-    }
-    case "list-insert":
-    case "movable-list-insert": {
-      const other = bc as typeof ac;
-      if (ac.position + aFrom !== other.position + bFrom) return ctr;
-      for (let i = 0; i < len; i += 1) {
-        if (
-          !changeLoroValuesEqual(
-            aRecord.keys,
-            bRecord.keys,
-            ac.values[aFrom + i]!,
-            other.values[bFrom + i]!,
-            jsonLossy,
-          )
-        ) {
-          return ctr + i;
-        }
-      }
-      return ctr;
-    }
-    case "text-delete":
-    case "list-delete":
-    case "movable-list-delete": {
-      const other = bc as typeof ac;
-      const aPositive = ac.length >= 0n;
-      const bPositive = other.length >= 0n;
-      for (let i = 0; i < len; i += 1) {
-        const aPos = aPositive ? ac.position : ac.position - (aFrom + i);
-        const bPos = bPositive ? other.position : other.position - (bFrom + i);
-        const aStartCounter =
-          ac.startId.counter + (aPositive ? aFrom + i : aOp.length - (aFrom + i + 1));
-        const bStartCounter =
-          other.startId.counter + (bPositive ? bFrom + i : bOp.length - (bFrom + i + 1));
-        if (
-          aPos !== bPos ||
-          ac.startId.peer !== other.startId.peer ||
-          aStartCounter !== bStartCounter
-        ) {
-          return ctr + i;
-        }
-      }
-      return ctr;
-    }
-    default:
-      return ctr;
-  }
 }
 
 function operationEqual(

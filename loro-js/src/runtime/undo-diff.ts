@@ -252,9 +252,16 @@ export interface RestoreLogEntry {
   readonly styleStartId?: CodecId;
 }
 
+export interface RelinquishedStyleEntry {
+  readonly id: IdLp;
+  readonly firstLamport: number;
+  readonly cid: ContainerID;
+  readonly styleStartId: CodecId;
+}
+
 export interface RestoreLog {
   readonly entries: RestoreLogEntry[];
-  readonly relinquished: IdLp[];
+  readonly relinquished: RelinquishedStyleEntry[];
 }
 
 export function emptyRestoreLog(): RestoreLog {
