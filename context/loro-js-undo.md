@@ -66,7 +66,8 @@ that was empty at the step's deps has no public diff, only that entry. Ownership
 the original, since the copy does not exist yet. A key that the copy lacks still gives a
 peer's losing write its place back (`keepOwnedMapKeys`), and so does a key that the step set
 and deleted again, if the write that decides it stands for another one
-(`UndoMapEntry.unchanged`).
+(`UndoMapEntry.unchanged`, `gaveValueToPeer`). Without that last condition, undoing the step
+writes the key again as the peer's, and the redo of a later step no longer owns it.
 
 Edits of hidden containers are recorded like others (`UndoHistoryRead.hidden`), because the
 positions in the steps have to follow what the copy will hold.
@@ -112,6 +113,15 @@ of an unreachable tree.
 
 A restored child container's provenance belongs to the op that places it, not to the last
 op that filled it.
+
+## Steps with imports in them
+
+An import between two commits of one step splits it. Each part is inverted at its own deps,
+and `composeInverseUndoDiff` puts the parts together, the older one last. "Before the step"
+then means before the oldest part: `mapDepsWriters` and `treePlacementsAtDeps` keep the
+first entry of each target. Taking the last one made our own earlier write the bound of the
+search for losers, and a peer's losing write did not come back. An `unchanged` entry speaks
+for its part only, so it never replaces the entry of a newer part.
 
 ## Tree moves and deleted parents
 
@@ -227,6 +237,8 @@ In these cases Rust is wrong (checked with 1.21.3 and 1.21.4) and loro.js does n
   loro.js restores it with the node, as 0.4.5 did.
 - One step sets and deletes a key, a peer deletes it at the same time, and the next step sets
   it: after undo, redo leaves the key deleted. loro.js does the same; 0.4.5 set it.
+- One step changes a peer's value and, after an import, sets it back; the next step changes
+  it: after both undos, redo leaves out the second change. loro.js does the same.
 - A nested movable list that an undo recreated: undoing an earlier `set` on it can miss the
   item and bring back one that a peer deleted (found once by random comparison).
 
@@ -240,7 +252,8 @@ must lead to a state the document had before. Half of its shapes also call `reve
 `applyDiff`, `detach`, and `checkout` between the steps. That oracle also finds Rust's errors.
 `undo-peer-writes.test.ts` has every kind of child in every kind of host, loaded from a
 snapshot, an update, and a shallow snapshot. `undo-peer-writes-fuzz.test.ts` nests them.
-`FUZZ_UNDO_SEEDS=<from>,<count>` runs more seeds of either fuzz test.
+`undo-map-keys-fuzz.test.ts` compares map keys with Rust after every call.
+`FUZZ_UNDO_SEEDS=<from>,<count>` runs more seeds of a fuzz test.
 
 Known failure, since 0.5.0's rewrite: `revertTo` can throw `list diff consumes N items but the
 list has 0` when a child was moved inside a mergeable movable list and the list's key was then

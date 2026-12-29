@@ -580,6 +580,13 @@ export class Ownership {
     return this.provenance.values.isOwnEffectiveOp(this.step, winner);
   }
 
+  /** Whether the step itself, an undo, wrote `winner` to put a peer's value back. */
+  gaveValueToPeer(winner: IdLp): boolean {
+    const { values } = this.provenance;
+    const own = values.effectiveOpForStep(this.step, winner);
+    return this.step.contains(own) && !this.step.isOwnPeer(values.effectiveOp(own).peer);
+  }
+
   ownsPosition(winner: IdLp): boolean {
     return this.provenance.positions.isOwnEffectiveOp(this.step, winner);
   }
@@ -1139,7 +1146,7 @@ export function decideUndoStep(
     // the step then takes it back. As in Rust, the key is otherwise left alone.
     if (
       d.updated.get(target.key)?.unchanged === true &&
-      !ownership.provenance.values.hasLiveRestore(target.winner)
+      !ownership.gaveValueToPeer(target.winner)
     ) {
       d.updated.delete(target.key);
       continue;

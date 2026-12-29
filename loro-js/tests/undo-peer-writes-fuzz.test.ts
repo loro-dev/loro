@@ -32,6 +32,10 @@ import { loadRustReference } from "./support/rust-reference";
  * nothing, so its undo does not bring back a peer's write that the deletion wins over
  * (nor does Rust 1.21.4).
  *
+ * Some steps have an import between their commits, so that an undo has to combine the
+ * parts. The text it brings is not compared. The key `k3`, which peers leave alone,
+ * often goes back to what it was before the step.
+ *
  * `FUZZ_UNDO_SEEDS=<from>,<count>` runs other seeds than the pinned ones.
  */
 interface Kinds {
@@ -66,7 +70,7 @@ const SEEDS = 60;
 /** Seeds that failed while this suite was written. */
 const PINNED = [
   227, 541, 1020, 1273, 1411, 1910, 1936, 2240, 2391, 100641, 100962, 301230, 402078,
-  704212,
+  704212, 2000011, 2010004, 2020030, 2020174,
 ];
 
 type Next = (limit: number) => number;
@@ -244,6 +248,23 @@ function content(doc: LoroDoc): string {
   ]).replaceAll('"', "");
 }
 
+/** Sets the key `k3` of some map to something new, or back to `before`. */
+function flip(doc: LoroDoc, next: Next, before: Map<string, unknown>): void {
+  const maps = places(doc).filter((place): place is LoroMap => is(place, "Map"));
+  // Usually the same few maps, so that a step changes one of them several times.
+  const map = maps[next(Math.min(maps.length, 2))]!;
+  const old = map.get("k3");
+  if (!before.has(map.id)) before.set(map.id, old);
+  const start = before.get(map.id);
+  const action = next(6);
+  if (action < 3 && old !== start && typeof start !== "object") {
+    if (start === undefined) map.delete("k3");
+    else map.set("k3", start as string);
+  } else if (action === 3 && old !== undefined) map.delete("k3");
+  else if (action === 4) write(map.setContainer("k3", new engine.LoroMap()), next, true);
+  else map.set("k3", fresh(true));
+}
+
 function send(from: LoroDoc, to: LoroDoc): void {
   to.import(from.export({ mode: "update", from: to.version() }));
 }
@@ -290,6 +311,10 @@ function run(
     return doc;
   };
   const [ours, one, two] = [open(5, bytes), open(1 + next(2) * 8, bytes), open(7, bytes)];
+  /** Makes the imports within a step. The others never hear from it directly. */
+  const aside = open(11, bytes);
+  /** Apart from `next`, which says what the rest of the seed does. */
+  const split = generator(seed * 31 + 7);
   let peerWroteToDeleted = false;
   let unheard: {
     readonly id: string;
@@ -325,9 +350,19 @@ function run(
     added.clear();
     const grouped = next(3) === 0;
     if (grouped) undo.groupStart();
+    const before = new Map<string, unknown>();
     for (let left = 1 + next(4); left > 0; left -= 1) {
       maybe((random) => edit(ours, random, true));
-      if (grouped) ours.commit();
+      if (!grouped) continue;
+      ours.commit();
+      if (split(2) === 0) continue;
+      for (let flips = 1 + split(3); flips > 0; flips -= 1) {
+        flip(ours, split, before);
+        ours.commit();
+      }
+      aside.getText("aside").insert(0, "x");
+      aside.commit();
+      send(aside, ours);
     }
     // Every other step ends by deleting something that holds containers.
     const deletes = next(2) === 0;
@@ -454,8 +489,8 @@ describe("random undo keeps what peers write to what we delete", () => {
  */
 const rust = loadRustReference();
 describe.skipIf(rust === undefined)("random undo compared with loro-crdt", () => {
-  /** Undo in Rust 1.21.4 leaves containers of ours empty (32, 88) or throws (101). */
-  const RUST_FAILS = [32, 88, 101];
+  /** Undo in Rust 1.21.4 leaves containers of ours empty (32, 61, 88) or throws (39, 101). */
+  const RUST_FAILS = [32, 39, 61, 88, 101];
 
   test("agrees unless a peer wrote to what we deleted", { timeout: 60_000 }, () => {
     const failures: string[] = [];

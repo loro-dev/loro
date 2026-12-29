@@ -1657,7 +1657,8 @@ export class UndoManager {
           target = new Map();
           allDepsWriters.set(cid, target);
         }
-        for (const [k, v] of map) target.set(k, v);
+        // The earliest part says what was there before the step.
+        for (const [k, v] of map) if (!target.has(k)) target.set(k, v);
       }
       for (const [cid, map] of checkoutRes.treePlacementsAtDeps) {
         let target = allTreePlacements.get(cid);
@@ -1665,7 +1666,7 @@ export class UndoManager {
           target = new Map();
           allTreePlacements.set(cid, target);
         }
-        for (const [tid, p] of map) target.set(tid, p);
+        for (const [tid, p] of map) if (!target.has(tid)) target.set(tid, p);
       }
       for (const [cid, snap] of checkoutRes.movableSnapshots) {
         // Keep earliest before and latest after per list container.

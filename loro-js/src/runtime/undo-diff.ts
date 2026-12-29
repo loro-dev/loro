@@ -825,11 +825,18 @@ export function composeUndoDiff(current: UndoDiff, next: UndoDiff): UndoDiff {
   return cloneUndoDiff(next);
 }
 
-/** Inverse-sequence composition: later inverse map writes always overwrite earlier ones. */
+/**
+ * Inverse-sequence composition: later inverse map writes overwrite earlier ones. `next`
+ * inverts the older part of the step. If that part left a key as it was, the entry of
+ * the newer part has the same value and stays. A key is `unchanged` in the whole step
+ * only if no part changed it.
+ */
 export function composeInverseUndoDiff(current: UndoDiff, next: UndoDiff): UndoDiff {
   if (current.type === "map" && next.type === "map") {
     const updated = new Map(current.updated);
-    for (const [k, v] of next.updated) updated.set(k, v);
+    for (const [k, v] of next.updated) {
+      if (v.unchanged !== true || !updated.has(k)) updated.set(k, v);
+    }
     return { type: "map", updated };
   }
   return composeUndoDiff(current, next);
