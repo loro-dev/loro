@@ -65,9 +65,10 @@ Four rules keep that from deadlocking:
      delivering. So whoever unsubscribes after `commit()` still gets the event, and whoever
      subscribes after it does not. If more than `MAX_LEFT` events
      are left, the threads that add to them pause (at most `MAX_PAUSE` each) and take over
-     the delivery, so one thread is not stuck with the events of the others. A pause that
-     timed out sets `is_stuck`: the callback may wait for a lock which the pausing thread
-     holds, so nobody pauses again until that callback returns.
+     the delivery, so one thread is not stuck with the events of the others. The
+     callback may wait for a lock which a pausing thread holds, so while one callback runs,
+     each pause that timed out halves the next one, down to `MIN_PAUSE`. It never becomes
+     zero: the callback may also just be slow, and without pauses the backlog has no limit.
 
    Use `take_events` for events that are dropped or returned; a turn that nobody delivers
    holds the others up.

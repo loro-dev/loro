@@ -136,8 +136,10 @@ impl Order for UndoOrder {
 /// With more events than this left for one thread, the threads that add to them slow down
 /// and take over the delivery.
 const MAX_LEFT: usize = 16;
-/// They slow down by at most this per event: the callback may need a lock they hold.
+/// They slow down by at most this per event: the callback may need a lock they hold. While
+/// one callback runs, each pause in vain halves the next one.
 const MAX_PAUSE: Duration = Duration::from_millis(100);
+const MIN_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
 pub(crate) struct PublicOrder {
@@ -156,9 +158,11 @@ struct PublicTurns {
     is_delivering: bool,
     /// Threads that slow down. They can take over.
     paused: usize,
-    /// A thread slowed down in vain since the last delivery ended. The callback may need a
-    /// lock which that thread holds, so nobody slows down until the callback returns.
-    is_stuck: bool,
+    /// The deliveries that ended.
+    finished: u64,
+    /// The pauses in vain since the last delivery ended. The callback may need a lock which
+    /// a pausing thread holds, but it may also just be slow.
+    vain_pauses: u32,
 }
 
 impl PublicTurns {
@@ -240,14 +244,18 @@ impl PublicOrder {
 
     /// Wait a little if too many events are left.
     fn pause<'a>(&'a self, mut state: MutexGuard<'a, PublicTurns>) -> MutexGuard<'a, PublicTurns> {
-        if state.left <= MAX_LEFT || state.is_stuck {
+        if state.left <= MAX_LEFT {
             return state;
         }
-        let end = Instant::now() + MAX_PAUSE;
+        let pause = (MAX_PAUSE / (1 << state.vain_pauses.min(10))).max(MIN_PAUSE);
+        let end = Instant::now() + pause;
+        let finished = state.finished;
         state.paused += 1;
-        while state.left > MAX_LEFT && state.is_delivering && !state.is_stuck {
+        while state.left > MAX_LEFT && state.is_delivering {
             let Some(rest) = end.checked_duration_since(Instant::now()) else {
-                state.is_stuck = true;
+                if state.finished == finished {
+                    state.vain_pauses += 1;
+                }
                 break;
             };
             state = match self.changed.wait_timeout(state, rest) {
@@ -281,7 +289,8 @@ impl PublicOrder {
         let mut state = self.state.lock();
         state.open.retain(|(open, _)| *open != id);
         state.is_delivering = false;
-        state.is_stuck = false;
+        state.finished += 1;
+        state.vain_pauses = 0;
         if state.paused > 0 {
             self.changed.notify_one();
         }

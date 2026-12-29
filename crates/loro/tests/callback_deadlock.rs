@@ -1512,6 +1512,37 @@ fn commits_do_not_crawl_while_a_callback_waits_for_their_thread() {
     });
 }
 
+/// A callback that is only slow does not wait for the threads that commit. They must keep
+/// slowing down, or one of them has to deliver a long backlog in its `commit()`.
+#[test]
+fn commits_slow_down_for_a_slow_callback() {
+    for callback_ms in [20, 50, 150] {
+        must_return("commits with a slow callback", move || {
+            let doc = LoroDoc::new();
+            let _root = doc.subscribe_root(Arc::new(move |_| {
+                std::thread::sleep(Duration::from_millis(callback_ms));
+            }));
+            let start = Instant::now();
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let doc = doc.clone();
+                    std::thread::spawn(move || {
+                        let mut commits = 0;
+                        while start.elapsed() < Duration::from_millis(1000) {
+                            edit(&doc, "x");
+                            commits += 1;
+                        }
+                        commits
+                    })
+                })
+                .collect();
+            let commits: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            // Without slowing down there are several hundred.
+            assert!(commits < 150, "{callback_ms} ms: {commits}");
+        });
+    }
+}
+
 /// The same with a pre-commit callback that panics in the last commit: its panic reaches the
 /// caller, and the event of that commit still reaches the subscribers.
 #[test]
