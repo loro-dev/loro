@@ -8,8 +8,9 @@ import {
   LoroTree,
   type TextStyle,
 } from "./containers";
-import { formatTreeId } from "./ids";
+import { formatTreeId, parseContainerId } from "./ids";
 import { deepValuesEqual } from "./internal";
+import { isMergeableContainerId } from "./mergeable";
 import type { ContainerID, CounterSpan, PeerID, TreeID } from "./types";
 import {
   compareIdLp,
@@ -21,7 +22,6 @@ import {
   type RestoreLog,
   type StepMode,
   type TreePlacement,
-  type UndoContainerSnapshot,
   type UndoDiffBatch,
   type UndoMapEntry,
   type UndoPresence,
@@ -42,13 +42,6 @@ export interface UndoHostDoc {
   _isContainerDeletedUncached(cid: ContainerID): boolean;
   _containerPresence(cid: ContainerID): UndoPresence;
   _containerParentCid(cid: ContainerID): ContainerID | undefined;
-  _needsMovableCopy(cid: ContainerID): boolean;
-  _captureContainerSnapshot(container: LoroContainer): UndoContainerSnapshot;
-  _captureHistoryContainerSnapshot(
-    cid: ContainerID,
-    atVersion: ReadonlyMap<bigint, number>,
-  ): UndoContainerSnapshot | undefined;
-  _causalVersionAt(frontiers: readonly CodecId[]): Map<bigint, number>;
   _forEachOtherPeerOpAfterDeps(
     deps: readonly CodecId[],
     peer: bigint,
@@ -176,6 +169,23 @@ export class ContainerView {
     }
   }
 
+  /** `cover` for a container that the step edits. */
+  coverEdited(doc: UndoHostDoc, cid: ContainerID): void {
+    if (this.stored.size === 0) return;
+    this.cover(doc, cid);
+    // A hidden mergeable child was not copied with the map that holds it. The step
+    // finds its place in the copy through that map (`_applyUndoStep`).
+    const seen = new Set<ContainerID>([cid]);
+    let id = cid;
+    while (isMergeableContainerId(parseContainerId(id))) {
+      const holder = doc._containerParentCid(id);
+      if (holder === undefined || seen.has(holder)) return;
+      seen.add(holder);
+      this.cover(doc, holder);
+      id = holder;
+    }
+  }
+
   #follows(doc: UndoHostDoc, original: ContainerID, copy: ContainerID): boolean {
     const newer = isContainerNewerThanStep(copy, this.peer, this.span);
     return (
@@ -202,7 +212,7 @@ export class ContainerView {
   coverDiff(doc: UndoHostDoc, diff: UndoDiffBatch): void {
     if (this.stored.size === 0) return;
     for (const [cid, d] of diff.entries) {
-      this.cover(doc, cid);
+      this.coverEdited(doc, cid);
       if (d.type === "map") {
         for (const entry of d.updated.values()) {
           if (entry.childId !== undefined) this.cover(doc, entry.childId);
@@ -246,8 +256,7 @@ export class ContainerView {
       if (mode === "dry-run" && diff.type === "map") {
         return undefined;
       }
-      if (later === undefined) return undefined;
-      return later.changesForTarget(target, () => doc._needsMovableCopy(target));
+      return later?.entries.get(target);
     });
     return followed;
   }
@@ -602,10 +611,14 @@ export class Ownership {
 }
 
 export interface LoserMapTarget {
+  /** The container that the step's diff names, and the one it writes to. */
+  readonly entryCid: ContainerID;
   readonly cid: ContainerID;
   readonly key: string;
   readonly winner: IdLp;
   readonly depsWriter: IdLp | undefined;
+  /** The key is not set now, nor was it before the step. */
+  readonly onlyForLoser: boolean;
   bestLoser:
     | {
         readonly writer: IdLp;
@@ -662,6 +675,38 @@ function mapRestoreKey(cid: ContainerID, key: string): string {
   return `${cid}\0${key}`;
 }
 
+/**
+ * What the original that `copy` was made from last says, or one before it. An op
+ * that came after the copy does not count: `copy` never had it.
+ */
+function lastInOriginals(
+  doc: UndoHostDoc,
+  view: ContainerView,
+  original: ContainerID,
+  copy: ContainerID,
+  read: (container: LoroContainer) => IdLp | undefined,
+): IdLp | undefined {
+  const chain: ContainerID[] = [];
+  for (
+    let id: ContainerID | undefined = original;
+    id !== undefined && id !== copy && !chain.includes(id);
+    id = view.map.get(id)
+  ) {
+    chain.push(id);
+  }
+  const made = parseContainerId(copy);
+  const madeAt =
+    made.kind === "normal"
+      ? doc._lamportOf(String(made.peer) as PeerID, made.counter)
+      : Infinity;
+  for (const id of chain.reverse()) {
+    const container = doc.getContainerById(id);
+    const found = container === undefined ? undefined : read(container);
+    if (found !== undefined && found.lamport < madeAt) return found;
+  }
+  return undefined;
+}
+
 export function keepOwnedMapKeys(
   doc: UndoHostDoc,
   diff: UndoDiffBatch,
@@ -670,6 +715,7 @@ export function keepOwnedMapKeys(
   view: ContainerView,
   loserTargets: Map<string, LoserMapTarget>,
   mapRestores: Map<string, IdLp>,
+  mode: StepMode,
 ): void {
   const toDelete: ContainerID[] = [];
   for (const [cid, d] of diff.entries) {
@@ -682,20 +728,31 @@ export function keepOwnedMapKeys(
       }
       continue;
     }
-    // A map the step recreates needs every key. A retained map still has its
-    // winners, even while a deleted tree node or marker hides it: the node comes
-    // back with the metadata it kept, and the entries here are this step's
-    // changes to it, never a full state (context/undo-tree-revive.md).
-    if (doc._containerPresence(targetCid) === "gone") continue;
+    // A map that is hidden or deleted still has its winners. The step brings it,
+    // or a copy of what it holds now, back with them, and the entries here are the
+    // changes this step made to it, never a full state (context/undo-tree-revive.md).
+    if (mode === "dry-run" && doc._containerPresence(targetCid) === "gone") continue;
     const depsForCid = depsWriters.get(cid) ?? depsWriters.get(targetCid);
     for (const [key, entry] of [...d.updated]) {
-      const current = container._entries.get(key);
-      if (current === undefined) {
-        // Key never existed on target map -> nothing to revert if we are deleting it.
-        if (entry.deleted) d.updated.delete(key);
-        continue;
+      let winner = container._entries.get(key)?.writer;
+      let onlyForLoser = false;
+      if (winner === undefined) {
+        // A copy leaves out the keys that were deleted: the original knows by whom.
+        winner =
+          cid === targetCid
+            ? undefined
+            : lastInOriginals(doc, view, cid, targetCid, (original) =>
+                original instanceof LoroMap
+                  ? original._entries.get(key)?.writer
+                  : undefined,
+              );
+        if (winner === undefined) {
+          // Never set there: nothing to revert if we are deleting it.
+          if (entry.deleted) d.updated.delete(key);
+          continue;
+        }
+        onlyForLoser = entry.deleted;
       }
-      const winner: IdLp = current.writer;
       if (!ownership.ownsValue(winner)) {
         d.updated.delete(key);
         continue;
@@ -704,13 +761,19 @@ export function keepOwnedMapKeys(
       if (depsWriter !== undefined) {
         mapRestores.set(mapRestoreKey(targetCid, key), depsWriter);
       }
-      loserTargets.set(mapRestoreKey(targetCid, key), {
+      const target: LoserMapTarget = {
+        entryCid: cid,
         cid: targetCid,
         key,
         winner,
         depsWriter,
+        onlyForLoser,
         bestLoser: undefined,
-      });
+      };
+      // A peer's losing write names the original, or the copy once it has that.
+      for (const named of new Set([cid, targetCid])) {
+        loserTargets.set(mapRestoreKey(named, key), target);
+      }
     }
     if (d.updated.size === 0) {
       toDelete.push(cid);
@@ -742,20 +805,8 @@ export function keepOwnedTreePositions(
     // The nodes of a copy stand for the original's nodes that the step names.
     const nodeNow = (node: TreeID): TreeID =>
       treeNodeOfMeta(resolveRemap(view.map, treeMetaCid(node)));
-    if (doc._containerPresence(targetCid) === "gone") {
-      // The step recreates the tree or leaves it out. A new copy starts empty
-      // and needs every item: the winners in the original decide nothing. Each
-      // node is still placed by the op that placed it there.
-      const restores = new Map<TreeID, IdLp | undefined>();
-      for (const item of d.diff) {
-        const writer = container._nodes.get(nodeNow(item.target))?.writer;
-        if (item.action !== "delete" && writer !== undefined) {
-          restores.set(item.target, { peer: writer.peer, lamport: writer.lamport });
-        }
-      }
-      treeRestores.set(targetCid, restores);
-      continue;
-    }
+    // As for maps, the winners in a tree that the step copies decide.
+    if (mode === "dry-run" && doc._containerPresence(targetCid) === "gone") continue;
     const kept: UndoTreeDiffItem[] = [];
     const depsForTree =
       treePlacementsAtDeps.get(cid) ?? treePlacementsAtDeps.get(targetCid);
@@ -792,8 +843,10 @@ export function keepOwnedTreePositions(
     };
     const isBelow = (node: TreeID, ancestor: TreeID): boolean => {
       let current: TreeID | undefined = node;
-      for (let steps = placed.size + container._nodes.size; steps >= 0; steps -= 1) {
+      const seen = new Set<TreeID>();
+      while (current === undefined || !seen.has(current)) {
         if (current === undefined) return false;
+        seen.add(current);
         if (current === ancestor) return true;
         const now = placementNow(current);
         if (now === undefined || now.deleted) return false;
@@ -804,8 +857,10 @@ export function keepOwnedTreePositions(
     // Deleted itself, or below a deleted node.
     const isHidden = (node: TreeID): boolean => {
       let current: TreeID | undefined = node;
-      for (let steps = placed.size + container._nodes.size; steps >= 0; steps -= 1) {
+      const seen = new Set<TreeID>();
+      while (current === undefined || !seen.has(current)) {
         if (current === undefined) return false;
+        seen.add(current);
         const now = placementNow(current);
         if (now === undefined || now.deleted) return true;
         current = now.parent;
@@ -827,13 +882,20 @@ export function keepOwnedTreePositions(
               };
       let isOwned = owned.get(item.target);
       if (isOwned === undefined) {
-        const record = container._nodes.get(item.target);
+        // A copy leaves out the nodes that were deleted: the original knows by whom.
+        const writer =
+          container._nodes.get(item.target)?.writer ??
+          (cid === targetCid
+            ? undefined
+            : lastInOriginals(doc, view, cid, targetCid, (original) => {
+                if (!(original instanceof LoroTree)) return undefined;
+                return (
+                  original._nodes.get(item.target) ?? original._nodes.get(named.target)
+                )?.writer;
+              }));
         isOwned =
-          record === undefined ||
-          ownership.ownsPosition({
-            peer: record.writer.peer,
-            lamport: record.writer.lamport,
-          });
+          writer === undefined ||
+          ownership.ownsPosition({ peer: writer.peer, lamport: writer.lamport });
         owned.set(item.target, isOwned);
       }
       if (!isOwned) continue;
@@ -886,42 +948,6 @@ export function keepOwnedTreePositions(
     }
   }
   for (const cid of toDelete) diff.delete(cid);
-}
-
-function appendChildCopyIfNeeded(
-  doc: UndoHostDoc,
-  diff: UndoDiffBatch,
-  targetCid: ContainerID,
-  key: string,
-  childId: ContainerID,
-  depsVersion: ReadonlyMap<bigint, number>,
-  currentEntry: UndoMapEntry,
-  updated: Map<string, UndoMapEntry>,
-): void {
-  const existing = doc.getContainerById(childId);
-  if (existing !== undefined && existing instanceof LoroContainer) {
-    const snapshot = doc._captureContainerSnapshot(existing);
-    updated.set(key, {
-      ...currentEntry,
-      value: undefined,
-      deleted: false,
-      childId,
-      snapshot,
-    });
-    return;
-  }
-  const snap = doc._captureHistoryContainerSnapshot(childId, depsVersion);
-  if (snap !== undefined) {
-    updated.set(key, {
-      ...currentEntry,
-      value: undefined,
-      deleted: false,
-      childId,
-      snapshot: snap,
-    });
-  }
-  void diff;
-  void targetCid;
 }
 
 export function runLoserScan(
@@ -1056,7 +1082,16 @@ export function decideUndoStep(
   }
 
   // Rule 1 for maps & tree positions.
-  keepOwnedMapKeys(doc, diff, ownership, depsWriters, view, loserMapTargets, mapRestores);
+  keepOwnedMapKeys(
+    doc,
+    diff,
+    ownership,
+    depsWriters,
+    view,
+    loserMapTargets,
+    mapRestores,
+    mode,
+  );
   keepOwnedTreePositions(
     doc,
     diff,
@@ -1097,12 +1132,22 @@ export function decideUndoStep(
   }
 
   // Apply losing map winners (and update provenance target to loser's writer).
-  const depsVersion =
-    loserMapTargets.size > 0 ? doc._causalVersionAt(deps) : new Map<bigint, number>();
-  for (const target of loserMapTargets.values()) {
-    if (target.bestLoser === undefined) continue;
-    const d = diff.entries.get(target.cid);
+  for (const target of new Set(loserMapTargets.values())) {
+    const d = diff.entries.get(target.entryCid);
     if (d === undefined || d.type !== "map") continue;
+    // Writing an equal value again matters only if an undo gave the key to a peer:
+    // the step then takes it back. As in Rust, the key is otherwise left alone.
+    if (
+      d.updated.get(target.key)?.unchanged === true &&
+      !ownership.provenance.values.hasLiveRestore(target.winner)
+    ) {
+      d.updated.delete(target.key);
+      continue;
+    }
+    if (target.bestLoser === undefined) {
+      if (target.onlyForLoser) d.updated.delete(target.key);
+      continue;
+    }
     const loser = target.bestLoser;
     const newEntry: UndoMapEntry = {
       value: loser.deleted ? undefined : loser.value,
@@ -1110,24 +1155,7 @@ export function decideUndoStep(
       writer: loser.writer,
       ...(loser.childId !== undefined ? { childId: loser.childId } : {}),
     };
-    if (
-      loser.childId !== undefined &&
-      !loser.deleted &&
-      !loser.childId.includes(":root")
-    ) {
-      appendChildCopyIfNeeded(
-        doc,
-        diff,
-        target.cid,
-        target.key,
-        loser.childId,
-        depsVersion,
-        newEntry,
-        d.updated,
-      );
-    } else {
-      d.updated.set(target.key, newEntry);
-    }
+    d.updated.set(target.key, newEntry);
     mapRestores.set(mapRestoreKey(target.cid, target.key), loser.writer);
   }
 

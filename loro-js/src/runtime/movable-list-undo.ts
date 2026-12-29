@@ -1,10 +1,9 @@
-import { LoroContainer, LoroMovableList, type RuntimeValue } from "./containers";
+import { LoroContainer, LoroMovableList } from "./containers";
 import type {
   MovableElement,
   MovableElementId,
   MovableUndoElement,
 } from "./movable-list";
-import { runtimeValuesEqual } from "./movable-list";
 import type { ContainerID } from "./types";
 import {
   compareIdLp,
@@ -15,7 +14,6 @@ import {
   type RecordedMovableRecord,
   type RestoreLog,
   type StepMode,
-  type UndoContainerSnapshot,
   type UndoDiffBatch,
 } from "./undo-diff";
 import {
@@ -27,21 +25,22 @@ import {
   type UndoHostDoc,
 } from "./undo-ownership";
 
+/** Notes what an undo step copies; see `LoroDoc.#fillCopy`. */
+export interface UndoCopyRecorder {
+  /** The latest copy of `id`: what a new copy is made from. */
+  readonly latest: (id: ContainerID) => ContainerID;
+  readonly copied: (original: ContainerID, copy: LoroContainer) => void;
+  readonly log: RestoreLog;
+  readonly elements: ElementRemap;
+}
+
 export interface MovableApplyHost {
   _applyMovableRestore(
     list: LoroMovableList,
     index: number,
     value: unknown,
     isSet: boolean,
-    snapshot?: UndoContainerSnapshot,
-    containerRemap?: Map<ContainerID, LoroContainer>,
-    diffEntries?: ReadonlyMap<ContainerID, unknown>,
-    populatedChildren?: Set<ContainerID>,
-    newCopies?: [ContainerID, ContainerID][],
-    recreatedMovableLists?: {
-      readonly orig: LoroMovableList;
-      readonly attached: LoroMovableList;
-    }[],
+    recorder: UndoCopyRecorder,
   ): IdLp | undefined;
   _applyMovableMove(list: LoroMovableList, from: number, to: number): IdLp | undefined;
   _applyMovableDelete(list: LoroMovableList, index: number): void;
@@ -186,7 +185,6 @@ interface SnapshotElement {
   readonly position: IdLp;
   readonly valueWriter: IdLp;
   readonly value: unknown;
-  readonly snapshot?: UndoContainerSnapshot;
 }
 
 export class MovableListInverse {
@@ -270,7 +268,6 @@ export class MovableListInverse {
               position: op.prevPos,
               valueWriter: op.prevValueWriter,
               value: op.value,
-              ...(op.snapshot !== undefined ? { snapshot: op.snapshot } : {}),
             },
           ],
           [],
@@ -318,7 +315,6 @@ export class MovableListInverse {
               position: { peer: op.elementId.peer, lamport: op.elementId.lamport },
               valueWriter: op.prevValueWriter,
               value: op.prevValue,
-              ...(op.snapshot !== undefined ? { snapshot: op.snapshot } : {}),
             },
           ],
           [
@@ -374,7 +370,6 @@ export class MovableListInverse {
     const targetCid = resolveRemap(view.map, this.cid);
     const container = doc.getContainerById(targetCid);
     if (!(container instanceof LoroMovableList)) return;
-    if (doc._isContainerDeletedUncached(targetCid)) return;
 
     const afterMap = new Map(this.after.map((e) => [elemKey(e.id), e]));
     for (const old of this.before) {
@@ -439,7 +434,7 @@ export function coverMovableRemaps(
 ): void {
   if (view.followsNothing()) return;
   for (const inv of inverses) {
-    view.cover(doc, inv.cid);
+    view.coverEdited(doc, inv.cid);
     for (const e of inv.before) {
       if (e.value instanceof LoroContainer) view.cover(doc, e.value.id);
     }
@@ -459,7 +454,6 @@ type PlannedOp =
       readonly right?: MovableElementId;
       readonly restoredValueFrom?: IdLp;
       readonly restoredPosFrom?: IdLp;
-      readonly snapshot?: UndoContainerSnapshot;
     }
   | {
       readonly kind: "move";
@@ -474,7 +468,6 @@ type PlannedOp =
       readonly id: MovableElementId;
       readonly value: unknown;
       readonly restoredValueFrom?: IdLp;
-      readonly snapshot?: UndoContainerSnapshot;
     };
 
 export class MovableListPlan {
@@ -493,20 +486,15 @@ export class MovableListPlan {
   apply(
     doc: UndoHostDoc & MovableApplyHost,
     elementRemap: ElementRemap,
-    containerRemap: Map<ContainerID, LoroContainer>,
+    /** The copies that this step made so far. */
+    created: ReadonlyMap<ContainerID, LoroContainer>,
     restoreLog: RestoreLog,
-    diffEntries?: ReadonlyMap<ContainerID, unknown>,
-    populatedChildren?: Set<ContainerID>,
-    newCopies?: [ContainerID, ContainerID][],
-    recreatedMovableLists?: {
-      readonly orig: LoroMovableList;
-      readonly attached: LoroMovableList;
-    }[],
+    recorder: UndoCopyRecorder,
   ): void {
     if (this.ops.length === 0) return;
-    const container = doc.getContainerById(this.targetCid);
+    const container = created.get(this.targetCid) ?? doc.getContainerById(this.targetCid);
     if (!(container instanceof LoroMovableList)) return;
-    if (doc._containerPresence(this.targetCid) === "gone") return;
+    if (doc._containerPresence(container.id) === "gone") return;
 
     const createdInPlan = new Map<string, MovableElementId>();
     const liveElement = (id: MovableElementId): MovableElement | undefined => {
@@ -550,22 +538,12 @@ export class MovableListPlan {
           gap = liveIndex(op.right) ?? 0;
         }
         gap = Math.max(0, Math.min(gap, container.length));
-        let value = op.value;
-        if (value instanceof LoroContainer) {
-          const mapped = containerRemap.get(value.id);
-          if (mapped !== undefined) value = mapped;
-        }
         const written = doc._applyMovableRestore(
           container,
           gap,
-          value,
+          op.value,
           false,
-          op.snapshot,
-          containerRemap,
-          diffEntries,
-          populatedChildren,
-          newCopies,
-          recreatedMovableLists,
+          recorder,
         );
         const created = container._state.elementAt(gap);
         if (created !== undefined) {
@@ -643,22 +621,12 @@ export class MovableListPlan {
         if (elem === undefined) continue;
         const idx = container._state.indexOf(elem);
         if (idx === undefined) continue;
-        let value = op.value;
-        if (value instanceof LoroContainer) {
-          const mapped = containerRemap.get(value.id);
-          if (mapped !== undefined) value = mapped;
-        }
         const written = doc._applyMovableRestore(
           container,
           idx,
-          value,
+          op.value,
           true,
-          op.snapshot,
-          containerRemap,
-          diffEntries,
-          populatedChildren,
-          newCopies,
-          recreatedMovableLists,
+          recorder,
         );
         if (written !== undefined && op.restoredValueFrom !== undefined) {
           restoreLog.entries.push({
@@ -697,8 +665,8 @@ export function prepareMovableLists(
     const targetCid = resolveRemap(view.map, inv.cid);
     const container = doc.getContainerById(targetCid);
     if (!(container instanceof LoroMovableList)) continue;
-    if (doc._containerPresence(targetCid) === "gone") continue;
-    if (!inv.beforeAlive || !inv.afterAlive) continue;
+    if (mode === "dry-run" && doc._containerPresence(targetCid) === "gone") continue;
+    if (!inv.beforeAlive) continue;
     // Remove the raw list delta from `diff` so the movable-list plan is the sole writer.
     diff.delete(inv.cid);
     if (inv.cid !== targetCid) diff.delete(targetCid);
@@ -775,10 +743,6 @@ export function prepareMovableLists(
               losingVal.childId !== undefined
                 ? doc.getContainerById(losingVal.childId)
                 : undefined;
-            const snap =
-              child instanceof LoroContainer
-                ? doc._captureContainerSnapshot(child)
-                : undefined;
             ops.push({
               kind: "insert",
               origId: e.id,
@@ -787,7 +751,6 @@ export function prepareMovableLists(
               ...(right !== undefined ? { right } : {}),
               restoredValueFrom: losingVal.writer,
               restoredPosFrom: e.position,
-              ...(snap !== undefined ? { snapshot: snap } : {}),
             });
           } else {
             ops.push({
@@ -798,7 +761,6 @@ export function prepareMovableLists(
               ...(right !== undefined ? { right } : {}),
               restoredValueFrom: e.valueWriter,
               restoredPosFrom: e.position,
-              ...(e.snapshot !== undefined ? { snapshot: e.snapshot } : {}),
             });
           }
         } else {
@@ -840,8 +802,10 @@ export function prepareMovableLists(
       }
 
       // 3. Value restoration (Rule 1 + Rule 3).
-      if (prev !== undefined && !sameIdLp(prev.valueWriter, e.valueWriter)) {
-        const elem = liveElem(e.id);
+      // A peer's move can keep an item that the step set and then deleted.
+      const elemNow = prev === undefined ? liveElem(e.id) : undefined;
+      if (!sameIdLp((prev ?? elemNow ?? e).valueWriter, e.valueWriter)) {
+        const elem = elemNow ?? liveElem(e.id);
         if (elem !== undefined) {
           const valWriter = elem.valueWriter;
           if (ownership.ownsValue(valWriter)) {
@@ -854,16 +818,11 @@ export function prepareMovableLists(
                 losingVal.childId !== undefined
                   ? doc.getContainerById(losingVal.childId)
                   : undefined;
-              const snap =
-                child instanceof LoroContainer
-                  ? doc._captureContainerSnapshot(child)
-                  : undefined;
               ops.push({
                 kind: "set",
                 id: e.id,
                 value: child ?? losingVal.value,
                 restoredValueFrom: losingVal.writer,
-                ...(snap !== undefined ? { snapshot: snap } : {}),
               });
             } else {
               ops.push({
@@ -871,7 +830,6 @@ export function prepareMovableLists(
                 id: e.id,
                 value: e.value,
                 restoredValueFrom: e.valueWriter,
-                ...(e.snapshot !== undefined ? { snapshot: e.snapshot } : {}),
               });
             }
           }
@@ -909,41 +867,4 @@ export function hasMissingMovableAnchor(
     }
   }
   return false;
-}
-
-/**
- * Records element aliases when a nested MovableList child container is
- * recreated. Returns false, and records nothing, if the copy does not have the
- * values of `sourceElements`.
- */
-export function recordRecreatedListAliases(
-  elementRemap: ElementRemap,
-  sourceCid: ContainerID,
-  sourceElements: readonly MovableUndoElement[],
-  targetList: LoroMovableList,
-  containers: ReadonlyMap<ContainerID, LoroContainer>,
-): boolean {
-  const current = targetList._state.visibleElements();
-  if (
-    sourceElements.length !== current.length ||
-    !sourceElements.every((e, i) => {
-      let value: RuntimeValue = e.value;
-      while (value instanceof LoroContainer && containers.has(value.id)) {
-        value = containers.get(value.id)!;
-      }
-      return runtimeValuesEqual(value, current[i]!.value);
-    })
-  ) {
-    return false;
-  }
-  sourceElements.forEach((e, i) => {
-    const target = current[i]!;
-    if (!sameElemId(e.id, target)) {
-      elementRemap.insert(sourceCid, e.id, {
-        peer: target.peer,
-        lamport: target.lamport,
-      });
-    }
-  });
-  return true;
 }

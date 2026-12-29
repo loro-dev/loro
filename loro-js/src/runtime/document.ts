@@ -133,9 +133,9 @@ import {
 import { OrderedIndex } from "./ordered-index";
 import type { MovableUndoElement } from "./movable-list";
 import {
-  recordRecreatedListAliases,
   type ElementRemap,
   type MovableListPlan,
+  type UndoCopyRecorder,
 } from "./movable-list-undo";
 import type { SequenceIdRun } from "./sequence-index";
 import {
@@ -153,7 +153,6 @@ import {
   type RecordedMovableRecord,
   type RestoreLog,
   type TreePlacement as UndoTreePlacement,
-  type UndoContainerSnapshot,
   type UndoDiff,
   type UndoMapEntry,
   type UndoPresence,
@@ -279,17 +278,12 @@ enum ContainerRecovery {
 }
 
 interface UndoHistoryRead {
-  /** Containers whose diff is their whole content, because they came back. */
-  readonly full: Set<ContainerID>;
   /** Called while the state is at the end of the range. */
   readonly onAtTo: () => void;
   /** Actual change of each container whose public diff is its full content. */
   readonly kept: Map<ContainerID, Diff | undefined>;
-  /** Changes of containers that are hidden at the end of the range. */
-  readonly hidden: Map<
-    ContainerID,
-    { readonly diff: Diff; readonly originalOnly: boolean }
-  >;
+  /** Changes of containers that nothing shows at the end of the range. */
+  readonly hidden: Map<ContainerID, Diff>;
 }
 
 interface EventRecording {
@@ -481,6 +475,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #roots = new Map<ContainerID, LoroContainer>();
   #deletedRootContainers = new Set<ContainerID>();
   #purgeScope: Set<ContainerID> | undefined;
+  /** An undo step edits mergeable children that nothing shows (`_applyUndoStep`). */
+  #editsHiddenMergeables = false;
   #pending: PendingChange | undefined;
   #nextCounter = 0;
   #recordTimestamp = false;
@@ -2475,13 +2471,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       undoRead?.onAtTo();
       if (undoRead !== undefined && !this.#changesOnlyDiff) {
         // Edits of a hidden container move the positions an undo step uses
-        // once the container is back.
+        // once the container, or a copy of it, is back.
         for (const id of changed) {
           const container = this.#containers.get(id);
           if (container === undefined || container instanceof LoroUnknown) continue;
           if (this.#isReachable(container, hiddenNodes)) continue;
-          const recovery = this.#containerRecovery(container.id);
-          if (recovery === ContainerRecovery.Recreated) continue;
           const diff =
             calculated.get(id) ??
             containerDiff(container, before.get(id), {
@@ -2489,10 +2483,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               to: mapKeysAtTo.get(id),
             });
           if (!isEmptyContainerDiff(diff)) {
-            undoRead.hidden.set(container.id, {
-              diff: stripUnknownFromDiff(diff),
-              originalOnly: recovery === ContainerRecovery.Movable,
-            });
+            undoRead.hidden.set(container.id, stripUnknownFromDiff(diff));
           }
         }
       }
@@ -3461,11 +3452,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           const diff = diffs.get(parent.id);
           if (diff === undefined) continue;
           const parentCreated = created.has(parent.id);
-          // Children that a retained parent's own change attached.
-          const attachedNow =
-            kept?.has(parent.id) === true && kept.get(parent.id) !== undefined
-              ? new Set(this.#attachedChildren(parent, kept.get(parent.id)!))
-              : undefined;
           for (const child of this.#attachedChildren(parent, diff)) {
             if (created.has(child.id)) continue;
             // A re-activated mergeable child keeps its id and hidden state.
@@ -3487,19 +3473,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             }
             if (child instanceof LoroUnknown) continue;
             created.add(child.id);
-            if (kept !== undefined) {
-              this.#undoHistoryRead?.full.add(child.id);
-              // Rust's `Recovery::child`: only a child of a plain map or list
-              // comes back as another container.
-              const retains =
-                parent instanceof LoroMovableList ||
-                parent instanceof LoroTree ||
-                isMergeableContainerId(child._codecId!);
-              const keepsState = parentCreated
-                ? kept.has(parent.id) && (retains || !attachedNow?.has(child))
-                : retains;
-              if (keepsState) kept.set(child.id, diffs.get(child.id));
-            }
+            kept?.set(child.id, diffs.get(child.id));
             if (!diffs.has(child.id)) schedule(child);
             diffs.set(child.id, containerDiff(child, undefined));
           }
@@ -5121,7 +5095,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       // Top-level roots remain alive for undo ownership even when deleted/hidden.
       return ContainerRecovery.Live;
     }
-    const container = this.getContainerById(cid);
+    // `getContainerById` leaves out a hidden mergeable child without ops.
+    const container = this.#containers.get(cid) ?? this.getContainerById(cid);
     if (container === undefined) return ContainerRecovery.Recreated;
     let recovery = ContainerRecovery.Live;
     const missing = (link: ContainerRecovery): void => {
@@ -5179,6 +5154,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       } else if (binding?.kind === "tree" && parent instanceof LoroTree) {
         if (binding.record.data !== current) return ContainerRecovery.Recreated;
         if (parent._isNodeHidden(binding.record)) missing(ContainerRecovery.Tree);
+      } else if (
+        binding === undefined &&
+        parent instanceof LoroMap &&
+        current._codecId !== undefined &&
+        isMergeableContainerId(current._codecId)
+      ) {
+        // At this version nothing has set its key.
+        missing(ContainerRecovery.Mergeable);
       } else if (parent !== undefined) {
         return ContainerRecovery.Recreated;
       }
@@ -5196,20 +5179,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   _containerParentCid(cid: ContainerID): ContainerID | undefined {
     const container = this.getContainerById(cid);
     return container?.parent()?.id;
-  }
-
-  /**
-   * Whether `cid` is hidden by a deleted or replaced movable-list item. A move
-   * can bring the original back; an undo makes a copy. Only decide on the
-   * current state.
-   */
-  _needsMovableCopy(cid: ContainerID): boolean {
-    return this.#containerRecovery(cid) === ContainerRecovery.Movable;
-  }
-
-  /** Whether only a new copy can stand for `cid`. Only decide on the current state. */
-  _needsCopy(cid: ContainerID): boolean {
-    return this.#containerRecovery(cid) >= ContainerRecovery.Movable;
   }
 
   _isContainerUnknown(cid: ContainerID): boolean {
@@ -5240,188 +5209,170 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     return this.#textStyles.get(baseKey) ?? this.#defaultTextStyle;
   }
 
-  _captureContainerSnapshot(container: LoroContainer): UndoContainerSnapshot {
-    const id = container.id;
-    if (container instanceof LoroText) {
-      return { id, kind: "Text", delta: container.toDelta() };
-    }
-    if (container instanceof LoroCounter) {
-      container._ensureHydrated();
-      return { id, kind: "Counter", increments: container._sum.increments() };
-    }
-    if (container instanceof LoroMovableList) {
-      const elements = container._state.visibleElements();
-      return {
-        id,
-        kind: "MovableList",
-        items: elements.map((e) =>
-          isContainer(e.value)
-            ? this._captureContainerSnapshot(e.value)
-            : cloneRuntimeValue(e.value),
-        ),
-        elementIds: elements.map((e) => ({ peer: e.peer, lamport: e.lamport })),
-      };
-    }
-    if (container instanceof LoroList) {
-      return {
-        id,
-        kind: "List",
-        items: container
-          ._visibleElements()
-          .map((e) =>
-            isContainer(e.value)
-              ? this._captureContainerSnapshot(e.value)
-              : cloneRuntimeValue(e.value),
-          ),
-      };
-    }
-    if (container instanceof LoroMap) {
-      return {
-        id,
-        kind: "Map",
-        entries: container
-          .entries()
-          .map(([k, v]) => [
-            k,
-            isContainer(v)
-              ? this._captureContainerSnapshot(v)
-              : cloneRuntimeValue(v as RuntimeValue),
-          ]),
-      };
-    }
-    if (container instanceof LoroTree) {
-      const nodes: {
-        target: TreeID;
-        parent: TreeID | undefined;
-        fractionalIndex: string;
-        meta: (readonly [string, unknown])[];
-      }[] = [];
-      // Parents first and siblings in order. The tree itself may be out of reach
-      // (a peer's write that lost), which makes every node handle look deleted.
-      for (const record of container._subtreeRecords(container._childrenOf(undefined))) {
-        nodes.push({
-          target: formatTreeId(record.id),
-          parent: record.parent === undefined ? undefined : formatTreeId(record.parent),
-          fractionalIndex: bytesToHex(record.position),
-          meta: record.data
-            .entries()
-            .map(([k, v]) => [
-              k,
-              isContainer(v)
-                ? this._captureContainerSnapshot(v)
-                : cloneRuntimeValue(v as RuntimeValue),
-            ]),
-        });
-      }
-      return { id, kind: "Tree", nodes };
-    }
-    return { id, kind: "Map", entries: [] };
-  }
-
-  _captureHistoryContainerSnapshot(
-    cid: ContainerID,
-    atVersion: ReadonlyMap<bigint, number>,
-  ): UndoContainerSnapshot | undefined {
-    const existing = this.getContainerById(cid);
-    if (existing === undefined) return undefined;
-    const target = versionVectorFromMap(atVersion);
-    const current = this.#checkoutVersion?.clone() ?? this.#historyVersion();
-    if (current.compare(target) === 0) {
-      return this._captureContainerSnapshot(existing);
-    }
-    const fork = this.forkAt(this.#frontiersForVersion(target).map(formatOpId));
-    const c = fork.getContainerById(cid);
-    return c === undefined ? undefined : fork._captureContainerSnapshot(c);
-  }
-
-  #createContainerFromSnapshot(
-    snapshot: UndoContainerSnapshot,
-    kindHint?: ContainerType,
+  /**
+   * Puts a copy of `original` where `attach` places a new container. The copy
+   * starts from what the original holds now, not from what it held when it was
+   * deleted: peers may have written to it since. The step that makes the copy
+   * then takes its own writes back in it.
+   */
+  #copyContainer(
+    original: ContainerID,
+    attach: (fresh: Container) => Container,
+    recorder: UndoCopyRecorder,
   ): Container {
-    const kind = (kindHint ?? snapshot.kind) as ContainerType;
-    const child = createContainer(kind) as Container;
-    this.#restoreContainerSnapshot(child, snapshot);
-    return child;
+    const source = this.getContainerById(recorder.latest(original));
+    if (source === undefined || source instanceof LoroUnknown) {
+      throw new Error(`Unknown container type cannot be created: ${original}`);
+    }
+    const copy = attach(createContainer(source.kind()) as Container);
+    this.#fillCopy(source, copy, recorder);
+    return copy;
   }
 
-  #restoreContainerSnapshot(
-    container: LoroContainer,
-    snapshot: UndoContainerSnapshot,
+  /**
+   * Copies the content of `source` into the empty `target`, with the containers
+   * in it. Every copied write is noted as a restore of the op that decides it in
+   * `source`, so that later undos know which ones are a peer's.
+   */
+  #fillCopy(
+    source: LoroContainer,
+    target: LoroContainer,
+    recorder: UndoCopyRecorder,
   ): void {
-    if (container instanceof LoroMap && snapshot.kind === "Map") {
-      for (const [k, v] of snapshot.entries) {
-        if (isUndoSnapshot(v)) {
-          container.setContainer(k, this.#createContainerFromSnapshot(v));
-        } else if (isContainer(v)) {
-          const fresh = createContainer(v.kind()) as Container;
-          restoreBlueprint(fresh, captureBlueprint(v));
-          container.setContainer(k, fresh);
-        } else {
-          container.set(k, cloneRuntimeValue(v as RuntimeValue));
-        }
+    const pairs: [LoroContainer, LoroContainer][] = [[source, target]];
+    /** The first op that `write` adds. */
+    const writtenBy = (write: () => void): IdLp => {
+      const pending = this.#ensurePending();
+      const counter = this.#nextOperationCounter(pending);
+      write();
+      return {
+        peer: pending.id.peer,
+        lamport: pending.lamport + counter - pending.id.counter,
+      };
+    };
+    const place = (
+      value: unknown,
+      set: (value: unknown) => void,
+      attach: (fresh: Container) => Container,
+    ): void => {
+      if (!isContainer(value)) {
+        set(cloneRuntimeValue(value as RuntimeValue));
+        return;
       }
-    } else if (container instanceof LoroText && snapshot.kind === "Text") {
-      container._applyDeltaInternal(snapshot.delta);
-    } else if (container instanceof LoroCounter && snapshot.kind === "Counter") {
-      for (const part of snapshot.increments) container.increment(part);
-    } else if (
-      container instanceof LoroList &&
-      (snapshot.kind === "List" || snapshot.kind === "MovableList")
-    ) {
-      for (const item of snapshot.items) {
-        if (isUndoSnapshot(item)) {
-          container.pushContainer(this.#createContainerFromSnapshot(item));
-        } else if (isContainer(item)) {
-          const fresh = createContainer(item.kind()) as Container;
-          restoreBlueprint(fresh, captureBlueprint(item));
-          container.pushContainer(fresh);
-        } else {
-          container.push(cloneRuntimeValue(item as RuntimeValue));
-        }
+      if (value instanceof LoroUnknown) {
+        throw new Error(`Unknown container type cannot be created: ${value.id}`);
       }
-    } else if (container instanceof LoroTree && snapshot.kind === "Tree") {
-      const idMap = new Map<TreeID, TreeID>();
-      for (const node of snapshot.nodes) {
-        const parent = node.parent === undefined ? undefined : idMap.get(node.parent);
-        const created = container.createNode(parent);
-        idMap.set(node.target, created.id);
-        for (const [k, v] of node.meta) {
-          if (isUndoSnapshot(v)) {
-            created.data.setContainer(k, this.#createContainerFromSnapshot(v));
-          } else {
-            created.data.set(k, cloneRuntimeValue(v as RuntimeValue));
-          }
+      pairs.push([value, attach(createContainer(value.kind()) as Container)]);
+    };
+    // The list grows while it is read: a child follows its parent.
+    for (const [from, copy] of pairs) {
+      recorder.copied(from.id, copy);
+      this._ensureContainerHydrated(from);
+      const cid = copy.id;
+      if (from instanceof LoroText && copy instanceof LoroText) {
+        this.#fillTextCopy(from, copy, recorder.log);
+      } else if (from instanceof LoroCounter && copy instanceof LoroCounter) {
+        for (const part of from._sum.increments()) copy.increment(part);
+      } else if (from instanceof LoroMovableList && copy instanceof LoroMovableList) {
+        from._state.visibleElements().forEach((element, index) => {
+          const written = writtenBy(() =>
+            place(
+              element.value,
+              (value) => this._listInsert(copy, index, value),
+              (fresh) => this._listInsertContainer(copy, index, fresh),
+            ),
+          );
+          const id = { peer: element.peer, lamport: element.lamport };
+          recorder.elements.insert(from.id, id, written);
+          recorder.log.entries.push({
+            written,
+            valueRestoredFrom: { ...element.valueWriter },
+            posRestoredFrom: from._state.positionWriterOf(element),
+            targetKind: "movable-value",
+            cid,
+            elemId: id,
+          });
+        });
+      } else if (from instanceof LoroList && copy instanceof LoroList) {
+        from._visibleElements().forEach((element, index) => {
+          place(
+            element.value,
+            (value) => this._listInsert(copy, index, value),
+            (fresh) => this._listInsertContainer(copy, index, fresh),
+          );
+        });
+      } else if (from instanceof LoroMap && copy instanceof LoroMap) {
+        for (const [key, entry] of from._entries) {
+          if (entry.deleted) continue;
+          const { value } = entry;
+          const mergeable =
+            isContainer(value) &&
+            value._codecId !== undefined &&
+            isMergeableContainerId(value._codecId);
+          const written = writtenBy(() =>
+            place(
+              value,
+              (plain) => this._mapSet(copy, key, plain, true),
+              (fresh) =>
+                mergeable
+                  ? this._mapEnsureMergeable(copy, key, fresh.kind(), true)
+                  : this._mapSetContainer(copy, key, fresh),
+            ),
+          );
+          recorder.log.entries.push({
+            written,
+            valueRestoredFrom: { ...entry.writer },
+            targetKind: "map",
+            cid,
+            key,
+          });
         }
+      } else if (from instanceof LoroTree && copy instanceof LoroTree) {
+        const nodes = from._childrenOf(undefined);
+        pairs.push(...this.#copyTreeNodes(from, nodes, copy, undefined, recorder));
       }
     }
   }
 
-  /** Notes the copy of every container in `snapshot`, not only the outermost. */
-  #recordSnapshotCopies(
-    snapshot: UndoContainerSnapshot,
-    copy: LoroContainer,
-    record: (original: ContainerID, copy: LoroContainer) => void,
-  ): void {
-    record(snapshot.id, copy);
-    const child = (value: unknown, copied: unknown): void => {
-      if (isUndoSnapshot(value) && copied instanceof LoroContainer) {
-        this.#recordSnapshotCopies(value, copied, record);
+  /** Inserts the text of `from` with its styles, one mark for each run of a style op. */
+  #fillTextCopy(from: LoroText, copy: LoroText, log: RestoreLog): void {
+    const text = from.toString();
+    if (text.length === 0) return;
+    this._textInsert(copy, 0, text);
+    if (!from._hasAnyStyles()) return;
+    const runs: { style: TextStyle; start: number; end: number }[] = [];
+    const last = new Map<string, (typeof runs)[number]>();
+    from._visitStyleRunsInRange(0, text.length, (start, end, histories) => {
+      for (const [key, history] of histories ?? []) {
+        const style = history.at(-1);
+        if (style === undefined || style.value === null) continue;
+        const run = last.get(key);
+        if (run?.style === style && run.end === start) {
+          run.end = end;
+        } else {
+          const next = { style, start, end };
+          last.set(key, next);
+          runs.push(next);
+        }
       }
-    };
-    if (snapshot.kind === "Map" && copy instanceof LoroMap) {
-      for (const [key, value] of snapshot.entries) child(value, copy.get(key));
-    } else if (snapshot.kind === "List" || snapshot.kind === "MovableList") {
-      if (!(copy instanceof LoroList) || !snapshot.items.some(isUndoSnapshot)) return;
-      const copied = copy.toArray();
-      snapshot.items.forEach((value, index) => child(value, copied[index]));
-    } else if (snapshot.kind === "Tree" && copy instanceof LoroTree) {
-      // The order `_captureContainerSnapshot` lists them in.
-      const copied = copy._subtreeRecords(copy._childrenOf(undefined));
-      snapshot.nodes.forEach((node, index) => {
-        const data = copied[index]?.data;
-        if (data === undefined) return;
-        record(`cid:${node.target}:Map`, data);
-        for (const [key, value] of node.meta) child(value, data.get(key));
+    });
+    for (const { style, start, end } of runs) {
+      const mark = this._applyRawUndoMark(
+        copy,
+        start,
+        end,
+        style.key,
+        style.value as Value,
+        textStyleExpandOf(style.info),
+      );
+      if (mark === undefined) continue;
+      log.entries.push({
+        written: mark.written,
+        valueRestoredFrom: { peer: style.startId.peer, lamport: style.lamport },
+        targetKind: "text-style",
+        cid: copy.id,
+        key: style.key,
+        styleStartId: mark.startId,
       });
     }
   }
@@ -5439,6 +5390,40 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   }
 
   /**
+   * Copies `nodes` of `from`, and the nodes below them, to `parent` in `copy`.
+   * Returns the metadata of the nodes, which the caller fills.
+   */
+  #copyTreeNodes(
+    from: LoroTree,
+    nodes: Iterable<TreeNodeRecord>,
+    copy: LoroTree,
+    parent: CodecId | undefined,
+    { log }: UndoCopyRecorder,
+    /** Where the first node goes, if not where `from` has it. */
+    position?: Uint8Array,
+  ): [LoroContainer, LoroContainer][] {
+    const data: [LoroContainer, LoroContainer][] = [];
+    const pending = [...nodes].reverse().map((node) => ({ node, parent }));
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      const { node } = next;
+      const at = (data.length === 0 ? position : undefined) ?? node.position;
+      const created = this.#createTreeNodeCopy(copy, next.parent, at);
+      data.push([node.data, created.data]);
+      log.entries.push({
+        written: { ...created.writer },
+        posRestoredFrom: { ...node.writer },
+        targetKind: "tree",
+        cid: copy.id,
+        treeId: formatTreeId(created.id),
+      });
+      for (const child of [...from._childrenOf(node.id)].reverse()) {
+        pending.push({ node: child, parent: created.id });
+      }
+    }
+    return data;
+  }
+
+  /**
    * Copies `node`, its data and the nodes below it from the tree that holds it
    * into `tree`, an earlier copy of that tree which has no such node.
    */
@@ -5447,25 +5432,17 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     tree: LoroTree,
     parent: CodecId | undefined,
     position: Uint8Array,
-    record: (original: ContainerID, copy: LoroContainer) => void,
+    recorder: UndoCopyRecorder,
   ): void {
     const source = this.getContainerById(treeMetaCid(node))?.parent();
     const root = source instanceof LoroTree ? source._nodes.get(node) : undefined;
-    const pending = [{ from: root, parent, position }];
-    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
-      const { from } = next;
-      const copy = this.#createTreeNodeCopy(tree, next.parent, next.position);
-      if (from === undefined || !(source instanceof LoroTree)) {
-        record(treeMetaCid(node), copy.data);
-        continue;
-      }
-      const data = this._captureContainerSnapshot(from.data);
-      this.#restoreContainerSnapshot(copy.data, data);
-      this.#recordSnapshotCopies(data, copy.data, record);
-      for (const child of [...source._childrenOf(from.id)].reverse()) {
-        pending.push({ from: child, parent: copy.id, position: child.position });
-      }
+    if (root === undefined || !(source instanceof LoroTree)) {
+      const { data } = this.#createTreeNodeCopy(tree, parent, position);
+      recorder.copied(treeMetaCid(node), data);
+      return;
     }
+    const copied = this.#copyTreeNodes(source, [root], tree, parent, recorder, position);
+    for (const [from, data] of copied) this.#fillCopy(from, data, recorder);
   }
 
   _stepOps(peer: bigint, range: CounterSpan): StepOps | undefined {
@@ -5558,15 +5535,25 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               { peer, counter: op.counter },
               parentContainer,
             );
-            const isChild = content.value.type === "container-type";
-            const childId = isChild
-              ? formatContainerId({
-                  kind: "normal",
-                  peer,
-                  counter: op.counter,
-                  containerType: containerTypeFromRawByte(content.value.value),
-                })
-              : undefined;
+            const mergeable =
+              content.value.type === "binary"
+                ? parseMergeableMarker(op.container, content.key, content.value.value)
+                : undefined;
+            const isChild =
+              content.value.type === "container-type" || mergeable !== undefined;
+            const childId =
+              content.value.type === "container-type"
+                ? formatContainerId({
+                    kind: "normal",
+                    peer,
+                    counter: op.counter,
+                    containerType: containerTypeFromRawByte(content.value.value),
+                  })
+                : mergeable !== undefined
+                  ? formatContainerId(
+                      newMergeableContainerId(op.container, content.key, mergeable),
+                    )
+                  : undefined;
             visit({
               kind: "map-set",
               cid,
@@ -5634,12 +5621,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       onAtTo?: (batch: UndoDiffBatch) => void;
     },
   ): {
-    readonly diff: UndoDiffBatch;
     /**
-     * With `changesOnly`, the actual change (if any) of each container that
-     * `diff` has in full because it came back; see `UndoManager.#selectChanges`.
+     * The actual change of each container. One that came back is not there with
+     * its whole content, unlike in a public diff: a copy gets that from the original.
      */
-    readonly kept: Map<ContainerID, UndoDiff | undefined>;
+    readonly diff: UndoDiffBatch;
     readonly treePlacementsAtDeps: Map<ContainerID, Map<TreeID, UndoTreePlacement>>;
     readonly mapDepsWriters: Map<ContainerID, Map<string, IdLp | undefined>>;
     readonly movableSnapshots: Map<
@@ -5798,36 +5784,32 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
     }
 
-    const convert = (cid: ContainerID, d: Diff, full = false): UndoDiff | undefined =>
+    const convert = (cid: ContainerID, d: Diff): UndoDiff | undefined =>
       this.#publicDiffToUndoDiff(
-        full,
         d,
         this.getContainerById(cid),
         mapDepsWriters.get(cid),
         treePlacementsAtDeps.get(cid),
         toVersion,
       );
-    const kept = new Map<ContainerID, UndoDiff | undefined>();
     const populateBatch = (publicDiffs: [ContainerID, Diff][]): void => {
-      for (const [cid, d] of publicDiffs) {
-        const undoDiff = convert(cid, d, history.full.has(cid));
+      // `kept` last: a container that is empty at the end has no public diff.
+      const changes = new Map<ContainerID, Diff | undefined>([
+        ...publicDiffs,
+        ...history.hidden,
+        ...history.kept,
+      ]);
+      for (const [cid, change] of changes) {
+        const undoDiff = change === undefined ? undefined : convert(cid, change);
         if (undoDiff !== undefined) batch.upsert(cid, undoDiff);
       }
-      for (const [cid, { diff, originalOnly }] of history.hidden) {
-        const undoDiff = convert(cid, diff);
-        if (undoDiff === undefined) continue;
-        batch.upsert(cid, undoDiff);
-        if (originalOnly) (batch.originalOnly ??= new Set()).add(cid);
-      }
-      for (const [cid, d] of history.kept) {
-        const change = d === undefined ? undefined : convert(cid, d);
-        if (options.changesOnly) {
-          kept.set(cid, change);
-        } else if (change === undefined) {
-          batch.delete(cid);
-          (batch.returned ??= new Set()).add(cid);
-        } else {
-          batch.upsert(cid, change);
+      for (const [cid, entries] of writtenKeysAtTo) {
+        const diff = batch.entries.get(cid);
+        if (diff === undefined) batch.upsert(cid, { type: "map", updated: entries });
+        else if (diff.type === "map") {
+          for (const [key, entry] of entries) {
+            if (!diff.updated.has(key)) diff.updated.set(key, entry);
+          }
         }
       }
     };
@@ -5839,10 +5821,45 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         snapshot[end].alive = this.#containerRecovery(cid) <= ContainerRecovery.Tree;
       }
     };
-    const readBefore = readLiveness("before");
+    // A key that the step set and that holds an equal value again at the end has no
+    // diff. The step still decides it, over what a peer wrote.
+    const writtenKeysAtTo = new Map<ContainerID, Map<string, UndoMapEntry>>();
+    const readWrittenKeys = (): void => {
+      if (!options.changesOnly) return;
+      for (const [cid, writers] of mapDepsWriters) {
+        const map = this.getContainerById(cid);
+        if (!(map instanceof LoroMap)) continue;
+        map._ensureHydrated();
+        const entries = new Map<string, UndoMapEntry>();
+        for (const [key, writer] of writers) {
+          const now = map._entries.get(key);
+          const deleted = now === undefined || now.deleted;
+          const child = !deleted && isContainer(now.value) ? now.value : undefined;
+          if (child instanceof LoroUnknown) continue;
+          entries.set(key, {
+            value:
+              deleted || child !== undefined ? undefined : cloneRuntimeValue(now.value),
+            deleted,
+            unchanged: true,
+            ...(child !== undefined
+              ? {
+                  childId: child.id,
+                  isMergeable: isMergeableContainerId(child._codecId!),
+                }
+              : {}),
+            ...(writer !== undefined ? { writer } : {}),
+          });
+        }
+        writtenKeysAtTo.set(cid, entries);
+      }
+    };
+    const readLivenessBefore = readLiveness("before");
+    const readBefore = (): void => {
+      readLivenessBefore();
+      readWrittenKeys();
+    };
     const readAfter = readLiveness("after");
     const history: UndoHistoryRead = {
-      full: new Set(),
       kept: new Map(),
       hidden: new Map(),
       onAtTo: readBefore,
@@ -5877,11 +5894,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       this.#detached = savedDetached;
     }
 
-    return { diff: batch, kept, treePlacementsAtDeps, mapDepsWriters, movableSnapshots };
+    return { diff: batch, treePlacementsAtDeps, mapDepsWriters, movableSnapshots };
   }
 
   #publicDiffToUndoDiff(
-    full: boolean,
     diff: Diff,
     container: LoroContainer | undefined,
     depsWriters: ReadonlyMap<string, IdLp | undefined> | undefined,
@@ -5938,10 +5954,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       // a recorded inverse does. The public diff leaves out nodes that are
       // hidden at both ends, such as a child that a revert deleted below a node
       // the step then deletes: an earlier step that revives the node needs the
-      // child in place. A tree that came back with its container is there in
-      // full: the step makes a copy, which needs every node and not only the
-      // ones that the step touched.
-      if (depsTree !== undefined && container instanceof LoroTree && !full) {
+      // child in place.
+      if (depsTree !== undefined && container instanceof LoroTree) {
         const hidden = new Set<TreeID>();
         // The last item of a node decides: one that moves below a revived parent
         // is deleted and created again.
@@ -6030,55 +6044,21 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     index: number,
     value: unknown,
     isSet: boolean,
-    snapshot?: UndoContainerSnapshot,
-    containerRemap?: Map<ContainerID, LoroContainer>,
-    diffEntries?: ReadonlyMap<ContainerID, unknown>,
-    populatedChildren?: Set<ContainerID>,
-    newCopies?: [ContainerID, ContainerID][],
-    recreatedMovableLists?: {
-      readonly orig: LoroMovableList;
-      readonly attached: LoroMovableList;
-    }[],
+    recorder: UndoCopyRecorder,
   ): IdLp | undefined {
     const pending = this.#ensurePending();
     let op: DecodedOperation;
-    // The op that places the value; a child's content follows it.
-    const placedAt = this.#nextOperationCounter(pending);
-    if (snapshot !== undefined) {
-      const child = this.#createContainerFromSnapshot(snapshot);
-      const attached = isSet
-        ? this._movableSetContainer(list, index, child)
-        : this._listInsertContainer(list, index, child);
-      this.#recordSnapshotCopies(snapshot, attached, (original, copy) => {
-        containerRemap?.set(original, copy);
-        populatedChildren?.add(original);
-        newCopies?.push([original, copy.id]);
-        const orig = this.getContainerById(original);
-        if (orig instanceof LoroMovableList && copy instanceof LoroMovableList) {
-          recreatedMovableLists?.push({ orig, attached: copy });
-        }
-      });
-      return {
-        peer: pending.id.peer,
-        lamport: pending.lamport + placedAt - pending.id.counter,
-      };
-    }
     if (isContainer(value)) {
-      const child = createContainer(value.kind()) as Container;
-      const attached = isSet
-        ? this._movableSetContainer(list, index, child)
-        : this._listInsertContainer(list, index, child);
-      containerRemap?.set(value.id, attached);
-      newCopies?.push([value.id, attached.id]);
-      // Only restore blueprint if there is no checkout diff map; when diffEntries is
-      // present, an absent entry means the child was empty at `before` and stays empty.
-      if (diffEntries === undefined) {
-        restoreBlueprint(attached, captureBlueprint(value));
-        populatedChildren?.add(value.id);
-      }
-      if (value instanceof LoroMovableList && attached instanceof LoroMovableList) {
-        recreatedMovableLists?.push({ orig: value, attached });
-      }
+      // The op that places the value; the content follows it.
+      const placedAt = this.#nextOperationCounter(pending);
+      this.#copyContainer(
+        value.id,
+        (fresh) =>
+          isSet
+            ? this._movableSetContainer(list, index, fresh)
+            : this._listInsertContainer(list, index, fresh),
+        recorder,
+      );
       return {
         peer: pending.id.peer,
         lamport: pending.lamport + placedAt - pending.id.counter,
@@ -6116,28 +6096,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     };
   }
 
-  /** The visible elements of `list` at the version that `included` describes. */
-  #movableElementsAt(
-    list: LoroMovableList,
-    included: (id: CodecId) => boolean,
-  ): MovableUndoElement[] {
-    if (this.#snapshotSequences.get(list.id)?.kind === "hydrated") {
-      this.#completeSnapshotSequence(
-        list,
-        list.id,
-        this.#checkoutVersion ?? this.#historyVersion(),
-      );
-    }
-    if (list._state.historyComplete) return list._state.undoSnapshotAt(included);
-    // A snapshot that its own history does not reproduce: only the present is known.
-    return list._state.visibleElements().map((element) => ({
-      id: { peer: element.peer, lamport: element.lamport },
-      position: list._state.positionWriterOf(element),
-      valueWriter: { ...element.valueWriter },
-      value: element.value,
-    }));
-  }
-
   _applyMovableMove(list: LoroMovableList, from: number, to: number): IdLp | undefined {
     const pending = this.#ensurePending();
     this._movableMove(list, from, to);
@@ -6157,7 +6115,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     viewMap: Map<ContainerID, ContainerID>,
     elementRemap: ElementRemap,
     replyToken: number,
-    stepDeps: readonly (readonly CodecId[])[],
   ): {
     readonly restoreLog: RestoreLog;
     readonly newCopies: [ContainerID, ContainerID][];
@@ -6193,11 +6150,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     const newCopies: [ContainerID, ContainerID][] = [];
     const createdContainers = new Map<ContainerID, LoroContainer>();
-    const populatedChildren = new Set<ContainerID>();
-    const recreatedMovableLists: {
-      readonly orig: LoroMovableList;
-      readonly attached: LoroMovableList;
-    }[] = [];
 
     const resolveTarget = (rawCid: ContainerID): ContainerID => {
       let cur = rawCid;
@@ -6211,13 +6163,43 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       return cur;
     };
 
-    const recordCopy = (original: ContainerID, copy: LoroContainer): void => {
-      createdContainers.set(original, copy);
-      newCopies.push([original, copy.id]);
-      const orig = this.getContainerById(original);
-      if (orig instanceof LoroMovableList && copy instanceof LoroMovableList) {
-        recreatedMovableLists.push({ orig, attached: copy });
-      }
+    const recorder: UndoCopyRecorder = {
+      latest: resolveTarget,
+      copied: (original, copy) => {
+        createdContainers.set(original, copy);
+        newCopies.push([original, copy.id]);
+      },
+      log: restoreLog,
+      elements: elementRemap,
+    };
+    /** What stands for `rawCid` in this step: the copy that it just made, if any. */
+    const containerFor = (rawCid: ContainerID): LoroContainer | undefined => {
+      const targetCid = resolveTarget(rawCid);
+      const container =
+        createdContainers.get(targetCid) ?? this.getContainerById(targetCid);
+      if (!this.#editsHiddenMergeables || container === undefined) return container;
+      // A copy of a map leaves out the children that no key shows. The first edit of
+      // such a mergeable child makes its counterpart in the copy.
+      const mergeable =
+        container._codecId === undefined
+          ? undefined
+          : parseMergeableContainerId(container._codecId);
+      const holder = container.parent();
+      if (mergeable === undefined || holder === undefined) return container;
+      const holderCopy = containerFor(holder.id);
+      if (!(holderCopy instanceof LoroMap) || holderCopy === holder) return container;
+      const child = this.#getOrCreateContainer(
+        newMergeableContainerId(
+          holderCopy._codecId!,
+          mergeable.key,
+          mergeable.containerType,
+        ),
+        holderCopy,
+      );
+      if (child === container) return container;
+      if (isEmptyContainer(child)) this.#fillCopy(container, child, recorder);
+      else recorder.copied(container.id, child);
+      return child;
     };
 
     const prevChangesOnly = this.#changesOnlyTreeApply;
@@ -6235,23 +6217,18 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           const db = cb === undefined ? 0 : containerDepth(cb);
           return da - db;
         });
-        // A list below a deleted tree node can be written once the tree entries
-        // have brought the node back.
+        // A list below a deleted tree node, or in a deleted container, can be
+        // written once the other entries have brought it or a copy back.
+        const canEdit = (container: LoroContainer): boolean =>
+          !this._isContainerUnreachable(container) ||
+          (this.#editsHiddenMergeables &&
+            this.#containerRecovery(container.id) <= ContainerRecovery.Tree);
         const isHidden = (cid: ContainerID): boolean => {
-          const container = this.getContainerById(cid);
-          return container !== undefined && this._isContainerUnreachable(container);
+          const container = containerFor(cid);
+          return container !== undefined && !canEdit(container);
         };
         const applyPlan = (plan: MovableListPlan): void =>
-          plan.apply(
-            this,
-            elementRemap,
-            createdContainers,
-            restoreLog,
-            decided.diff.entries,
-            populatedChildren,
-            newCopies,
-            recreatedMovableLists,
-          );
+          plan.apply(this, elementRemap, createdContainers, restoreLog, recorder);
         let hiddenPlans: MovableListPlan[] = [];
         for (const plan of orderedMovablePlans) {
           if (isHidden(plan.targetCid)) hiddenPlans.push(plan);
@@ -6281,21 +6258,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
         /** False if the entry has to wait until its container is there. */
         const applyEntry = ([rawCid, d]: UndoEntry): boolean => {
-          if (populatedChildren.has(rawCid)) return true;
           const targetCid = resolveTarget(rawCid);
-          const container =
-            createdContainers.get(rawCid) ??
-            createdContainers.get(targetCid) ??
-            this.getContainerById(targetCid);
+          const container = containerFor(rawCid);
           // A later entry can bring the container back or make its copy. If
           // none does, it is gone, and like Rust the step leaves it out.
-          if (container === undefined || this._isContainerUnreachable(container)) {
-            return false;
-          }
+          if (container === undefined || !canEdit(container)) return false;
           if (container instanceof LoroUnknown) return true;
 
-          if (d.type === "text" && this._containerPresence(targetCid) === "alive") {
-            deferredStyles.applyBeforeEdit(this, targetCid, restoreLog);
+          if (container instanceof LoroText) {
+            deferredStyles.applyBeforeEdit(this, targetCid, container, restoreLog);
           }
 
           if (d.type === "map" && container instanceof LoroMap) {
@@ -6313,38 +6284,28 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
                     key,
                     codecTypeToPublic(parsed.containerType),
                     true,
+                    true,
                   );
-                  // In a copy of its parent the child has the copy's id.
-                  if (child.id !== entry.childId) recordCopy(entry.childId, child);
-                  else createdContainers.set(entry.childId, child);
-                } else if (entry.snapshot !== undefined) {
-                  const fresh = this.#createContainerFromSnapshot(
-                    entry.snapshot,
-                    codecTypeToPublic(parsed.containerType),
-                  );
-                  const attached = container.setContainer(key, fresh);
-                  this.#recordSnapshotCopies(
-                    entry.snapshot,
-                    attached,
-                    (original, copy) => {
-                      recordCopy(original, copy);
-                      populatedChildren.add(original);
-                    },
-                  );
-                } else {
-                  // Create empty child container; its own diff entry populates it ONCE (Bug C).
-                  const orig = this.getContainerById(entry.childId);
-                  const type = codecTypeToPublic(parsed.containerType);
-                  const fresh = createContainer(type) as Container;
-                  const attached = container.setContainer(key, fresh);
-                  createdContainers.set(entry.childId, attached);
-                  newCopies.push([entry.childId, attached.id]);
-                  if (
-                    orig instanceof LoroMovableList &&
-                    attached instanceof LoroMovableList
-                  ) {
-                    recreatedMovableLists.push({ orig, attached });
+                  // In a copy of its parent the child has another id. The parent
+                  // was copied while its key showed something else, if the child
+                  // is new there.
+                  const sourceId = resolveTarget(entry.childId);
+                  // `getContainerById` leaves out a hidden mergeable child that has
+                  // no ops, also if a shallow snapshot trimmed them.
+                  const source =
+                    this.#containers.get(sourceId) ?? this.getContainerById(sourceId);
+                  if (source === undefined || source === child) {
+                    createdContainers.set(entry.childId, child);
+                  } else if (!createdContainers.has(source.id)) {
+                    if (isEmptyContainer(child)) this.#fillCopy(source, child, recorder);
+                    else recorder.copied(source.id, child);
                   }
+                } else {
+                  this.#copyContainer(
+                    entry.childId,
+                    (fresh) => container.setContainer(key, fresh),
+                    recorder,
+                  );
                 }
               } else {
                 // Even an equal value is written, as in Rust: from here on the
@@ -6407,17 +6368,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               } else if (item.insert !== undefined) {
                 for (const val of item.insert) {
                   if (isContainer(val)) {
-                    const fresh = createContainer(val.kind()) as Container;
-                    const attached = container.insertContainer(pos, fresh);
-                    createdContainers.set(val.id, attached);
-                    newCopies.push([val.id, attached.id]);
-                    // Its own entry fills it. No entry means it was empty.
-                    if (
-                      val instanceof LoroMovableList &&
-                      attached instanceof LoroMovableList
-                    ) {
-                      recreatedMovableLists.push({ orig: val, attached });
-                    }
+                    const at = pos;
+                    this.#copyContainer(
+                      val.id,
+                      (fresh) => container.insertContainer(at, fresh),
+                      recorder,
+                    );
                   } else {
                     container.insert(pos, cloneRuntimeValue(val as RuntimeValue));
                   }
@@ -6438,12 +6394,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               const data = createdContainers.get(treeMetaCid(node));
               return data === undefined ? node : treeNodeOfMeta(data.id);
             };
-            for (const item of d.diff) {
+            const items = [...d.diff];
+            const absent = new Set<TreeID>();
+            for (const item of items) {
               const pending = this.#ensurePending();
               const prevOpLen = pending.operations.length;
               const target = nodeHere(item.target);
               const record = container._nodes.get(target);
               if (item.action === "delete") {
+                // A later item can bring the node into a copy, below its parent.
+                if (record === undefined && !absent.has(item.target)) {
+                  absent.add(item.target);
+                  items.push(item);
+                }
                 if (record !== undefined && !record.deleted) {
                   this.#appendAndApply(
                     container,
@@ -6474,29 +6437,26 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
                     },
                     1,
                   );
-                } else if (createdContainers.has(rawCid)) {
-                  // The step makes the copy and holds all of its content.
-                  const node = this.#createTreeNodeCopy(container, parentId, position);
-                  recordCopy(treeMetaCid(item.target), node.data);
                 } else {
-                  // An earlier step made the copy while the node was deleted.
+                  // The node was deleted when the copy was made.
                   // The node comes back as it is in the original.
                   this.#copyTreeNodeFromOriginal(
                     item.target,
                     container,
                     parentId,
                     position,
-                    recordCopy,
+                    recorder,
                   );
                 }
               }
               const restoredFrom = treeRestores?.get(item.target);
               if (restoredFrom !== undefined && pending.operations.length > prevOpLen) {
-                const last = pending.operations[pending.operations.length - 1]!;
+                // The op of the node comes first; the ops after it copy what is below.
+                const placed = pending.operations[prevOpLen]!;
                 restoreLog.entries.push({
                   written: {
                     peer: pending.id.peer,
-                    lamport: pending.lamport + last.counter - pending.id.counter,
+                    lamport: pending.lamport + placed.counter - pending.id.counter,
                   },
                   posRestoredFrom: restoredFrom,
                   targetKind: "tree",
@@ -6539,35 +6499,18 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           if (!applyEntry(entry)) waiting.push(entry);
         }
         applyWaiting();
+        // What still waits can belong to a mergeable child whose key the step both
+        // set and deleted. The next one to set the key shows the state left in the
+        // child, so the edits have to go from there (Rust 1.21.4 leaves them).
+        this.#editsHiddenMergeables = true;
+        applyWaiting();
 
         // Apply any deferred styles whose hidden container was revived by tree entries above.
-        deferredStyles.applyAllAlive(this, restoreLog);
-
-        // Record element aliases for recreated MovableList children after populating them.
-        // The copy has what the list had before the step, so its elements stand
-        // for those, not for what the step or a peer did to the original since.
-        const includedAtDeps =
-          recreatedMovableLists.length === 0
-            ? []
-            : stepDeps.map((deps) => {
-                const version = this.#causalVersionAt(deps);
-                return (id: CodecId): boolean => id.counter < (version.get(id.peer) ?? 0);
-              });
-        for (const { orig, attached } of recreatedMovableLists) {
-          for (const included of [...includedAtDeps, () => true]) {
-            const aligned = recordRecreatedListAliases(
-              elementRemap,
-              orig.id,
-              this.#movableElementsAt(orig, included),
-              attached,
-              createdContainers,
-            );
-            if (aligned) break;
-          }
-        }
+        deferredStyles.applyRest(this, containerFor, canEdit, restoreLog);
       });
     } finally {
       this.#changesOnlyTreeApply = prevChangesOnly;
+      this.#editsHiddenMergeables = false;
     }
 
     // Bug E: keep step's own commit outside #activeUndoReplyToken; scope token strictly to subscriber delivery.
@@ -7282,12 +7225,16 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }));
   }
 
-  /** `overwrite` replaces a non-mergeable value (undo restoring a marker). */
+  /**
+   * `overwrite` replaces a non-mergeable value (undo restoring a marker). A marker
+   * that is there already is not written again, unless `evenIfSame`.
+   */
   _mapEnsureMergeable(
     container: LoroMap,
     key: string,
     type: ContainerType,
     overwrite = false,
+    evenIfSame = false,
   ): Container {
     container._ensureHydrated();
     const parentId = container._codecId;
@@ -7308,6 +7255,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         );
       }
       if (
+        !evenIfSame &&
         existing.rawValue instanceof Uint8Array &&
         bytesEqual(existing.rawValue, marker)
       ) {
@@ -7828,7 +7776,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   ): DecodedOperation {
     if (container._codecId === undefined || container._doc !== this)
       throw new Error("container is detached");
-    if (!this.#purgeScope?.has(container.id) && this._isContainerUnreachable(container)) {
+    if (
+      !this.#purgeScope?.has(container.id) &&
+      !this.#editsHiddenMergeables &&
+      this._isContainerUnreachable(container)
+    ) {
       throw new Error(`Container ${container.id} has been deleted`);
     }
     if (
@@ -12947,24 +12899,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         if (isEmptyContainerDiff(diff)) continue;
         const unreachable = isUnreachable(container);
         if (hasUndo) {
-          const recovery = unreachable
-            ? this.#containerRecovery(id as ContainerID)
-            : ContainerRecovery.Live;
-          if (recovery !== ContainerRecovery.Recreated) {
-            const undoDiff = this.#publicDiffToUndoDiff(
-              false,
-              diff,
-              container,
-              undefined,
-              undefined,
-              new Map(),
-            );
-            if (undoDiff !== undefined) {
-              changesForUndo.upsert(id as ContainerID, undoDiff);
-              if (recovery === ContainerRecovery.Movable) {
-                (changesForUndo.originalOnly ??= new Set()).add(id as ContainerID);
-              }
-            }
+          const undoDiff = this.#publicDiffToUndoDiff(
+            diff,
+            container,
+            undefined,
+            undefined,
+            new Map(),
+          );
+          if (undoDiff !== undefined) {
+            changesForUndo.upsert(id as ContainerID, undoDiff);
           }
         }
         if (!unreachable) {
@@ -12975,17 +12918,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       // container it makes reachable again, such as a re-activated mergeable
       // child; a local event reports only the ops of the commit.
       if (by !== "local" && entries.length > 0) {
-        const kept = hasUndo ? new Map<ContainerID, Diff | undefined>() : undefined;
         entries = this.#completeDiffEntries(
           entries,
           this.#causalVersionForKnownFrontiers(from),
           false,
           true,
-          kept,
         );
-        for (const [id, change] of kept ?? []) {
-          if (change === undefined) (changesForUndo.returned ??= new Set()).add(id);
-        }
       }
       const events: LoroEvent[] = entries
         .map(([target, diff]) => {
@@ -13017,10 +12955,13 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         }
       };
       if (events.length === 0) {
-        this._recordUnreportedMove(from, to);
-        // As in Rust, undo managers hear only of checkouts that change something:
-        // one clears their stacks.
-        if (by === "checkout" && changesForUndo.recordsNothing) return;
+        // A checkout that shows something else clears the stacks of undo managers,
+        // as in Rust. They are not told about one that changes nothing, or only
+        // what is hidden: they read such changes later (`UndoManager.#catchUp`).
+        if (by !== "checkout" || changesForUndo.isEmpty) {
+          this._recordUnreportedMove(from, to);
+        }
+        if (by === "checkout") return;
       }
       // Deliver undo subscribers BEFORE container & document subscribers (matching Rust).
       if (hasUndo) {
@@ -15458,19 +15399,6 @@ function versionVectorFromMap(map: ReadonlyMap<bigint, number>): VersionVector {
   return vv;
 }
 
-function isUndoSnapshot(value: unknown): value is UndoContainerSnapshot {
-  if (typeof value !== "object" || value === null) return false;
-  const kind = (value as { readonly kind?: unknown }).kind;
-  return (
-    kind === "Map" ||
-    kind === "Text" ||
-    kind === "Counter" ||
-    kind === "List" ||
-    kind === "MovableList" ||
-    kind === "Tree"
-  );
-}
-
 function captureBlueprint(container: Container): ContainerBlueprint {
   if (container instanceof LoroText) return { kind: "Text", value: container.toDelta() };
   if (container instanceof LoroCounter) return { kind: "Counter", value: container._sum };
@@ -15566,6 +15494,24 @@ function textStyleInfoByte(expand: TextStyleExpand, deleting: boolean): number {
     (effective === "before" || effective === "both" ? 0x02 : 0) |
     (effective === "after" || effective === "both" ? 0x04 : 0)
   );
+}
+
+/** The expand mode of the mark with this info byte, which does not delete a style. */
+function textStyleExpandOf(info: number): TextStyleExpand {
+  if ((info & 0x06) === 0x06) return "both";
+  return (info & 0x02) !== 0 ? "before" : (info & 0x04) !== 0 ? "after" : "none";
+}
+
+function isEmptyContainer(container: LoroContainer): boolean {
+  if (container instanceof LoroCounter) return container.value === 0;
+  if (container instanceof LoroMap) return container.size === 0;
+  if (container instanceof LoroTree) {
+    for (const _ of container._childrenOf(undefined)) return false;
+    return true;
+  }
+  return !(container instanceof LoroText || container instanceof LoroList)
+    ? true
+    : container.length === 0;
 }
 
 function generatePeerId(): bigint {

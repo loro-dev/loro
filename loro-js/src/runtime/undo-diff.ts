@@ -83,46 +83,6 @@ export interface UndoListDeltaItem {
   readonly fromMove?: boolean;
 }
 
-/** Snapshot of a non-mergeable child container for recreation during undo/redo. */
-export type UndoContainerSnapshot = {
-  /** The container it was taken from, so that older steps can follow the copy. */
-  readonly id: ContainerID;
-} & (
-  | {
-      readonly kind: "Map";
-      readonly entries: readonly (readonly [string, unknown])[];
-    }
-  | {
-      readonly kind: "Text";
-      readonly delta: readonly Delta<string>[];
-    }
-  | {
-      readonly kind: "Counter";
-      readonly increments: readonly number[];
-    }
-  | {
-      readonly kind: "List";
-      readonly items: readonly unknown[];
-    }
-  | {
-      readonly kind: "MovableList";
-      readonly items: readonly unknown[];
-      readonly elementIds?: readonly {
-        readonly peer: bigint;
-        readonly lamport: number;
-      }[];
-    }
-  | {
-      readonly kind: "Tree";
-      readonly nodes: readonly {
-        readonly target: TreeID;
-        readonly parent: TreeID | undefined;
-        readonly fractionalIndex: string;
-        readonly meta: readonly (readonly [string, unknown])[];
-      }[];
-    }
-);
-
 export interface UndoMapEntry {
   /** `undefined` when deleted (unless `value` is literally undefined). */
   readonly value: unknown;
@@ -130,7 +90,8 @@ export interface UndoMapEntry {
   readonly writer?: IdLp;
   readonly childId?: ContainerID;
   readonly isMergeable?: boolean;
-  readonly snapshot?: UndoContainerSnapshot;
+  /** The step wrote the key, but its value is the same before and after the step. */
+  readonly unchanged?: true;
 }
 
 export interface TreePlacement {
@@ -149,7 +110,6 @@ export type UndoTreeDiffItem =
       readonly index: number;
       readonly fractionalIndex: string;
       readonly placedBy?: IdLp;
-      readonly metaSnapshot?: UndoContainerSnapshot;
     }
   | {
       readonly action: "move";
@@ -216,7 +176,6 @@ export type RecordedMovableOp =
       readonly prevValueWriter: IdLp;
       readonly leftNeighbor?: { readonly peer: bigint; readonly lamport: number };
       readonly rightNeighbor?: { readonly peer: bigint; readonly lamport: number };
-      readonly snapshot?: UndoContainerSnapshot;
     }
   | {
       readonly kind: "move";
@@ -236,7 +195,6 @@ export type RecordedMovableOp =
       readonly prevValue: unknown;
       readonly prevValueWriter: IdLp;
       readonly newValueWriter: IdLp;
-      readonly snapshot?: UndoContainerSnapshot;
     };
 
 export interface RecordedMovableRecord {
@@ -1006,7 +964,6 @@ export function estimateUndoDiffBytes(diff: UndoDiff): number {
       let total = 48;
       for (const [k, entry] of diff.updated) {
         total += 32 + k.length * 2 + estimateValueBytes(entry.value);
-        if (entry.snapshot !== undefined) total += estimateSnapshotBytes(entry.snapshot);
       }
       return total;
     }
@@ -1014,26 +971,6 @@ export function estimateUndoDiffBytes(diff: UndoDiff): number {
       return 24;
     case "tree":
       return 32 + diff.diff.length * 64;
-  }
-}
-
-function estimateSnapshotBytes(snapshot: UndoContainerSnapshot): number {
-  switch (snapshot.kind) {
-    case "Map": {
-      let total = 32;
-      for (const [k, v] of snapshot.entries)
-        total += 16 + k.length * 2 + estimateValueBytes(v);
-      return total;
-    }
-    case "Text":
-      return 32 + estimateValueBytes(snapshot.delta);
-    case "Counter":
-      return 32 + snapshot.increments.length * 8;
-    case "List":
-    case "MovableList":
-      return 32 + estimateValueBytes(snapshot.items);
-    case "Tree":
-      return 32 + snapshot.nodes.length * 96;
   }
 }
 
@@ -1065,23 +1002,9 @@ export class UndoDiffBatch {
   readonly entries = new Map<ContainerID, UndoDiff>();
   order: ContainerID[] = [];
   changesOnly = false;
-  beforeHidden: Map<ContainerID, UndoDiff | undefined> | undefined;
   tracksLocalMarks = false;
-  /**
-   * Containers that came back without any edit of their own. The return still
-   * ends the interval in which only the hidden original received edits.
-   */
-  returned: Set<ContainerID> | undefined;
-  /** Containers with an entry that only a hidden original received. */
-  originalOnly: Set<ContainerID> | undefined;
-
   get isEmpty(): boolean {
     return this.entries.size === 0;
-  }
-
-  /** Nothing to record on a stack row, not even a container that came back. */
-  get recordsNothing(): boolean {
-    return this.entries.size === 0 && this.returned === undefined;
   }
 
   get size(): number {
@@ -1092,10 +1015,7 @@ export class UndoDiffBatch {
     this.entries.clear();
     this.order = [];
     this.changesOnly = false;
-    this.beforeHidden = undefined;
     this.tracksLocalMarks = false;
-    this.returned = undefined;
-    this.originalOnly = undefined;
   }
 
   clone(): UndoDiffBatch {
@@ -1109,12 +1029,6 @@ export class UndoDiffBatch {
         out.order.push(cid);
       }
     }
-    if (this.beforeHidden !== undefined) {
-      out.beforeHidden = new Map();
-      for (const [cid, diff] of this.beforeHidden) {
-        out.beforeHidden.set(cid, diff === undefined ? undefined : cloneUndoDiff(diff));
-      }
-    }
     return out;
   }
 
@@ -1125,9 +1039,6 @@ export class UndoDiffBatch {
     const out = new UndoDiffBatch();
     out.changesOnly = this.changesOnly;
     out.tracksLocalMarks = this.tracksLocalMarks;
-    out.beforeHidden = this.beforeHidden;
-    out.returned = this.returned;
-    out.originalOnly = this.originalOnly;
     for (const [cid, diff] of this.entries) out.upsert(cid, diff);
     for (const cid of dropped) out.entries.delete(cid);
     out.order = out.order.filter((cid) => out.entries.has(cid));
@@ -1150,26 +1061,6 @@ export class UndoDiffBatch {
     return existing;
   }
 
-  /**
-   * Notes whether only the hidden original of `cid` receives the change about
-   * to be recorded. The first such change saves what the container received
-   * before it, which is what a copy made by an undo starts with. A visible
-   * change means the original came back, so there is no prefix to keep.
-   */
-  recordVisibility(cid: ContainerID, originalOnly: boolean): void {
-    if (!originalOnly) {
-      this.beforeHidden?.delete(cid);
-      return;
-    }
-    this.beforeHidden ??= new Map();
-    if (this.beforeHidden.has(cid)) return;
-    const existing = this.entries.get(cid);
-    this.beforeHidden.set(
-      cid,
-      existing === undefined ? undefined : cloneUndoDiff(existing),
-    );
-  }
-
   nextStackRow(): UndoDiffBatch {
     const next = new UndoDiffBatch();
     next.tracksLocalMarks = this.tracksLocalMarks;
@@ -1182,13 +1073,6 @@ export class UndoDiffBatch {
     for (const [cid, diff] of this.entries) {
       const marked = priorMarks(diff);
       if (marked !== undefined) this.entries.set(cid, marked);
-    }
-    if (this.beforeHidden !== undefined) {
-      for (const [cid, diff] of this.beforeHidden) {
-        if (diff === undefined) continue;
-        const marked = priorMarks(diff);
-        if (marked !== undefined) this.beforeHidden.set(cid, marked);
-      }
     }
   }
 
@@ -1204,10 +1088,8 @@ export class UndoDiffBatch {
     changes: UndoDiffBatch,
     transform?: (cid: ContainerID, diff: UndoDiff) => UndoDiff,
   ): void {
-    for (const cid of changes.returned ?? []) this.recordVisibility(cid, false);
     for (const [cid, diff] of changes) {
       if (isUndoDiffEmpty(diff)) continue;
-      this.recordVisibility(cid, changes.originalOnly?.has(cid) ?? false);
       const next = transform === undefined ? diff : transform(cid, diff);
       const existing = this.entries.get(cid);
       if (existing === undefined) {
@@ -1220,22 +1102,6 @@ export class UndoDiffBatch {
 
   /** Compose `other` (applied after `this`) into `this`. */
   compose(other: UndoDiffBatch): void {
-    if (this.beforeHidden !== undefined || other.beforeHidden !== undefined) {
-      for (const cid of other.order) {
-        const prefix = other.beforeHidden?.get(cid);
-        if (other.beforeHidden === undefined || !other.beforeHidden.has(cid)) {
-          this.recordVisibility(cid, false);
-        } else if (prefix === undefined) {
-          this.recordVisibility(cid, true);
-        } else {
-          const prev = this.entries.get(cid);
-          const combined =
-            prev === undefined ? cloneUndoDiff(prefix) : composeUndoDiff(prev, prefix);
-          this.beforeHidden ??= new Map();
-          this.beforeHidden.set(cid, combined);
-        }
-      }
-    }
     if (other.tracksLocalMarks) this.tracksLocalMarks = true;
     for (const cid of other.order) {
       const next = other.entries.get(cid);
@@ -1294,33 +1160,12 @@ export class UndoDiffBatch {
     }
   }
 
-  /** Changes recorded for `target`, accounting for hidden movable-list child prefixes. */
-  changesForTarget(
-    target: ContainerID,
-    needsMovableCopy: () => boolean,
-  ): UndoDiff | undefined {
-    if (this.beforeHidden?.has(target) && needsMovableCopy()) {
-      return this.beforeHidden.get(target);
-    }
-    return this.entries.get(target);
-  }
-
-  /**
-   * Gives each new copy the changes its content already includes. The row of
-   * the step that made the copy ends at the deletion, so there the copy lacks
-   * the edits that only the hidden original received. An older row of the same
-   * stack (`beforeDeletion`) precedes the deletion, so the copy has them all.
-   */
-  copyRecordedChanges(
-    pairs: readonly (readonly [ContainerID, ContainerID])[],
-    beforeDeletion: boolean,
-  ): void {
+  /** Gives each new copy the changes that its content already includes. */
+  copyRecordedChanges(pairs: readonly (readonly [ContainerID, ContainerID])[]): void {
     for (const [original, copy] of pairs) {
       if (original === copy || this.entries.has(copy)) continue;
-      const diff = this.changesForTarget(original, () => !beforeDeletion);
-      if (diff !== undefined) {
-        this.upsert(copy, cloneUndoDiff(diff));
-      }
+      const diff = this.entries.get(original);
+      if (diff !== undefined) this.upsert(copy, cloneUndoDiff(diff));
     }
   }
 
@@ -1342,12 +1187,6 @@ export class UndoDiffBatch {
     let total = 48 + this.order.length * 16;
     for (const [cid, diff] of this.entries) {
       total += 24 + cid.length * 2 + estimateUndoDiffBytes(diff);
-    }
-    if (this.beforeHidden !== undefined) {
-      for (const [cid, diff] of this.beforeHidden) {
-        total +=
-          24 + cid.length * 2 + (diff === undefined ? 0 : estimateUndoDiffBytes(diff));
-      }
     }
     return total;
   }

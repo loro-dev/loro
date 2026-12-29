@@ -31,7 +31,10 @@ Breaking changes, all to match `loro-crdt`:
 - `setPeerId()` clears the undo and redo stacks.
 - `undo()` commits pending edits first, so it reverts them instead of the step before.
 - `undo()` and `redo()` skip steps that other peers' edits left without effect and perform the next one that has an effect. Before, such a step returned `false` and stayed on top of the stack.
+- `mergeInterval` counts from the first edit of a step. Before, it counted from the last one, so typing without a pause became a single step. With the default of 1000 ms, each step now covers about one second of typing. Set a longer `mergeInterval`, or use `groupStart()` and `groupEnd()`, for larger steps.
 - `groupStart()` throws if a group is already open. Before, the call was accepted. Call `groupEnd()` first.
+
+One difference from `loro-crdt` is intended. When you delete a child container while another peer writes into it, undoing the deletion restores the container with that peer's writes, at any depth. `loro-crdt` 1.21.4 restores it without them. `loro.js` 0.4.5 kept them in a `LoroMap` or `LoroList`, but not in a `LoroMovableList`. Writes that arrive only after the undo are not shown, as before.
 
 **Containers and values**
 

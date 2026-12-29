@@ -421,7 +421,7 @@ class UndoStack {
       readonly to: readonly CodecId[];
     },
   ): void {
-    if (this.#size === 0 || diff.recordsNothing) return;
+    if (this.#size === 0 || diff.isEmpty) return;
     const row = this.#rows.at(-1)!;
     const hasAnyMark = diff.order.some((cid) => {
       const d = diff.entries.get(cid);
@@ -474,17 +474,9 @@ class UndoStack {
     this.#invalidateBytes();
   }
 
-  copyRecordedChanges(
-    pairs: readonly (readonly [ContainerID, ContainerID])[],
-    performing?: UndoDiffBatch,
-  ): void {
+  copyRecordedChanges(pairs: readonly (readonly [ContainerID, ContainerID])[]): void {
     if (pairs.length === 0) return;
-    for (const row of this.#rows) {
-      row.remoteDiff.copyRecordedChanges(
-        pairs,
-        performing !== undefined && row.remoteDiff !== performing,
-      );
-    }
+    for (const row of this.#rows) row.remoteDiff.copyRecordedChanges(pairs);
     this.#invalidateBytes();
   }
 
@@ -1305,7 +1297,7 @@ export class UndoManager {
     try {
       const prepared = this.#prepareStep(peerBig, item, remoteDiff);
       if (prepared !== undefined) {
-        const { decided, view, beforeDiff, stepDeps } = prepared;
+        const { decided, view, beforeDiff } = prepared;
         appliedStepDiff = beforeDiff;
         if (beforeDiff !== undefined) {
           for (const cid of beforeDiff.order) nextAffectedCids.add(cid);
@@ -1330,14 +1322,14 @@ export class UndoManager {
           view.map,
           this.#elementRemap,
           this.#replyToken,
-          stepDeps,
         );
         committed = true;
         callbackError = result.callbackError;
         newCopies = result.newCopies;
-        // For a container the step recreated, the inverse is its whole content:
-        // nothing its earlier recorded changes are rebased over.
-        for (const [original] of newCopies) appliedStepDiff?.delete(original);
+        // A copy holds text that this step inserted again.
+        if (newCopies.length > 0) {
+          this.#lastTextCopy = Math.max(this.#lastTextCopy, endCounter);
+        }
         this.#provenance.recordLog(result.restoreLog);
         for (const [k, v] of view.map) {
           this.#containerRemap.set(k, v);
@@ -1362,7 +1354,7 @@ export class UndoManager {
       this.#provenanceDirty = true;
 
       if (newCopies.length > 0) {
-        source.copyRecordedChanges(newCopies, rowRemote);
+        source.copyRecordedChanges(newCopies);
         this.#stack(!isUndo).copyRecordedChanges(newCopies);
       }
 
@@ -1543,8 +1535,6 @@ export class UndoManager {
         decided: DecideResult;
         view: ContainerView;
         beforeDiff: UndoDiffBatch | undefined;
-        /** What each run of the step's ops was written on, oldest first. */
-        stepDeps: readonly (readonly CodecId[])[];
       }
     | undefined {
     const stepOps = this.#doc._stepOps(peerBig, item.span);
@@ -1602,7 +1592,7 @@ export class UndoManager {
           item.textStyleCids,
           item.span,
         );
-        return { decided, view, beforeDiff, stepDeps: [sealed.deps] };
+        return { decided, view, beforeDiff };
       }
     }
 
@@ -1651,8 +1641,6 @@ export class UndoManager {
         changesOnly: true,
         ...(captureAtStepEnd !== undefined ? { onAtFrom: captureAtStepEnd } : {}),
       });
-
-      this.#selectChanges(checkoutRes.diff, checkoutRes.kept, view);
 
       // Track texts with styles in this span.
       for (const [cid, d] of checkoutRes.diff.entries) {
@@ -1752,28 +1740,7 @@ export class UndoManager {
       extraStyleCids,
       item.span,
     );
-    return { decided, view, beforeDiff, stepDeps: spans.map(({ deps }) => deps) };
-  }
-
-  /**
-   * A child that came back at the step's deps is in `diff` with its full
-   * content. That content belongs only in a copy the step is about to make. A
-   * container that is there now, because a peer's move brought it back or an
-   * earlier undo copied it, receives only its actual change (`kept`). Call it
-   * on the current document, never on the historical one (Rust's
-   * `UndoCheckout::select_changes`).
-   */
-  #selectChanges(
-    diff: UndoDiffBatch,
-    kept: ReadonlyMap<ContainerID, UndoDiff | undefined>,
-    view: ContainerView,
-  ): void {
-    for (const [cid, change] of kept) {
-      view.cover(this.#doc, cid);
-      if (this.#doc._needsCopy(resolveRemap(view.map, cid))) continue;
-      if (change === undefined) diff.delete(cid);
-      else diff.upsert(cid, change);
-    }
+    return { decided, view, beforeDiff };
   }
 
   #shrinkToFit(): void {
