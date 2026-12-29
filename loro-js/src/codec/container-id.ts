@@ -54,6 +54,16 @@ function containerTypeFromTableByte(
   return table[value] ?? { kind: "unknown", value };
 }
 
+export function validateContainerType(type: ContainerTypeValue): void {
+  if (typeof type !== "string") {
+    if (type.value >= 128 || type.value < RAW_CONTAINER_TYPES.length) {
+      throw new LoroDecodeError(
+        `Container type Unknown(${type.value}) cannot be preserved in a snapshot`,
+      );
+    }
+  }
+}
+
 export function unknownContainerType(value: number): UnknownContainerType {
   assertEncodeInt(value, 0, 0xff, "unknown container type");
   return { kind: "unknown", value };
@@ -73,6 +83,10 @@ export function containerTypeToHistoricalByte(type: ContainerTypeValue): number 
 
 export function containerTypeFromHistoricalByte(value: number): ContainerTypeValue {
   return containerTypeFromTableByte(HISTORICAL_CONTAINER_TYPES, value);
+}
+
+export function isValidWireRootContainerName(name: string): boolean {
+  return name.length > 0 && !name.includes("/") && !name.includes("\0");
 }
 
 export function decodeContainerId(bytes: Uint8Array): ContainerId {
@@ -95,6 +109,9 @@ export function decodeContainerId(bytes: Uint8Array): ContainerId {
       throw new LoroDecodeError("invalid UTF-8 container name", nameOffset);
     }
     reader.assertEnd("trailing root container ID bytes");
+    if (!isValidWireRootContainerName(name)) {
+      throw new LoroDecodeError("invalid root container name", nameOffset);
+    }
     return { kind: "root", name, containerType };
   }
   if (reader.remaining !== 12) {
@@ -129,18 +146,29 @@ export function encodeContainerId(id: ContainerId): Uint8Array {
 export function readPostcardContainerId(reader: PostcardReader): ContainerId {
   const tag = reader.readU32();
   if (tag === 0) {
+    const nameOffset = reader.input.position;
+    const name = reader.readString();
+    if (!isValidWireRootContainerName(name)) {
+      throw new LoroDecodeError("invalid root container name", nameOffset);
+    }
+    const containerType = containerTypeFromHistoricalByte(reader.readU8());
+    validateContainerType(containerType);
     return {
       kind: "root",
-      name: reader.readString(),
-      containerType: containerTypeFromHistoricalByte(reader.readU8()),
+      name,
+      containerType,
     };
   }
   if (tag === 1) {
+    const peer = reader.readU64();
+    const counter = reader.readI32();
+    const containerType = containerTypeFromHistoricalByte(reader.readU8());
+    validateContainerType(containerType);
     return {
       kind: "normal",
-      peer: reader.readU64(),
-      counter: reader.readI32(),
-      containerType: containerTypeFromHistoricalByte(reader.readU8()),
+      peer,
+      counter,
+      containerType,
     };
   }
   throw new LoroDecodeError("invalid postcard ContainerID tag", reader.input.position);

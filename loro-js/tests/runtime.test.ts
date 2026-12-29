@@ -165,11 +165,6 @@ describe("loro-wasm-compatible runtime", () => {
     store.set("featured_authors", ["George Orwell", "Jane Austen"]);
     const body = store.setContainer("body", new LoroText());
     body.insert(0, "content");
-    const outline = doc.getTree("outline");
-    const firstRoot = outline.createNode();
-    firstRoot.data.set("label", "first");
-    firstRoot.createNode().data.set("label", "child");
-    outline.createNode().data.set("label", "last");
 
     expect(doc.JSONPath("$['store'].books[0].title")).toEqual(["1984"]);
     expect(doc.JSONPath("$.store.books[*].title")).toEqual([
@@ -203,9 +198,18 @@ describe("loro-wasm-compatible runtime", () => {
     ]);
     expect(doc.JSONPath("$.store.books[?(count(@.title) == 1)].title")).toHaveLength(5);
     expect(doc.JSONPath("$.store.body")).toEqual([body]);
-    expect(doc.JSONPath("$.outline[0].meta.label")).toEqual(["first"]);
-    expect(doc.JSONPath("$.outline[-1].meta.label")).toEqual(["last"]);
-    expect(doc.JSONPath("$")).toEqual([{ store, outline }]);
+
+    const outline = doc.getTree("outline");
+    const firstRoot = outline.createNode();
+    firstRoot.data.set("label", "first");
+    firstRoot.createNode().data.set("label", "child");
+    outline.createNode().data.set("label", "last");
+
+    expect(doc.JSONPath("$.outline")).toEqual([outline]);
+    expect(doc.JSONPath("$.outline[0]")).toEqual([]);
+    expect(() => doc.JSONPath("$.outline[-1]")).toThrow(/tree length/iu);
+    expect(() => doc.JSONPath("$.outline[*]")).toThrow(/tree traversal/iu);
+    expect(doc.JSONPath("$")).toEqual([doc.toJSON()]);
     expect(doc.getByPath("outline/0/0/label")).toBe("child");
 
     doc.commit();
@@ -376,10 +380,12 @@ describe("loro-wasm-compatible runtime", () => {
     expect(doc.isDetached()).toBe(true);
     expect(doc.getText("text").toString()).toBe("xyB");
 
-    // detach() at the latest version, then checkout of it, re-attaches.
+    // Like Rust (#1321): checkout() of the current version preserves detached state.
     doc.checkoutToLatest();
     doc.detach();
     doc.checkout(doc.frontiers());
+    expect(doc.isDetached()).toBe(true);
+    doc.checkoutToLatest();
     expect(doc.isDetached()).toBe(false);
     doc.getText("text").insert(0, "!");
     doc.commit();
@@ -467,7 +473,7 @@ describe("loro-wasm-compatible runtime", () => {
     doc.travelChangeAncestors(second, (change) => {
       messages.push(change.message);
     });
-    expect(messages).toEqual(["first", "second"]);
+    expect(messages).toEqual(["second", "first"]);
   });
 
   test("emits compatible text, list and map diffs", () => {
@@ -818,13 +824,82 @@ describe("loro-wasm-compatible runtime", () => {
     const compressed = source.exportJsonUpdates();
     expect(compressed.peers).toEqual(["19"]);
     expect(compressed.changes[0]?.id).toBe("0@0");
-    expect(source.getOpsInChange({ peer: "19", counter: 0 })).toEqual(
-      source.exportJsonInIdSpan({
-        peer: "19",
+    expect(source.getOpsInChange({ peer: "19", counter: 0 })).toMatchObject([
+      {
         counter: 0,
-        length: source.opCount(),
-      })[0]?.ops,
-    );
+        container: { Root: { name: "text", container_type: "Text" } },
+        content: {
+          List: {
+            Insert: {
+              slice: { RawStr: { str: "Hello🙂", unicode_len: 6n } },
+              pos: 0n,
+            },
+          },
+        },
+      },
+      {
+        counter: 6,
+        container: { Root: { name: "map", container_type: "Map" } },
+        content: { Map: { key: "child", value: "🦜:cid:6@19:Map" } },
+      },
+      {
+        counter: 7,
+        container: { Normal: { peer: 19n, counter: 6, container_type: "Map" } },
+        content: {
+          Map: {
+            key: "value",
+            value: new Map([["nested", [1n, true, undefined]]]),
+          },
+        },
+      },
+      {
+        counter: 8,
+        container: { Root: { name: "list", container_type: "List" } },
+        content: { List: { Insert: { slice: { RawData: ["item"] }, pos: 0n } } },
+      },
+      {
+        counter: 9,
+        container: { Root: { name: "movable", container_type: "MovableList" } },
+        content: {
+          List: { Insert: { slice: { RawData: ["first", "second"] }, pos: 0n } },
+        },
+      },
+      {
+        counter: 11,
+        container: { Root: { name: "movable", container_type: "MovableList" } },
+        content: {
+          List: { Move: { from: 1, to: 0, elem_id: { lamport: 10, peer: 19n } } },
+        },
+      },
+      {
+        counter: 12,
+        container: { Root: { name: "movable", container_type: "MovableList" } },
+        content: {
+          List: {
+            Set: { elem_id: { lamport: 9, peer: 19n }, value: "edited" },
+          },
+        },
+      },
+      {
+        counter: 13,
+        container: { Root: { name: "tree", container_type: "Tree" } },
+        content: {
+          Tree: {
+            Create: { target: { peer: 19n, counter: 13 }, position: [128] },
+          },
+        },
+      },
+      {
+        counter: 14,
+        container: { Normal: { peer: 19n, counter: 13, container_type: "Map" } },
+        content: { Map: { key: "name", value: "root" } },
+      },
+      {
+        counter: 15,
+        container: { Root: { name: "counter", container_type: "Counter" } },
+        content: { Counter: 2.5 },
+      },
+    ]);
 
     const uncompressed = source.exportJsonUpdates(undefined, undefined, false);
     expect(uncompressed.peers).toBeNull();
@@ -1210,21 +1285,23 @@ describe("loro-wasm-compatible runtime", () => {
     expect(doc.getByPath("map/sub/list/1")).toBe(text);
   });
 
-  test("merges first-peer callbacks into the commit and supports ChangeModifier", () => {
+  test("runs preCommit before firstCommitFromPeer and supports ChangeModifier", () => {
     const doc = makeDoc(9);
+    const order: string[] = [];
     doc.subscribeFirstCommitFromPeer(({ peer }) => {
+      order.push("firstCommit");
       doc.getMap("peers").set(peer, `user-${peer}`);
     });
     doc.subscribePreCommit(({ changeMeta, modifier }) => {
-      expect(changeMeta.length).toBe(2);
+      order.push("preCommit");
+      expect(changeMeta.length).toBe(1);
       modifier.setMessage("signed").setTimestamp(123);
     });
 
     doc.getList("list").push("value");
     doc.commit();
 
-    expect(doc.changeCount()).toBe(1);
-    expect(doc.opCount()).toBe(2);
+    expect(order).toEqual(["preCommit", "firstCommit"]);
     expect(doc.getMap("peers").get("9")).toBe("user-9");
     expect(doc.getAllChanges().get("9")?.[0]).toMatchObject({
       message: "signed",
@@ -1496,7 +1573,9 @@ describe("loro-wasm-compatible runtime", () => {
     expect(target.isShallow()).toBe(true);
     expect(target.shallowSinceFrontiers()).toEqual(shallowRoot);
     expect(target.shallowSinceVV().toJSON()).toEqual(new Map([["3", 4]]));
-    expect(() => target.checkout([])).toThrow(/before the shallow history root/u);
+    expect(() => target.checkout([])).toThrow(
+      /before the shallow history's start version/u,
+    );
 
     target.checkout(shallowRoot);
     expect(target.toJSON()).toEqual({ text: "01234", meta: {} });
@@ -2048,7 +2127,7 @@ describe("loro-wasm-compatible runtime", () => {
     expect(child.getLastMoveId()).not.toEqual(creation);
     tree.disableFractionalIndex();
     expect(tree.isFractionalIndexEnabled()).toBe(false);
-    expect(child.fractionalIndex()).toBeUndefined();
+    expect(child.fractionalIndex()).toBe("80");
     tree.enableFractionalIndex();
     expect(tree.isFractionalIndexEnabled()).toBe(true);
     expect(() => tree.enableFractionalIndex(256)).toThrow(/unsigned byte/u);

@@ -1,6 +1,7 @@
 import { ByteReader, ByteWriter, bytesEqual, compareBytes } from "./bytes";
 import {
   containerTypeFromRawByte,
+  validateContainerType,
   containerTypeToRawByte,
   decodeContainerId,
   encodeContainerId,
@@ -649,6 +650,7 @@ export function decodeContainerStateWrapper(bytes: Uint8Array): ContainerStateWr
   const input = new ByteReader(bytes);
   decodeAssert(input.remaining > 0, "container state wrapper is empty");
   const containerType = containerTypeFromRawByte(input.readU8());
+  validateContainerType(containerType);
   const depth = readUleb128(input, U64_MAX);
   const postcard = new PostcardReader(input);
   const parent = readPostcardOptionalContainerId(postcard);

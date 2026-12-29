@@ -1,142 +1,480 @@
+import type { Id as CodecId } from "../codec/types";
+import { LoroText, type Cursor, type LoroContainer } from "./containers";
 import type { LoroDoc } from "./document";
-import { MovableListUndoState } from "./movable-list-undo";
+import {
+  ElementRemap,
+  hasMissingMovableAnchor,
+  MovableListInverse,
+} from "./movable-list-undo";
 import type {
+  ContainerID,
   CounterSpan,
-  LoroEventBatch,
   PeerID,
+  TreeID,
   UndoConfig,
   UndoItemValue,
+  Value,
 } from "./types";
+import {
+  LocalInverse,
+  UndoDiffBatch,
+  type InternalUndoEvent,
+  type SealedInverse,
+  type TreePlacement,
+  type IdLp,
+} from "./undo-diff";
+import {
+  ContainerView,
+  decideUndoStep,
+  Ownership,
+  ProvenancePair,
+  resolveLiveRemap,
+  resolveRemap,
+  type DecideResult,
+  type UndoHostDoc,
+} from "./undo-ownership";
+import { MarkedText } from "./undo-text-styles";
 
-interface UndoItem {
-  peer: PeerID;
-  range: CounterSpan;
-  // Lamport of the first op in `range`.
-  lamport: number;
+const MAX_JUDGED_INVERSE_BYTES = 64 * 1024;
+const MAX_REPLY_COMMITS = 4;
+
+interface StackItem {
+  span: CounterSpan;
   meta: UndoItemValue;
-  timestamp: number;
-  targets: Set<string>;
-  remoteConflict: boolean;
+  inverse: LocalInverse | undefined;
+  readonly cids: Set<ContainerID>;
+  readonly textStyleCids: Set<ContainerID>;
+  markedTexts: Map<ContainerID, MarkedText> | undefined;
 }
 
-/** A counter range and the lamport of its last op. */
-interface TrackedRange extends CounterSpan {
-  lastLamport: number;
+interface StackRow {
+  readonly items: StackItem[];
+  remoteDiff: UndoDiffBatch;
 }
 
-class UndoDeque<T> {
-  readonly #items = new Map<number, T>();
-  #start = 0;
-  #end = 0;
+interface MissedStretch {
+  readonly from: readonly CodecId[];
+  readonly to: readonly CodecId[];
+}
+
+interface UndoGroup {
+  startCounter: number;
+  readonly affectedCids: Set<ContainerID>;
+  hasItem: boolean;
+}
+
+interface UndoneStep {
+  readonly kind: "undo" | "redo";
+  readonly start: number;
+  readonly peerChanges: number;
+}
+
+function emptyMeta(): UndoItemValue {
+  return { value: null, cursors: [] };
+}
+
+function normalizeMeta(
+  raw: { readonly value: Value; readonly cursors?: Cursor[] } | undefined,
+): UndoItemValue {
+  if (raw === undefined) return emptyMeta();
+  return {
+    value: raw.value,
+    cursors: raw.cursors === undefined ? [] : [...raw.cursors],
+  };
+}
+
+function sameFrontiers(a: readonly CodecId[], b: readonly CodecId[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]!.peer !== b[i]!.peer || a[i]!.counter !== b[i]!.counter) return false;
+  }
+  return true;
+}
+
+function estimateMetaBytes(meta: UndoItemValue): number {
+  let total = 32 + meta.cursors.length * 48;
+  if (typeof meta.value === "string") total += meta.value.length * 2 + 16;
+  else if (meta.value !== null && meta.value !== undefined) total += 24;
+  return total;
+}
+
+function estimateItemBytes(item: StackItem): number {
+  let total = 96 + estimateMetaBytes(item.meta);
+  if (item.inverse !== undefined) total += item.inverse.estimatedBytes();
+  total += item.cids.size * 32 + item.textStyleCids.size * 32;
+  if (item.markedTexts !== undefined) total += item.markedTexts.size * 64;
+  return total;
+}
+
+class UndoStack {
+  readonly #rows: StackRow[] = [];
+  readonly missed: MissedStretch[] = [];
+  #size = 0;
+  #cachedBytes: number | undefined;
 
   get length(): number {
-    return this.#end - this.#start;
+    return this.#size;
   }
 
-  push(item: T): void {
-    this.#items.set(this.#end, item);
-    this.#end += 1;
+  get isEmpty(): boolean {
+    return this.#size === 0;
   }
 
-  pop(): T | undefined {
-    if (this.#end === this.#start) return undefined;
-    this.#end -= 1;
-    const item = this.#items.get(this.#end);
-    this.#items.delete(this.#end);
-    if (this.#end === this.#start) this.clear();
-    return item;
+  get topItem(): StackItem | undefined {
+    const row = this.#rows.at(-1);
+    return row === undefined ? undefined : row.items.at(-1);
   }
 
-  peek(): T | undefined {
-    return this.#end === this.#start ? undefined : this.#items.get(this.#end - 1);
-  }
-
-  /** The oldest item. */
-  first(): T | undefined {
-    return this.#end === this.#start ? undefined : this.#items.get(this.#start);
-  }
-
-  trimFront(length: number): void {
-    while (this.length > length) {
-      this.#items.delete(this.#start);
-      this.#start += 1;
-    }
-    if (this.#end === this.#start) this.clear();
+  get firstItem(): StackItem | undefined {
+    const row = this.#rows[0];
+    return row === undefined ? undefined : row.items[0];
   }
 
   clear(): void {
-    this.#items.clear();
-    this.#start = 0;
-    this.#end = 0;
+    this.#rows.length = 0;
+    this.missed.length = 0;
+    this.#size = 0;
+    this.#cachedBytes = 0;
+  }
+
+  #invalidateBytes(): void {
+    this.#cachedBytes = undefined;
+  }
+
+  estimatedBytes(): number {
+    if (this.#cachedBytes !== undefined) return this.#cachedBytes;
+    let total = 32 + this.missed.length * 48;
+    for (const row of this.#rows) {
+      total += 32 + row.remoteDiff.estimatedBytes();
+      for (const item of row.items) total += estimateItemBytes(item);
+    }
+    this.#cachedBytes = total;
+    return total;
+  }
+
+  pushWithMergeCids(
+    span: CounterSpan,
+    meta: UndoItemValue,
+    cids: Set<ContainerID>,
+    textStyleCids: Set<ContainerID>,
+    inverse: LocalInverse | undefined,
+    shouldMerge: boolean,
+    mergeGroup: UndoGroup | undefined,
+  ): void {
+    if (
+      shouldMerge &&
+      this.#tryMergeTop(span, cids, textStyleCids, inverse, mergeGroup)
+    ) {
+      return;
+    }
+    this.#rows.push({
+      items: [
+        {
+          span: { start: span.start, end: span.end },
+          meta,
+          inverse,
+          cids,
+          textStyleCids,
+          markedTexts: undefined,
+        },
+      ],
+      remoteDiff: new UndoDiffBatch(),
+    });
+    this.#size += 1;
+    this.#invalidateBytes();
+  }
+
+  tryMergeTop(
+    span: CounterSpan,
+    cids: ReadonlySet<ContainerID>,
+    textStyleCids: ReadonlySet<ContainerID>,
+    inverse: LocalInverse | undefined,
+    mergeGroup: UndoGroup | undefined,
+  ): boolean {
+    return this.#tryMergeTop(span, cids, textStyleCids, inverse, mergeGroup);
+  }
+
+  #tryMergeTop(
+    span: CounterSpan,
+    cids: ReadonlySet<ContainerID>,
+    textStyleCids: ReadonlySet<ContainerID>,
+    inverse: LocalInverse | undefined,
+    mergeGroup: UndoGroup | undefined,
+  ): boolean {
+    const row = this.#rows.at(-1);
+    const top = row?.items.at(-1);
+    if (row === undefined || top === undefined) return false;
+    if (top.span.end !== span.start) return false;
+
+    if (!row.remoteDiff.isEmpty) {
+      // Allow merge across a disjoint remote diff (both inside groups and mergeInterval).
+      for (const cid of row.remoteDiff.entries.keys()) {
+        if (top.cids.has(cid) || cids.has(cid) || mergeGroup?.affectedCids.has(cid)) {
+          return false;
+        }
+      }
+    }
+
+    top.span = { start: top.span.start, end: span.end };
+    top.inverse =
+      top.inverse !== undefined && inverse !== undefined
+        ? top.inverse.chain(inverse)
+        : undefined;
+    for (const cid of cids) top.cids.add(cid);
+    for (const cid of textStyleCids) top.textStyleCids.add(cid);
+    this.#invalidateBytes();
+    return true;
+  }
+
+  pop():
+    | { item: StackItem; remoteDiff: UndoDiffBatch; rowRemote: UndoDiffBatch }
+    | undefined {
+    const row = this.#rows.at(-1);
+    if (row === undefined || row.items.length === 0) return undefined;
+    const item = row.items.pop()!;
+    this.#size -= 1;
+    const rowRemote = row.remoteDiff;
+    const remoteCopy = rowRemote.clone();
+    if (row.items.length === 0) {
+      this.#rows.pop();
+      // Fold this row's remote diff into the row below so earlier items stay rebased.
+      const below = this.#rows.at(-1);
+      if (below !== undefined && !rowRemote.isEmpty) {
+        below.remoteDiff.compose(rowRemote);
+      }
+    }
+    this.#invalidateBytes();
+    return { item, remoteDiff: remoteCopy, rowRemote };
+  }
+
+  restorePopped(item: StackItem, remoteDiff: UndoDiffBatch): void {
+    const topRow = this.#rows.at(-1);
+    if (topRow !== undefined && topRow.remoteDiff.isEmpty && remoteDiff.isEmpty) {
+      topRow.items.push(item);
+    } else {
+      this.#rows.push({ items: [item], remoteDiff: remoteDiff.clone() });
+    }
+    this.#size += 1;
+    this.#invalidateBytes();
+  }
+
+  composeRemoteEvent(diff: UndoDiffBatch, originalOnly?: ReadonlySet<ContainerID>): void {
+    if (this.#size === 0 || diff.isEmpty) return;
+    const topRow = this.#rows.at(-1)!;
+    topRow.remoteDiff.recordChanges(
+      diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
+      originalOnly,
+    );
+    if (diff.tracksLocalMarks) topRow.remoteDiff.tracksLocalMarks = true;
+    this.#invalidateBytes();
+  }
+
+  transformBasedOnThisDelta(stepInverse: UndoDiffBatch): void {
+    if (stepInverse.isEmpty) return;
+    const topRow = this.#rows.at(-1);
+    if (topRow === undefined) return;
+    topRow.remoteDiff.transformRemoteOverStep(stepInverse);
+    this.#invalidateBytes();
+  }
+
+  copyRecordedChanges(
+    pairs: readonly (readonly [ContainerID, ContainerID])[],
+    extra?: UndoDiffBatch,
+  ): void {
+    if (pairs.length === 0) return;
+    for (const row of this.#rows) {
+      row.remoteDiff.copyRecordedChanges(pairs, extra);
+    }
+    this.#invalidateBytes();
+  }
+
+  /** Only stores `meta` when `span` starts at the top item's start (keeps first-commit meta on merge). */
+  setMeta(meta: UndoItemValue, span: CounterSpan): void {
+    const top = this.topItem;
+    if (top !== undefined && top.span.start === span.start) {
+      top.meta = meta;
+      this.#invalidateBytes();
+    }
+  }
+
+  spanFrom(start: number): CounterSpan | undefined {
+    for (let r = this.#rows.length - 1; r >= 0; r -= 1) {
+      const items = this.#rows[r]!.items;
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (items[i]!.span.start === start) return { ...items[i]!.span };
+      }
+    }
+    return undefined;
+  }
+
+  dropOldest(): StackItem | undefined {
+    const row = this.#rows[0];
+    if (row === undefined || row.items.length === 0) return undefined;
+    const dropped = row.items.shift()!;
+    this.#size -= 1;
+    if (row.items.length === 0) {
+      this.#rows.shift();
+    }
+    this.#invalidateBytes();
+    return dropped;
+  }
+
+  dropDeadTopSteps(
+    judge: (item: StackItem, later: UndoDiffBatch) => UndoDiffBatch | undefined,
+  ): number {
+    let skipped = 0;
+    while (this.#size > 0) {
+      const row = this.#rows.at(-1)!;
+      const item = row.items.at(-1)!;
+      const deadInverse = judge(item, row.remoteDiff);
+      if (deadInverse === undefined) break;
+      row.items.pop();
+      this.#size -= 1;
+      if (!deadInverse.isEmpty) {
+        row.remoteDiff.transformRemoteOverStep(deadInverse);
+      }
+      if (row.items.length === 0) {
+        this.#rows.pop();
+        const below = this.#rows.at(-1);
+        if (below !== undefined && !row.remoteDiff.isEmpty) {
+          below.remoteDiff.compose(row.remoteDiff);
+        }
+      }
+      this.#invalidateBytes();
+      skipped += 1;
+    }
+    return skipped;
+  }
+
+  trimToMaxSteps(maxSteps: number): boolean {
+    let dropped = false;
+    while (this.#size > maxSteps) {
+      this.dropOldest();
+      dropped = true;
+    }
+    return dropped;
+  }
+
+  allSpans(): CounterSpan[] {
+    const spans: CounterSpan[] = [];
+    for (const row of this.#rows) {
+      for (const item of row.items) spans.push(item.span);
+    }
+    return spans;
+  }
+
+  hasRemoteConflictWith(cids: ReadonlySet<ContainerID>): boolean {
+    const row = this.#rows.at(-1);
+    if (row === undefined || row.remoteDiff.isEmpty) return false;
+    for (const cid of cids) {
+      if (row.remoteDiff.entries.has(cid)) return true;
+    }
+    return false;
   }
 }
 
-const EMPTY_META: UndoItemValue = { value: null, cursors: [] };
+let nextReplyToken = 1;
 
 export class UndoManager {
   readonly #doc: LoroDoc;
+  readonly #replyToken: number;
   #peer: PeerID;
-  readonly #undo = new UndoDeque<UndoItem>();
-  readonly #redo = new UndoDeque<UndoItem>();
+  #nextCounter: number;
+  #peerChanges = 0;
+
+  readonly #undo = new UndoStack();
+  readonly #redo = new UndoStack();
   readonly #excludeOriginPrefixes = new Set<string>();
-  readonly #movableLists = new MovableListUndoState();
+  readonly #containerRemap = new Map<ContainerID, ContainerID>();
+  readonly #elementRemap = new ElementRemap();
+  readonly #provenance = new ProvenancePair();
+
   #mergeInterval: number;
   #maxUndoSteps: number;
+  #maxUndoBytes: number;
   #onPush: UndoConfig["onPush"];
   #onPop: UndoConfig["onPop"];
-  #applying = false;
-  // Every counter range this manager recorded or wrote while undoing or
-  // redoing, per peer, merged when adjacent. Later moves inside these do not
-  // block undoing an earlier move; any other later move does.
-  // Each peer's ranges from `head` on are live; the dropped prefix is compacted
-  // away in bulk.
-  readonly #tracked = new Map<bigint, { ranges: TrackedRange[]; head: number }>();
+
   #paused = false;
-  #groupDepth = 0;
-  // Set by the outermost groupStart() until the group's first undo item is
-  // pushed, so that item never merges into one created before the group.
-  #groupFresh = false;
-  #unsubscribe: () => void;
+  #group: UndoGroup | undefined;
+  #lastUndoTime = 0;
+  #inSyncWith: readonly CodecId[] | undefined;
+  #processingUndo = false;
+  #processingInverses: (LocalInverse | undefined)[] | undefined;
+  #processingStepEndCounter: number | undefined;
+  #lastPoppedSelection: Cursor[] | undefined;
+  #undoneStep: UndoneStep | undefined;
+  #pendingReplies: InternalUndoEvent[] = [];
+  #provenanceDirty = false;
+  #destroyed = false;
+
+  readonly #unsubscribeUndo: () => void;
+  readonly #unsubscribePeer: () => void;
 
   constructor(doc: LoroDoc, config: UndoConfig = {}) {
     this.#doc = doc;
+    this.#replyToken = nextReplyToken++;
     this.#peer = doc.peerIdStr;
+    this.#nextCounter = doc._getCounterEnd(doc.peerId);
     this.#mergeInterval = config.mergeInterval ?? 1000;
     this.#maxUndoSteps = config.maxUndoSteps ?? 100;
+    this.#maxUndoBytes = config.maxUndoBytes ?? Infinity;
     this.#onPush = config.onPush;
     this.#onPop = config.onPop;
     for (const prefix of config.excludeOriginPrefixes ?? []) {
       this.#excludeOriginPrefixes.add(prefix);
     }
-    this.#unsubscribe = doc._subscribeUndo((event) => this.#record(event));
+    this.#unsubscribeUndo = doc._subscribeUndoInternal((event) =>
+      this.#onDocEvent(event),
+    );
+    this.#unsubscribePeer = doc._subscribePeerId((peer, nextCounter) =>
+      this.#onPeerChange(peer, nextCounter),
+    );
   }
 
   free(): void {
     this.destroy();
   }
 
-  /** Consumes one item; returns false for a no-op even if undo history remains. */
-  undo(): boolean {
-    return this.#step(true);
-  }
-
-  /** Consumes one item; returns false for a no-op even if redo history remains. */
-  redo(): boolean {
-    return this.#step(false);
+  destroy(): void {
+    if (this.#destroyed) return;
+    this.#destroyed = true;
+    this.#unsubscribeUndo();
+    this.#unsubscribePeer();
+    this.clear();
   }
 
   peer(): PeerID {
     return this.#peer;
   }
 
+  undo(): boolean {
+    return this.#perform(true);
+  }
+
+  redo(): boolean {
+    return this.#perform(false);
+  }
+
   groupStart(): void {
-    if (this.#groupDepth === 0) this.#groupFresh = true;
-    this.#groupDepth += 1;
+    if (this.#doc.isDetached() && !this.#doc.isDetachedEditingEnabled()) {
+      throw new Error("Edit is not allowed when the doc is in the detached mode.");
+    }
+    if (this.#group !== undefined) {
+      throw new Error("There is already an active undo group, call `group_end` first");
+    }
+    this.#doc.commit();
+    this.#group = {
+      startCounter: this.#doc._getCounterEnd(BigInt(this.#peer)),
+      affectedCids: new Set(),
+      hasItem: false,
+    };
   }
 
   groupEnd(): void {
-    if (this.#groupDepth > 0) this.#groupDepth -= 1;
-    if (this.#groupDepth === 0) this.#groupFresh = false;
+    if (this.#group === undefined) return;
+    this.#doc.commit();
+    this.#group = undefined;
   }
 
   canUndo(): boolean {
@@ -148,11 +486,11 @@ export class UndoManager {
   }
 
   topUndoValue(): unknown {
-    return this.#undo.peek()?.meta.value;
+    return this.#undo.topItem?.meta.value;
   }
 
   topRedoValue(): unknown {
-    return this.#redo.peek()?.meta.value;
+    return this.#redo.topItem?.meta.value;
   }
 
   setMaxUndoSteps(steps: number): void {
@@ -160,7 +498,28 @@ export class UndoManager {
       throw new RangeError("max undo steps must be a nonnegative integer");
     }
     this.#maxUndoSteps = steps;
-    this.#trimUndo();
+    if (this.#undo.trimToMaxSteps(steps)) {
+      this.#provenanceDirty = true;
+      this.#reconcileTables();
+    }
+  }
+
+  setMaxUndoBytes(maxBytes: number): void {
+    if (maxBytes !== Infinity && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+      throw new RangeError("maxUndoBytes must be a non-negative integer");
+    }
+    this.#maxUndoBytes = maxBytes;
+    this.#shrinkToFit();
+  }
+
+  usedBytes(): number {
+    return (
+      this.#undo.estimatedBytes() +
+      this.#redo.estimatedBytes() +
+      this.#provenance.estimatedBytes() +
+      this.#elementRemap.estimatedBytes() +
+      this.#containerRemap.size * 64
+    );
   }
 
   setMergeInterval(interval: number): void {
@@ -185,18 +544,24 @@ export class UndoManager {
   clear(): void {
     this.#undo.clear();
     this.#redo.clear();
-    this.#tracked.clear();
-    this.#movableLists.clear();
+    this.#containerRemap.clear();
+    this.#elementRemap.clear();
+    this.#provenance.clear();
+    this.#lastPoppedSelection = undefined;
+    this.#undoneStep = undefined;
+    this.#provenanceDirty = false;
   }
 
   clearUndo(): void {
     this.#undo.clear();
-    this.#pruneTracked();
+    this.#provenanceDirty = true;
+    this.#reconcileTables();
   }
 
   clearRedo(): void {
     this.#redo.clear();
-    this.#pruneTracked();
+    this.#provenanceDirty = true;
+    this.#reconcileTables();
   }
 
   pause(): void {
@@ -205,219 +570,802 @@ export class UndoManager {
 
   resume(): void {
     this.#paused = false;
+    this.#catchUp();
   }
 
   isPaused(): boolean {
     return this.#paused;
   }
 
-  destroy(): void {
-    this.#unsubscribe();
-    this.clear();
-  }
-
-  #step(isUndo: boolean): boolean {
-    if (this.#paused) return false;
-    const source = isUndo ? this.#undo : this.#redo;
-    const item = source.pop();
-    if (item === undefined) return false;
-    let inverted: UndoItem | undefined;
-    try {
-      inverted = this.#invert(item, isUndo);
-      if (inverted !== undefined) {
-        if (isUndo) this.#redo.push(inverted);
-        else this.#pushUndo(inverted);
+  /** Number of merged contiguous counter ranges across both stacks (internal). */
+  _trackedRangeCount(): number {
+    const spans = [...this.#undo.allSpans(), ...this.#redo.allSpans()].filter(
+      (s) => s.end > s.start,
+    );
+    if (spans.length === 0) return 0;
+    spans.sort((a, b) => a.start - b.start || a.end - b.end);
+    let count = 1;
+    let curEnd = spans[0]!.end;
+    for (let i = 1; i < spans.length; i += 1) {
+      const s = spans[i]!;
+      if (s.start <= curEnd) {
+        if (s.end > curEnd) curEnd = s.end;
+      } else {
+        count += 1;
+        curEnd = s.end;
       }
-    } catch (error) {
-      source.push(item);
-      throw error;
     }
-    this.#pruneTracked();
-    return inverted !== undefined;
+    return count;
   }
 
-  #record(event: LoroEventBatch): void {
-    if (this.#applying) return;
-    if (event.by === "checkout") {
-      if (!this.#paused) this.clear();
+  #stack(isUndo: boolean): UndoStack {
+    return isUndo ? this.#undo : this.#redo;
+  }
+
+  #onPeerChange(peer: PeerID, nextCounter: number): void {
+    this.#inSyncWith = undefined;
+    this.#nextCounter = nextCounter;
+    this.#peerChanges += 1;
+    if (this.#group !== undefined) {
+      this.#group = {
+        startCounter: nextCounter,
+        affectedCids: new Set(),
+        hasItem: false,
+      };
+    }
+    this.clear();
+    this.#peer = peer;
+  }
+
+  #observe(stateFrom: readonly CodecId[], stateTo: readonly CodecId[]): void {
+    if (this.#inSyncWith !== undefined && !sameFrontiers(this.#inSyncWith, stateFrom)) {
+      if (
+        !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, stateFrom) &&
+        this.#doc._isVersionAhead(stateFrom, this.#inSyncWith)
+      ) {
+        const stretch: MissedStretch = {
+          from: this.#inSyncWith.map((d) => ({ ...d })),
+          to: stateFrom.map((d) => ({ ...d })),
+        };
+        if (this.#undo.length > 0) this.#undo.missed.push(stretch);
+        if (this.#redo.length > 0) this.#redo.missed.push(stretch);
+      }
+    }
+    this.#inSyncWith = stateTo.map((d) => ({ ...d }));
+  }
+
+  #catchUp(): void {
+    if (this.#doc.getPendingTxnLength() > 0) return;
+    if (this.#undo.missed.length === 0 && this.#redo.missed.length === 0) {
+      const now = this.#doc._frontiersCodec();
+      if (
+        this.#inSyncWith !== undefined &&
+        !sameFrontiers(this.#inSyncWith, now) &&
+        !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, now) &&
+        this.#doc._isVersionAhead(now, this.#inSyncWith)
+      ) {
+        const caught = this.#doc._diffUndoRange(this.#inSyncWith, now, {
+          changesOnly: false,
+        });
+        this.#undo.composeRemoteEvent(caught.diff);
+        this.#redo.composeRemoteEvent(caught.diff);
+        this.#inSyncWith = now;
+      }
       return;
     }
-    const excluded =
-      event.origin !== undefined &&
-      [...this.#excludeOriginPrefixes].some((prefix) => event.origin!.startsWith(prefix));
-    if (event.by === "import" || this.#paused || excluded) {
-      const previous = this.#undo.peek();
-      if (previous !== undefined && !previous.remoteConflict) {
-        for (const { target } of event.events) {
-          if (previous.targets.has(target)) {
-            previous.remoteConflict = true;
-            break;
-          }
+    for (const stack of [this.#undo, this.#redo]) {
+      if (stack.missed.length === 0) continue;
+      for (const stretch of stack.missed) {
+        const caught = this.#doc._diffUndoRange(stretch.from, stretch.to, {
+          changesOnly: false,
+        });
+        stack.composeRemoteEvent(caught.diff);
+      }
+      stack.missed.length = 0;
+    }
+    const now = this.#doc._frontiersCodec();
+    if (
+      this.#inSyncWith !== undefined &&
+      !sameFrontiers(this.#inSyncWith, now) &&
+      !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, now) &&
+      this.#doc._isVersionAhead(now, this.#inSyncWith)
+    ) {
+      const caught = this.#doc._diffUndoRange(this.#inSyncWith, now, {
+        changesOnly: false,
+      });
+      this.#undo.composeRemoteEvent(caught.diff);
+      this.#redo.composeRemoteEvent(caught.diff);
+    }
+    this.#inSyncWith = now;
+  }
+
+  #isExcluded(origin: string): boolean {
+    if (origin.length === 0) return false;
+    for (const prefix of this.#excludeOriginPrefixes) {
+      if (origin.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  #isDisjointWithGroup(diff: UndoDiffBatch): boolean {
+    if (this.#group === undefined) return true;
+    for (const cid of diff.entries.keys()) {
+      if (this.#group.affectedCids.has(cid)) return false;
+    }
+    return true;
+  }
+
+  #onDocEvent(event: InternalUndoEvent): void {
+    if (event.by === "checkout") {
+      if (this.#paused) {
+        // Leave stacks intact; catchUp compares version on resume.
+        return;
+      }
+      this.#inSyncWith = undefined;
+      this.#group = undefined;
+      this.#nextCounter = event.nextCounter;
+      this.clear();
+      return;
+    }
+
+    if (event.by === "import") {
+      const disjoint = this.#isDisjointWithGroup(event.changesForUndo);
+      this.#observe(event.stateFrom, event.to);
+      this.#undo.composeRemoteEvent(event.changesForUndo, event.originalOnlyCids);
+      this.#redo.composeRemoteEvent(event.changesForUndo, event.originalOnlyCids);
+      if (!disjoint) {
+        this.#group = undefined;
+      }
+      this.#shrinkToFit();
+      return;
+    }
+
+    // Local commit.
+    const peerBig = BigInt(this.#peer);
+    const localHead = event.to.find((id) => id.peer === peerBig);
+    const stateAfter = localHead !== undefined ? [localHead] : event.to;
+    this.#observe(event.stateFrom, stateAfter);
+
+    if (this.#processingUndo) {
+      if (event.undoneBy === this.#replyToken) {
+        this.#pendingReplies.push(event);
+      } else {
+        if (this.#processingInverses !== undefined) {
+          this.#processingInverses.push(event.localInverse);
+        }
+        if (localHead !== undefined) {
+          this.#processingStepEndCounter = localHead.counter + 1;
         }
       }
       return;
     }
-    const spans = this.#doc.findIdSpansBetween(event.from, event.to).forward;
-    const span =
-      spans.find(({ peer }) => peer === this.#doc.peerIdStr) ??
-      (spans.length === 1 ? spans[0] : undefined);
-    if (span === undefined || span.length === 0) return;
-    this.#peer = span.peer;
-    const range = { start: span.counter, end: span.counter + span.length };
-    this.#track(span.peer, range);
-    const targets = new Set<string>();
-    for (const { target } of event.events) targets.add(target);
-    const now = Date.now();
-    const item: UndoItem = {
-      peer: span.peer,
-      range,
-      lamport: this.#doc._lamportOf(span.peer, range.start),
-      meta: this.#onPush?.(true, { ...range }, event) ?? EMPTY_META,
-      timestamp: now,
-      targets,
-      remoteConflict: false,
-    };
-    const previous = this.#undo.peek();
-    const merge =
-      previous !== undefined &&
-      previous.peer === item.peer &&
-      previous.range.end === item.range.start &&
-      !previous.remoteConflict &&
-      // The first item of a group always starts a new undo item.
-      !this.#groupFresh &&
-      (this.#groupDepth > 0 ||
-        // A backwards wall clock must not merge otherwise separate items.
-        (this.#mergeInterval > 0 &&
-          now >= previous.timestamp &&
-          now - previous.timestamp < this.#mergeInterval));
-    this.#groupFresh = false;
-    if (merge) {
-      previous.range = { start: previous.range.start, end: item.range.end };
-      previous.meta = item.meta;
-      previous.timestamp = now;
-      for (const target of item.targets) previous.targets.add(target);
-    } else {
-      this.#pushUndo(item);
-    }
-    this.#redo.clear();
-    this.#pruneTracked();
-  }
 
-  #invert(item: UndoItem, isUndo: boolean): UndoItem | undefined {
-    const before = this.#doc.frontiers();
-    this.#applying = true;
-    try {
-      this.#doc._undoIdSpan(
-        item.peer,
-        item.range,
-        (id) => this.#isTracked(id),
-        this.#movableLists,
-      );
-      this.#doc.commit({ origin: isUndo ? "undo" : "redo" });
-      const after = this.#doc.frontiers();
-      const spans = this.#doc.findIdSpansBetween(before, after).forward;
-      const span =
-        spans.find(({ peer }) => peer === this.#doc.peerIdStr) ??
-        (spans.length === 1 ? spans[0] : undefined);
-      const poppedMeta: UndoItemValue = {
-        value: item.meta.value,
-        cursors: this.#doc._transformUndoCursors(item.meta.cursors),
-      };
-      this.#onPop?.(isUndo, poppedMeta, { ...item.range });
-      if (span === undefined || span.length === 0) return undefined;
-      const range = { start: span.counter, end: span.counter + span.length };
-      this.#peer = span.peer;
-      this.#track(span.peer, range);
-      return {
-        peer: span.peer,
-        range,
-        lamport: this.#doc._lamportOf(span.peer, range.start),
-        meta: this.#onPush?.(!isUndo, { ...range }) ?? EMPTY_META,
-        timestamp: Date.now(),
-        targets: new Set(item.targets),
-        remoteConflict: false,
-      };
-    } finally {
-      this.#applying = false;
+    if (localHead === undefined) return;
+    const latestCounter = localHead.counter + 1;
+    if (this.#paused || this.#isExcluded(event.origin)) {
+      this.#recordExcluded(event, latestCounter);
+      return;
     }
-  }
-
-  #track(peer: PeerID, range: CounterSpan): void {
-    const key = BigInt(peer);
-    const lastLamport = this.#doc._lamportOf(peer, range.end - 1);
-    let tracked = this.#tracked.get(key);
-    if (tracked === undefined) {
-      tracked = { ranges: [], head: 0 };
-      this.#tracked.set(key, tracked);
+    if (event.undoneBy === this.#replyToken) {
+      this.#recordReply(event, latestCounter);
+      return;
     }
-    const { ranges } = tracked;
-    const last = ranges.length > tracked.head ? ranges.at(-1) : undefined;
-    if (last !== undefined && last.end === range.start) {
-      ranges[ranges.length - 1] = { start: last.start, end: range.end, lastLamport };
-    } else {
-      ranges.push({ start: range.start, end: range.end, lastLamport });
+
+    const spanStart = this.#nextCounter;
+    if (spanStart >= latestCounter) {
+      this.#nextCounter = latestCounter;
+      return;
     }
-  }
-
-  /** Number of tracked counter ranges (internal; used by tests). */
-  _trackedRangeCount(): number {
-    let count = 0;
-    for (const { ranges, head } of this.#tracked.values()) count += ranges.length - head;
-    return count;
-  }
-
-  /**
-   * Keeps only the tracked ranges that can still matter. Undoing a move checks
-   * only the moves after it, and the undone move is an op of a stacked item,
-   * so a range whose ops all precede every stacked op (by lamport, over all
-   * peers) is dropped. Each stacked item was written after every item below
-   * it, so the earliest stacked op is the first op of the bottom item of one
-   * of the stacks. The cost is O(tracked peers + dropped ranges), independent
-   * of the stack lengths.
-   */
-  #pruneTracked(): void {
-    const earliest = Math.min(
-      this.#undo.first()?.lamport ?? Infinity,
-      this.#redo.first()?.lamport ?? Infinity,
-    );
-    for (const [peer, tracked] of this.#tracked) {
-      const { ranges } = tracked;
-      while (tracked.head < ranges.length && ranges[tracked.head]!.lastLamport < earliest)
-        tracked.head += 1;
-      if (tracked.head === ranges.length) {
-        this.#tracked.delete(peer);
-      } else if (tracked.head >= 32 && tracked.head * 2 >= ranges.length) {
-        ranges.splice(0, tracked.head);
-        tracked.head = 0;
+    const span: CounterSpan = { start: spanStart, end: latestCounter };
+    const affectedCids = new Set<ContainerID>(event.changesForUndo.order);
+    const textStyleCids = new Set<ContainerID>();
+    for (const [cid, d] of event.changesForUndo.entries) {
+      if (
+        d.type === "text" &&
+        d.diff.some((it) => it.hasMark || it.attributes !== undefined)
+      ) {
+        textStyleCids.add(cid);
       }
     }
+    const now = Date.now();
+    const shouldMerge =
+      this.#group !== undefined
+        ? this.#group.hasItem
+        : this.#mergeInterval > 0 &&
+          this.#lastUndoTime > 0 &&
+          now >= this.#lastUndoTime &&
+          now - this.#lastUndoTime < this.#mergeInterval;
+
+    this.#redo.clear();
+    this.#lastPoppedSelection = undefined;
+    this.#undoneStep = undefined;
+
+    const prevLen = this.#undo.length;
+    const mergeGroup = shouldMerge ? this.#group : undefined;
+    const inverse =
+      event.localInverse !== undefined &&
+      event.localInverse.span.start === span.start &&
+      event.localInverse.span.end === span.end
+        ? event.localInverse
+        : undefined;
+
+    this.#undo.pushWithMergeCids(
+      span,
+      emptyMeta(),
+      affectedCids,
+      textStyleCids,
+      inverse,
+      shouldMerge,
+      mergeGroup,
+    );
+    if (this.#undo.length > prevLen) {
+      this.#lastUndoTime = now;
+    }
+    if (this.#group !== undefined) {
+      for (const cid of affectedCids) this.#group.affectedCids.add(cid);
+      this.#group.hasItem = true;
+    }
+    this.#nextCounter = latestCounter;
+
+    // Item is ALREADY on the stack when onPush runs (so canUndo() is true inside onPush).
+    if (this.#onPush !== undefined) {
+      const meta = normalizeMeta(
+        this.#onPush(true, { start: span.start, end: span.end }, event.publicEvent),
+      );
+      this.#undo.setMeta(meta, span);
+    }
+    this.#shrinkToFit();
+  }
+
+  #recordExcluded(event: InternalUndoEvent, latestCounter: number): void {
+    const marked = event.changesForUndo.clone();
+    marked.tracksLocalMarks = true;
+    this.#undo.composeRemoteEvent(marked, event.originalOnlyCids);
+    this.#redo.composeRemoteEvent(marked, event.originalOnlyCids);
+    this.#shrinkToFit();
+    this.#nextCounter = Math.max(this.#nextCounter, latestCounter);
+  }
+
+  #recordReply(event: InternalUndoEvent, latestCounter: number): void {
+    const step = this.#undoneStep;
+    const span: CounterSpan = { start: this.#nextCounter, end: latestCounter };
+    const canJoin =
+      step !== undefined &&
+      step.peerChanges === this.#peerChanges &&
+      span.start < span.end &&
+      this.#stack(step.kind === "undo").topItem?.span.start === step.start;
+    if (canJoin) {
+      const targetStack = this.#stack(step.kind === "undo");
+      const top = targetStack.topItem!;
+      const group: UndoGroup = {
+        startCounter: span.start,
+        affectedCids: new Set([...top.cids, ...event.changesForUndo.order]),
+        hasItem: true,
+      };
+      const cids = new Set<ContainerID>(event.changesForUndo.order);
+      const styleCids = new Set<ContainerID>();
+      const inv =
+        event.localInverse !== undefined &&
+        event.localInverse.span.start === span.start &&
+        event.localInverse.span.end === span.end
+          ? event.localInverse
+          : undefined;
+      if (targetStack.tryMergeTop(span, cids, styleCids, inv, group)) {
+        this.#nextCounter = latestCounter;
+        // Move positions on the opposite stack without letting reply values override them.
+        const moved = new UndoDiffBatch();
+        for (const [cid, d] of event.changesForUndo.entries) {
+          if (d.type === "text" || d.type === "list") {
+            moved.upsert(cid, d);
+          }
+        }
+        this.#stack(step.kind !== "undo").composeRemoteEvent(moved);
+        this.#shrinkToFit();
+        return;
+      }
+    }
+    this.#recordExcluded(event, latestCounter);
+  }
+
+  #skipDeadSteps(isUndo: boolean): void {
+    if (this.#doc.isDetached()) return;
+    if (this.#undo.missed.length > 0 || this.#redo.missed.length > 0) return;
+    const now = this.#doc._frontiersCodec();
+    if (this.#inSyncWith !== undefined && !sameFrontiers(this.#inSyncWith, now)) {
+      return;
+    }
+    const peerBig = BigInt(this.#peer);
+    const stack = this.#stack(isUndo);
+    const skipped = stack.dropDeadTopSteps((item, later) =>
+      this.#deadStepInverse(peerBig, item, later),
+    );
+    if (skipped > 0) {
+      this.#provenanceDirty = true;
+    }
+  }
+
+  #deadStepInverse(
+    peerBig: bigint,
+    item: StackItem,
+    later: UndoDiffBatch,
+  ): UndoDiffBatch | undefined {
+    const inv = item.inverse;
+    if (inv === undefined || !inv.valid) return undefined;
+    if (inv.estimatedBytes() > MAX_JUDGED_INVERSE_BYTES) return undefined;
+    const spans = this.#doc._splitSpanBasedOnDeps(peerBig, item.span);
+    if (spans.length !== 1) return undefined;
+    const { span, deps } = spans[0]!;
+    const sealed = inv.seal();
+    if (
+      sealed === undefined ||
+      sealed.span.start !== span.start ||
+      sealed.span.end !== span.end ||
+      !sameFrontiers(sealed.deps, deps)
+    ) {
+      return undefined;
+    }
+
+    const host: UndoHostDoc = this.#doc;
+    // Content the step puts back (inserts/counter) is always alive while container isn't Gone.
+    for (const [cid, d] of sealed.diff.entries) {
+      if (d.type === "text" && d.diff.some((it) => (it.insert?.length ?? 0) > 0)) {
+        if (host._containerPresence(cid) !== "gone") return undefined;
+      }
+      if (d.type === "list" && d.diff.some((it) => (it.insert?.length ?? 0) > 0)) {
+        if (host._containerPresence(cid) !== "gone") return undefined;
+      }
+      if (d.type === "counter" && !d.sum.isZero) {
+        if (host._containerPresence(cid) !== "gone") return undefined;
+      }
+    }
+
+    const stepOps = this.#doc._stepOps(peerBig, item.span);
+    if (stepOps === undefined) return undefined;
+
+    const diff = sealed.diff.clone();
+    const view = new ContainerView(this.#containerRemap, peerBig, item.span);
+    view.rebase(host, diff, later, "dry-run");
+    const movableInverses = sealed.movable.map((r) => MovableListInverse.fromRecorded(r));
+    const ownership = new Ownership(stepOps, this.#provenance, later);
+    if (
+      hasMissingMovableAnchor(host, movableInverses, view, this.#elementRemap, ownership)
+    ) {
+      return undefined;
+    }
+
+    const decided = decideUndoStep(
+      host,
+      diff,
+      view,
+      ownership,
+      deps,
+      sealed.mapDepsWriters,
+      sealed.treePlacements,
+      movableInverses,
+      this.#elementRemap,
+      new Map(),
+      "dry-run",
+      item.textStyleCids,
+    );
+    if (!decided.isCompletelyEmpty) return undefined;
+    return sealed.diff;
+  }
+
+  #perform(isUndo: boolean): boolean {
+    if (this.#paused) return false;
+    this.#doc.commit();
+    this.#catchUp();
+    this.#skipDeadSteps(isUndo);
+
+    const peerBig = BigInt(this.#peer);
+    const endCounter = this.#doc._getCounterEnd(peerBig);
+    const source = this.#stack(isUndo);
+    const poppedEntry = source.pop();
+    if (poppedEntry === undefined) return false;
+
+    const { item, remoteDiff, rowRemote } = poppedEntry;
+    const nextAffectedCids = new Set<ContainerID>(item.cids);
+    const nextTextStyleCids = new Set<ContainerID>(item.textStyleCids);
+
+    this.#processingUndo = true;
+    this.#processingInverses = [];
+    this.#processingStepEndCounter = undefined;
+    this.#pendingReplies = [];
+
+    let executed = false;
+    let appliedStepDiff: UndoDiffBatch | undefined;
+    let newCopies: [ContainerID, ContainerID][] = [];
+    let newCounter = endCounter;
+    let poppedMeta: UndoItemValue | undefined;
+    let nextPushSelection: Cursor[] | undefined;
+
+    try {
+      const prepared = this.#prepareStep(peerBig, item, remoteDiff);
+      if (prepared !== undefined) {
+        const { decided, view, beforeDiff } = prepared;
+        appliedStepDiff = beforeDiff;
+        if (beforeDiff !== undefined) {
+          for (const cid of beforeDiff.order) nextAffectedCids.add(cid);
+          for (const cid of nextAffectedCids) {
+            const resolved = resolveRemap(view.map, cid);
+            if (resolved !== cid) nextAffectedCids.add(resolved);
+          }
+        }
+
+        const result = this.#doc._applyUndoStep(
+          decided,
+          view.map,
+          this.#elementRemap,
+          this.#replyToken,
+        );
+        newCopies = result.newCopies;
+        this.#provenance.recordLog(result.restoreLog);
+        for (const [k, v] of view.map) {
+          this.#containerRemap.set(k, v);
+        }
+        for (const [k, v] of newCopies) {
+          this.#containerRemap.set(k, v);
+        }
+        this.#elementRemap.endStep(true);
+
+        if (appliedStepDiff !== undefined) {
+          source.transformBasedOnThisDelta(appliedStepDiff);
+        }
+      }
+      newCounter = this.#processingStepEndCounter ?? this.#doc._getCounterEnd(peerBig);
+      this.#nextCounter = newCounter;
+      this.#provenanceDirty = true;
+
+      if (newCopies.length > 0) {
+        source.copyRecordedChanges(newCopies, rowRemote);
+        this.#stack(!isUndo).copyRecordedChanges(newCopies);
+      }
+
+      // Flush any subscriber replies captured during step delivery.
+      const replies = this.#pendingReplies;
+      this.#pendingReplies = [];
+
+      // Transform cursors for onPop.
+      const transformedCursors = item.meta.cursors.map((cursor) => {
+        const cid = resolveLiveRemap(
+          this.#doc,
+          this.#containerRemap,
+          peerBig,
+          item.span,
+          cursor.containerId(),
+        );
+        return this.#doc._transformUndoCursor(cursor, cid, remoteDiff);
+      });
+      poppedMeta = {
+        value: item.meta.value,
+        cursors: transformedCursors,
+      };
+      if (this.#onPop !== undefined) {
+        const prevLoop = this.#lastPoppedSelection;
+        nextPushSelection = prevLoop;
+        this.#lastPoppedSelection = transformedCursors;
+      }
+
+      const opposite = this.#stack(!isUndo);
+      let pushedInfo:
+        | { span: CounterSpan; loopCursors: Cursor[] | undefined }
+        | undefined;
+      if (endCounter !== newCounter) {
+        const pushedSpan: CounterSpan = { start: endCounter, end: newCounter };
+        const loopCursors = isUndo && opposite.isEmpty ? undefined : nextPushSelection;
+        const meta: UndoItemValue = {
+          value: null,
+          cursors: loopCursors === undefined ? [] : [...loopCursors],
+        };
+        const recorded = this.#chainProcessingInverses(endCounter, newCounter);
+        opposite.pushWithMergeCids(
+          pushedSpan,
+          meta,
+          nextAffectedCids,
+          nextTextStyleCids,
+          recorded,
+          false,
+          undefined,
+        );
+        this.#undoneStep = {
+          kind: isUndo ? "redo" : "undo",
+          start: pushedSpan.start,
+          peerChanges: this.#peerChanges,
+        };
+        pushedInfo = { span: pushedSpan, loopCursors };
+        executed = true;
+      }
+
+      this.#processingUndo = false;
+      this.#processingInverses = undefined;
+      this.#processingStepEndCounter = undefined;
+
+      // Apply pending reply commits now that opposite stack item exists.
+      for (let i = 0; i < Math.min(replies.length, MAX_REPLY_COMMITS); i += 1) {
+        const r = replies[i]!;
+        this.#recordReply(r, r.nextCounter);
+      }
+
+      // Fire onPop then onPush (outside processingUndo guard, matching Rust).
+      if (this.#onPop !== undefined && poppedMeta !== undefined) {
+        this.#onPop(isUndo, poppedMeta, { start: item.span.start, end: item.span.end });
+      }
+      if (pushedInfo !== undefined && this.#onPush !== undefined) {
+        const currentSpan = opposite.spanFrom(pushedInfo.span.start) ?? pushedInfo.span;
+        const meta = normalizeMeta(
+          this.#onPush(
+            !isUndo,
+            { start: currentSpan.start, end: currentSpan.end },
+            undefined,
+          ),
+        );
+        if (pushedInfo.loopCursors !== undefined) {
+          opposite.setMeta(
+            { value: meta.value, cursors: [...pushedInfo.loopCursors] },
+            currentSpan,
+          );
+        } else {
+          opposite.setMeta(meta, currentSpan);
+        }
+      }
+      this.#shrinkToFit();
+      this.#reconcileTables();
+      return executed;
+    } catch (error) {
+      this.#processingUndo = false;
+      this.#processingInverses = undefined;
+      this.#processingStepEndCounter = undefined;
+      this.#pendingReplies = [];
+      this.#elementRemap.endStep(false);
+      // Unknown-container errors consume the step (context/unknown-containers.md).
+      const isUnknownErr =
+        error instanceof Error &&
+        (error.message.includes("Unknown") ||
+          error.message.includes("unknown container"));
+      if (!isUnknownErr) {
+        source.restorePopped(item, remoteDiff);
+      }
+      throw error;
+    }
+  }
+
+  #chainProcessingInverses(start: number, end: number): LocalInverse | undefined {
+    const list = this.#processingInverses;
+    if (list === undefined || list.length === 0) return undefined;
+    let acc = list[0];
+    if (acc === undefined) return undefined;
+    for (let i = 1; i < list.length; i += 1) {
+      acc = acc.chain(list[i]);
+      if (acc === undefined) return undefined;
+    }
+    return acc.span.start === start && acc.span.end === end ? acc : undefined;
+  }
+
+  #prepareStep(
+    peerBig: bigint,
+    item: StackItem,
+    remoteDiff: UndoDiffBatch,
+  ):
+    | {
+        decided: DecideResult;
+        view: ContainerView;
+        beforeDiff: UndoDiffBatch | undefined;
+      }
+    | undefined {
+    const stepOps = this.#doc._stepOps(peerBig, item.span);
+    if (stepOps === undefined) return undefined;
+    const spans = this.#doc._splitSpanBasedOnDeps(peerBig, item.span);
+    if (spans.length === 0) return undefined;
+
+    const ownership = new Ownership(stepOps, this.#provenance, remoteDiff);
+    const view = new ContainerView(this.#containerRemap, peerBig, item.span);
+
+    // Fast path: single-run recorded LocalInverse matching exact span & deps.
+    let sealed: SealedInverse | undefined;
+    if (spans.length === 1 && item.inverse !== undefined && item.inverse.valid) {
+      const candidate = item.inverse.seal();
+      const { span, deps } = spans[0]!;
+      if (
+        candidate !== undefined &&
+        candidate.span.start === span.start &&
+        candidate.span.end === span.end &&
+        sameFrontiers(candidate.deps, deps)
+      ) {
+        sealed = candidate;
+      }
+    }
+
+    if (sealed !== undefined) {
+      const diff = sealed.diff.clone();
+      const beforeDiff = diff.clone();
+      const followed = view.rebase(this.#doc, diff, remoteDiff, "full");
+      if (followed.length > 0) ContainerView.ontoCopies(followed, beforeDiff);
+      const movableInverses = sealed.movable.map((r) =>
+        MovableListInverse.fromRecorded(r),
+      );
+      if (
+        !hasMissingMovableAnchor(
+          this.#doc,
+          movableInverses,
+          view,
+          this.#elementRemap,
+          ownership,
+        )
+      ) {
+        const decided = decideUndoStep(
+          this.#doc,
+          diff,
+          view,
+          ownership,
+          sealed.deps,
+          sealed.mapDepsWriters,
+          sealed.treePlacements,
+          movableInverses,
+          this.#elementRemap,
+          new Map(),
+          "full",
+          item.textStyleCids,
+        );
+        return { decided, view, beforeDiff };
+      }
+    }
+
+    // Fallback: split-span checkout-diff inverse (oldest-first, matching Rust undo.rs).
+    let accumulated = new UndoDiffBatch();
+    accumulated.changesOnly = true;
+    const allDepsWriters = new Map<ContainerID, Map<string, IdLp | undefined>>();
+    const allTreePlacements = new Map<ContainerID, Map<TreeID, TreePlacement>>();
+    const allMovable = new Map<ContainerID, MovableListInverse>();
+    const markedTexts = new Map<ContainerID, MarkedText>();
+    const extraStyleCids = new Set<ContainerID>(item.textStyleCids);
+    for (const cid of item.cids) {
+      const c = this.#doc.getContainerById(cid);
+      if (c instanceof LoroText && c._hasAnyStyles()) {
+        extraStyleCids.add(cid);
+      }
+    }
+
+    for (let i = 0; i < spans.length; i += 1) {
+      const { span, deps } = spans[i]!;
+      const from: CodecId[] = [{ peer: peerBig, counter: span.end - 1 }];
+      const checkoutRes = this.#doc._diffUndoRange(from, deps, {
+        changesOnly: true,
+      });
+
+      // Track texts with styles in this span.
+      for (const [cid, d] of checkoutRes.diff.entries) {
+        if (d.type === "text") {
+          const c = this.#doc.getContainerById(cid);
+          if (c instanceof LoroText && c._hasAnyStyles()) {
+            extraStyleCids.add(cid);
+          }
+        }
+      }
+      for (const [cid, map] of checkoutRes.mapDepsWriters) {
+        let target = allDepsWriters.get(cid);
+        if (target === undefined) {
+          target = new Map();
+          allDepsWriters.set(cid, target);
+        }
+        for (const [k, v] of map) target.set(k, v);
+      }
+      for (const [cid, map] of checkoutRes.treePlacementsAtDeps) {
+        let target = allTreePlacements.get(cid);
+        if (target === undefined) {
+          target = new Map();
+          allTreePlacements.set(cid, target);
+        }
+        for (const [tid, p] of map) target.set(tid, p);
+      }
+      for (const [cid, snap] of checkoutRes.movableSnapshots) {
+        // Keep earliest before and latest after per list container.
+        const existing = allMovable.get(cid);
+        if (existing === undefined) {
+          allMovable.set(
+            cid,
+            MovableListInverse.fromSnapshots(
+              cid,
+              snap.before.elements,
+              snap.after.elements,
+              snap.before.alive,
+              snap.after.alive,
+            ),
+          );
+        } else {
+          // Keep earliest `before` (from span 0) and latest `after` (from current span i).
+          allMovable.set(
+            cid,
+            new MovableListInverse(
+              cid,
+              existing.before,
+              snap.after.elements.map((it) => ({
+                id: it.id,
+                position: it.position,
+                valueWriter: it.valueWriter,
+                value: it.value,
+              })),
+              undefined,
+              existing.beforeAlive,
+              snap.after.alive,
+            ),
+          );
+        }
+      }
+
+      if (i > 0 && !accumulated.isEmpty) {
+        const prevEnd: CodecId[] = [
+          { peer: peerBig, counter: spans[i - 1]!.span.end - 1 },
+        ];
+        const bridge = this.#doc._diffUndoRange(prevEnd, deps, {
+          changesOnly: false,
+        });
+        accumulated.transformInverse((cid) => bridge.diff.entries.get(cid));
+      }
+      checkoutRes.diff.composeInverse(accumulated);
+      accumulated = checkoutRes.diff;
+    }
+
+    const beforeDiff = accumulated.clone();
+    const followed = view.rebase(this.#doc, accumulated, remoteDiff, "full");
+    if (followed.length > 0) ContainerView.ontoCopies(followed, beforeDiff);
+
+    const earliestDeps = spans[0]!.deps;
+    const decided = decideUndoStep(
+      this.#doc,
+      accumulated,
+      view,
+      ownership,
+      earliestDeps,
+      allDepsWriters,
+      allTreePlacements,
+      [...allMovable.values()],
+      this.#elementRemap,
+      markedTexts,
+      "full",
+      extraStyleCids,
+    );
+    return { decided, view, beforeDiff };
+  }
+
+  #shrinkToFit(): void {
+    if (this.#undo.trimToMaxSteps(this.#maxUndoSteps)) {
+      this.#provenanceDirty = true;
+    }
+    if (this.#maxUndoBytes !== Infinity) {
+      while (this.#undo.length > 0 && this.usedBytes() > this.#maxUndoBytes) {
+        this.#undo.dropOldest();
+        this.#provenanceDirty = true;
+      }
+      while (this.#redo.length > 0 && this.usedBytes() > this.#maxUndoBytes) {
+        this.#redo.dropOldest();
+        this.#provenanceDirty = true;
+      }
+    }
+    this.#reconcileTables();
+  }
+
+  #reconcileTables(): void {
+    if (!this.#provenanceDirty) return;
+    this.#provenanceDirty = false;
     if (this.#undo.length === 0 && this.#redo.length === 0) {
-      this.#movableLists.clear();
+      this.#containerRemap.clear();
+      this.#elementRemap.clear();
+      this.#provenance.clear();
+      return;
     }
-  }
-
-  #isTracked(id: { readonly peer: bigint; readonly counter: number }): boolean {
-    const tracked = this.#tracked.get(id.peer);
-    if (tracked === undefined) return false;
-    const { ranges, head } = tracked;
-    let low = head;
-    let high = ranges.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (ranges[middle]!.start <= id.counter) low = middle + 1;
-      else high = middle;
+    let earliestCounter = Infinity;
+    for (const span of [...this.#undo.allSpans(), ...this.#redo.allSpans()]) {
+      if (span.start < earliestCounter) earliestCounter = span.start;
     }
-    const range = low > head ? ranges[low - 1] : undefined;
-    return range !== undefined && id.counter < range.end;
-  }
-
-  #pushUndo(item: UndoItem): void {
-    this.#undo.push(item);
-    this.#trimUndo();
-  }
-
-  #trimUndo(): void {
-    this.#undo.trimFront(this.#maxUndoSteps);
-    this.#pruneTracked();
+    if (earliestCounter !== Infinity) {
+      const earliestLamport = this.#doc._lamportOf(this.#peer, earliestCounter);
+      if (Number.isFinite(earliestLamport) && earliestLamport > 0) {
+        this.#provenance.prune(earliestLamport);
+        // Only expire element/container remaps created strictly before the earliest stacked item.
+        this.#elementRemap.expireThrough(earliestLamport - 1);
+      }
+    }
   }
 }
+
+export type { LoroContainer };

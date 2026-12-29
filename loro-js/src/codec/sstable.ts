@@ -6,6 +6,7 @@ import { LORO_XXHASH_SEED, xxhash32 } from "./xxhash32";
 const SSTABLE_MAGIC = Uint8Array.of(0x4c, 0x4f, 0x52, 0x4f);
 const SSTABLE_SCHEMA = 0;
 const MAX_BLOCK_COUNT = 10_000_000;
+const MAX_NORMAL_BLOCK_DECODED_LEN = 0xffff + 2 * (0xffff + 1);
 
 export interface SstableEntry {
   readonly key: Uint8Array;
@@ -258,7 +259,21 @@ export class SstableReader {
       );
     }
     const decoded =
-      metadata.compression === 0 ? payload : decodeLz4Frame(payload, this.#options);
+      metadata.compression === 0
+        ? payload
+        : decodeLz4Frame(
+            payload,
+            metadata.large
+              ? this.#options
+              : { ...this.#options, maxDecodedLength: MAX_NORMAL_BLOCK_DECODED_LEN },
+          );
+    if (!metadata.large) {
+      decodeAssert(
+        decoded.length <= MAX_NORMAL_BLOCK_DECODED_LEN,
+        "SSTable normal block exceeds decoded limit",
+        metadata.offset,
+      );
+    }
     return metadata.large
       ? [{ key: metadata.firstKey, value: decoded }]
       : decodeNormalBlock(decoded, metadata);

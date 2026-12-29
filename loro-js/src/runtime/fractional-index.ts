@@ -2,18 +2,32 @@ import { compareBytes } from "../codec/bytes";
 
 const TERMINATOR = 128;
 
+export function createPeerJitterRng(peer: bigint): () => number {
+  let state = BigInt.asUintN(64, peer);
+  return () => {
+    state = BigInt.asUintN(64, state + 0x9e3779b97f4a7c15n);
+    let z = state;
+    z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
+    z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+    z = z ^ (z >> 31n);
+    return Number(z & 0xffn);
+  };
+}
+
 export function fractionalIndexBetween(
   lower: Uint8Array | undefined,
   upper: Uint8Array | undefined,
+  jitter = 0,
+  rng?: () => number,
 ): Uint8Array {
   if (lower === undefined && upper === undefined) {
-    return Uint8Array.of(TERMINATOR);
+    return terminated([], jitter, rng);
   }
   if (lower === undefined) {
-    return terminated(newBefore(upper!));
+    return terminated(newBefore(upper!), jitter, rng);
   }
   if (upper === undefined) {
-    return terminated(newAfter(lower));
+    return terminated(newAfter(lower), jitter, rng);
   }
   if (compareBytes(lower, upper) >= 0) {
     throw new RangeError("fractional index bounds are not ordered");
@@ -22,7 +36,7 @@ export function fractionalIndexBetween(
   if (between === undefined) {
     throw new RangeError("cannot create a fractional index between the bounds");
   }
-  return terminated(between);
+  return terminated(between, jitter, rng);
 }
 
 /**
@@ -33,6 +47,8 @@ export function fractionalIndexesBetween(
   lower: Uint8Array | undefined,
   upper: Uint8Array | undefined,
   n: number,
+  jitter = 0,
+  rng?: () => number,
 ): Uint8Array[] {
   const output: Uint8Array[] = [];
   const generate = (
@@ -41,7 +57,7 @@ export function fractionalIndexesBetween(
     count: number,
   ): void => {
     if (count === 0) return;
-    const middle = fractionalIndexBetween(low, high);
+    const middle = fractionalIndexBetween(low, high, jitter, rng);
     if (count === 1) {
       output.push(middle);
       return;
@@ -55,8 +71,17 @@ export function fractionalIndexesBetween(
   return output;
 }
 
-function terminated(bytes: number[]): Uint8Array {
-  return Uint8Array.from([...bytes, TERMINATOR]);
+function terminated(bytes: number[], jitter = 0, rng?: () => number): Uint8Array {
+  if (jitter <= 0 || rng === undefined) {
+    return Uint8Array.from([...bytes, TERMINATOR]);
+  }
+  const out = new Uint8Array(bytes.length + 1 + jitter);
+  out.set(bytes, 0);
+  out[bytes.length] = TERMINATOR;
+  for (let i = 0; i < jitter; i += 1) {
+    out[bytes.length + 1 + i] = rng() & 0xff;
+  }
+  return out;
 }
 
 function newBefore(bytes: Uint8Array): number[] {

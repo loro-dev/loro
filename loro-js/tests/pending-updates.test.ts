@@ -65,7 +65,8 @@ describe("exportPendingUpdates", () => {
     expect(doc.exportPendingUpdates()).toBeUndefined();
     expect(doc.getPendingTxnLength()).toBe(5);
     expect(doc.getUncommittedOpsAsJson()).toEqual(uncommitted);
-    expect(doc.oplogVersion().toJSON()).toEqual(new Map());
+    // Like Rust, oplogVersion() includes uncommitted local edits while changeCount() counts commits.
+    expect(doc.oplogVersion().toJSON()).toEqual(new Map([["9", 5]]));
     expect(doc.changeCount()).toBe(0);
   });
 
@@ -133,7 +134,7 @@ describe("exportPendingUpdates", () => {
     const sidecar = doc.exportPendingUpdates()!;
     expect(doc.getPendingTxnLength()).toBe(1);
     expect(doc.getUncommittedOpsAsJson()).toEqual(uncommitted);
-    expect(doc.oplogVersion().toJSON()).toEqual(new Map());
+    expect(doc.oplogVersion().toJSON()).toEqual(new Map([["9", 1]]));
     expect(commits).toBe(0);
     const restored = new LoroDoc();
     expect(restored.import(sidecar).pending?.size).toBe(1);
@@ -298,7 +299,7 @@ describe("exportPendingUpdates", () => {
     const state = doc.toJSON();
     const version = doc.oplogVersion().toJSON();
     expect(() => doc.import(sidecar)).toThrow(
-      "cannot import updates that depend on an outdated version",
+      "Import failed: Required history was trimmed by the incoming shallow snapshot or by this document's shallow root.",
     );
     expect(doc.toJSON()).toEqual(state);
     expect(doc.oplogVersion().toJSON()).toEqual(version);
@@ -342,7 +343,7 @@ describe("exportPendingUpdates", () => {
       for (const block of blocks) expect(block.keys.length).toBeLessThanOrEqual(8);
       expect(doc.exportPendingUpdates()).toEqual(sidecar);
       expect(doc.getUncommittedOpsAsJson()).toEqual(local);
-      expect(doc.oplogVersion().toJSON()).toEqual(new Map());
+      expect(doc.oplogVersion().toJSON()).toEqual(new Map([[doc.peerIdStr, 1]]));
       for (const [, runtime] of runtimes) {
         const restored = new runtime.LoroDoc();
         restored.import(snapshot);
@@ -401,12 +402,28 @@ describe("exportPendingUpdates", () => {
           .content,
       );
       expect(doc.exportPendingUpdates()).toEqual(sidecar);
-      // Pure TypeScript does not support applying Unknown containers yet.
       const restoredTs = new LoroDoc();
       restoredTs.detach();
       expect(restoredTs.import(sidecar).pending?.size).toBe(1);
-      expect(() => restoredTs.import(missing)).toThrow("unsupported container type 42");
-      expect(restoredTs.exportPendingUpdates()).toEqual(sidecar);
+      restoredTs.import(missing);
+      expect(restoredTs.oplogVersion().toJSON().get("1")).toBe(2);
+      expect(restoredTs.isDetached()).toBe(true);
+      expect(restoredTs.exportPendingUpdates()).toBeUndefined();
+      const outputTs = decodeFastUpdates(restoredTs.export({ mode: "update" }))
+        .flatMap((bytes) => {
+          const decoded = decodeChangeBlock(bytes);
+          return decoded.changes.flatMap((change) =>
+            change.operations.map((operation) => ({ operation, keys: decoded.keys })),
+          );
+        })
+        .find(
+          ({ operation }) => operation.container.containerType !== ContainerType.Map,
+        )!;
+      expect(outputTs.operation.content.type).toBe("future");
+      if (outputTs.operation.content.type !== "future")
+        throw new Error("future operation missing");
+      expect(outputTs.operation.content.property).toBe(2);
+      expect(outputTs.operation.content.value.type).toBe("mark-start");
       const restored = new rust!.LoroDoc();
       restored.detach();
       expect(restored.import(sidecar).pending?.size).toBe(1);

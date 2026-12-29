@@ -1,11 +1,11 @@
 import { ByteReader, ByteWriter } from "./bytes";
+import { containerTypeFromRawByte, validateContainerType } from "./container-id";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
 import { I32_MAX, I32_MIN, assertEncodeInt } from "./internal";
 import { readSleb128, readUleb128, writeSleb128, writeUleb128 } from "./leb128";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 const textEncoder = new TextEncoder();
-const MAX_VALUE_DEPTH = 1024;
 const MAX_COLLECTION_LENGTH = 10_000_000;
 
 export type ChangeLoroValue =
@@ -319,110 +319,184 @@ const SMALL_I64_VALUES: readonly ChangeLoroValue[] = Array.from(
   (_, value) => Object.freeze({ type: "i64", value: BigInt(value) }) as ChangeLoroValue,
 );
 
-export function readChangeLoroValue(reader: ByteReader, depth = 0): ChangeLoroValue {
-  decodeAssert(depth <= MAX_VALUE_DEPTH, "change LoroValue is too deep", reader.position);
-  const kind = reader.readU8();
-  switch (kind) {
-    case 0:
-      return { type: "null" };
-    case 1:
-      return { type: "bool", value: true };
-    case 2:
-      return { type: "bool", value: false };
-    case 3: {
-      const value = readSleb128(reader);
-      return value >= 0n && value < 256n
-        ? SMALL_I64_VALUES[Number(value)]!
-        : { type: "i64", value };
-    }
-    case 4:
-      return { type: "double", value: readF64BE(reader) };
-    case 5:
-      return { type: "string", value: readUtf8(reader) };
-    case 6:
-      return { type: "binary", value: readLengthPrefixedBytes(reader) };
-    case 7: {
-      const length = readCollectionLength(reader);
-      decodeAssert(
-        length <= reader.remaining,
-        "change LoroValue list length exceeds input",
-      );
-      const value: ChangeLoroValue[] = [];
-      for (let index = 0; index < length; index += 1) {
-        value.push(readChangeLoroValue(reader, depth + 1));
+export function readChangeLoroValue(reader: ByteReader): ChangeLoroValue {
+  type Frame =
+    | {
+        readonly kind: "list";
+        readonly remaining: number;
+        readonly items: ChangeLoroValue[];
       }
-      return { type: "list", value };
-    }
-    case 8: {
-      const length = readCollectionLength(reader);
-      decodeAssert(
-        length <= Math.floor(reader.remaining / 2),
-        "change LoroValue map length exceeds input",
-      );
-      const value: [bigint, ChangeLoroValue][] = [];
-      for (let index = 0; index < length; index += 1) {
-        value.push([readUleb128(reader), readChangeLoroValue(reader, depth + 1)]);
+    | {
+        readonly kind: "map";
+        remaining: number;
+        readonly entries: [bigint, ChangeLoroValue][];
+        pendingKey: bigint | undefined;
+      };
+  const stack: Frame[] = [];
+  let remainingSlots = reader.remaining;
+  for (;;) {
+    const kind = reader.readU8();
+    let value: ChangeLoroValue | undefined;
+    switch (kind) {
+      case 0:
+        value = { type: "null" };
+        break;
+      case 1:
+        value = { type: "bool", value: true };
+        break;
+      case 2:
+        value = { type: "bool", value: false };
+        break;
+      case 3: {
+        const num = readSleb128(reader);
+        value =
+          num >= 0n && num < 256n
+            ? SMALL_I64_VALUES[Number(num)]!
+            : { type: "i64", value: num };
+        break;
       }
-      return { type: "map", value };
+      case 4:
+        value = { type: "double", value: readF64BE(reader) };
+        break;
+      case 5:
+        value = { type: "string", value: readUtf8(reader) };
+        break;
+      case 6:
+        value = { type: "binary", value: readLengthPrefixedBytes(reader) };
+        break;
+      case 7: {
+        const length = readCollectionLength(reader);
+        decodeAssert(
+          length <= reader.remaining && length <= remainingSlots,
+          "change LoroValue list length exceeds input",
+        );
+        remainingSlots -= length;
+        if (length === 0) {
+          value = { type: "list", value: [] };
+        } else {
+          stack.push({
+            kind: "list",
+            remaining: length,
+            items: [],
+          });
+        }
+        break;
+      }
+      case 8: {
+        const length = readCollectionLength(reader);
+        decodeAssert(
+          length <= Math.floor(reader.remaining / 2) && length * 2 <= remainingSlots,
+          "change LoroValue map length exceeds input",
+        );
+        remainingSlots -= length * 2;
+        if (length === 0) {
+          value = { type: "map", value: [] };
+        } else {
+          const firstKey = readUleb128(reader);
+          stack.push({
+            kind: "map",
+            remaining: length,
+            entries: [],
+            pendingKey: firstKey,
+          });
+        }
+        break;
+      }
+      case 9: {
+        const rawType = reader.readU8();
+        validateContainerType(containerTypeFromRawByte(rawType));
+        value = { type: "container-type", value: rawType };
+        break;
+      }
+      default:
+        throw new LoroDecodeError("invalid change LoroValue kind", reader.position - 1);
     }
-    case 9:
-      return { type: "container-type", value: reader.readU8() };
-    default:
-      throw new LoroDecodeError("invalid change LoroValue kind", reader.position - 1);
+    while (value !== undefined) {
+      const top = stack.at(-1);
+      if (top === undefined) return value;
+      if (top.kind === "list") {
+        top.items.push(value);
+        if (top.items.length < top.remaining) {
+          value = undefined;
+          break;
+        }
+        stack.pop();
+        value = { type: "list", value: top.items };
+      } else {
+        top.entries.push([top.pendingKey!, value]);
+        top.remaining -= 1;
+        if (top.remaining > 0) {
+          top.pendingKey = readUleb128(reader);
+          value = undefined;
+          break;
+        }
+        stack.pop();
+        value = { type: "map", value: top.entries };
+      }
+    }
   }
 }
 
-export function writeChangeLoroValue(
-  writer: ByteWriter,
-  value: ChangeLoroValue,
-  depth = 0,
-): void {
-  if (depth > MAX_VALUE_DEPTH) {
-    throw new LoroEncodeError("change LoroValue is too deep");
-  }
-  switch (value.type) {
-    case "null":
-      writer.writeU8(0);
-      return;
-    case "bool":
-      writer.writeU8(value.value ? 1 : 2);
-      return;
-    case "i64":
-      writer.writeU8(3);
-      writeSleb128(writer, value.value);
-      return;
-    case "double":
-      writer.writeU8(4);
-      writeF64BE(writer, value.value);
-      return;
-    case "string":
-      writer.writeU8(5);
-      writeUtf8(writer, value.value);
-      return;
-    case "binary":
-      writer.writeU8(6);
-      writeLengthPrefixedBytes(writer, value.value);
-      return;
-    case "list":
-      writer.writeU8(7);
-      assertCollectionLength(value.value.length);
-      writeUleb128(writer, value.value.length);
-      for (const item of value.value) {
-        writeChangeLoroValue(writer, item, depth + 1);
+export function writeChangeLoroValue(writer: ByteWriter, root: ChangeLoroValue): void {
+  type Task =
+    | { readonly kind: "value"; readonly value: ChangeLoroValue }
+    | { readonly kind: "key"; readonly keyIndex: bigint };
+  const stack: Task[] = [{ kind: "value", value: root }];
+  while (stack.length > 0) {
+    const task = stack.pop()!;
+    if (task.kind === "key") {
+      writeUleb128(writer, task.keyIndex);
+      continue;
+    }
+    const { value } = task;
+    switch (value.type) {
+      case "null":
+        writer.writeU8(0);
+        break;
+      case "bool":
+        writer.writeU8(value.value ? 1 : 2);
+        break;
+      case "i64":
+        writer.writeU8(3);
+        writeSleb128(writer, value.value);
+        break;
+      case "double":
+        writer.writeU8(4);
+        writeF64BE(writer, value.value);
+        break;
+      case "string":
+        writer.writeU8(5);
+        writeUtf8(writer, value.value);
+        break;
+      case "binary":
+        writer.writeU8(6);
+        writeLengthPrefixedBytes(writer, value.value);
+        break;
+      case "list": {
+        writer.writeU8(7);
+        assertCollectionLength(value.value.length);
+        writeUleb128(writer, value.value.length);
+        for (let index = value.value.length - 1; index >= 0; index -= 1) {
+          stack.push({ kind: "value", value: value.value[index]! });
+        }
+        break;
       }
-      return;
-    case "map":
-      writer.writeU8(8);
-      assertCollectionLength(value.value.length);
-      writeUleb128(writer, value.value.length);
-      for (const [keyIndex, item] of value.value) {
-        writeUleb128(writer, keyIndex);
-        writeChangeLoroValue(writer, item, depth + 1);
+      case "map": {
+        writer.writeU8(8);
+        assertCollectionLength(value.value.length);
+        writeUleb128(writer, value.value.length);
+        for (let index = value.value.length - 1; index >= 0; index -= 1) {
+          const [keyIndex, item] = value.value[index]!;
+          stack.push({ kind: "value", value: item });
+          stack.push({ kind: "key", keyIndex });
+        }
+        break;
       }
-      return;
-    case "container-type":
-      writer.writeU8(9);
-      writer.writeU8(value.value);
+      case "container-type":
+        writer.writeU8(9);
+        writer.writeU8(value.value);
+        break;
+    }
   }
 }
 

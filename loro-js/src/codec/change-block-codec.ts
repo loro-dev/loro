@@ -202,6 +202,10 @@ export function decodeChangeBlock(bytes: Uint8Array): DecodedChangeBlock {
       operationId,
       context,
     );
+    decodeAssert(
+      contentAtomLength(content) === row.length,
+      "operation length does not match content length",
+    );
     mutableOperations[changeIndex]!.push({
       container,
       counter,
@@ -640,6 +644,7 @@ function takeDeletion(context: DecodeOperationContext): {
 } {
   const deletion = context.deleteStartIds[context.deleteIndex];
   decodeAssert(deletion !== undefined, "delete start ID underflow");
+  decodeAssert(deletion.length !== 0n, "deletion length must be non-zero");
   context.deleteIndex += 1;
   const peerIndex = bigintToIndex(
     deletion.peerIndex,
@@ -772,6 +777,33 @@ function containerTypesEqual(
   return typeof left === "string" || typeof right === "string"
     ? left === right
     : left.value === right.value;
+}
+
+function contentAtomLength(content: DecodedOperationContent): number {
+  switch (content.type) {
+    case "text-insert": {
+      let count = 0;
+      const text = content.value;
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+          const next = text.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+        }
+        count += 1;
+      }
+      return count;
+    }
+    case "list-insert":
+    case "movable-list-insert":
+      return content.values.length;
+    case "text-delete":
+    case "list-delete":
+    case "movable-list-delete":
+      return content.length < 0n ? Number(-content.length) : Number(content.length);
+    default:
+      return 1;
+  }
 }
 
 function cloneContainerId(container: ContainerId): ContainerId {

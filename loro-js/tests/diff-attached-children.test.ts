@@ -772,12 +772,11 @@ describe("diff and revertTo for containers attached by the range", () => {
       undo.undo();
       steps.push(list.toJSON());
     }
-    // Rust drops the peer 1 item when the peer changes; loro.js keeps it, and
-    // peer 2's undone move must still count as tracked when undoing it.
+    // Like Rust, setPeerId(2) clears the undo stack (including peer 1's item),
+    // and peer 2's moves undo cleanly.
     expect(steps).toEqual([
       ["A", "B", "C"],
       ["B", "C", "A"],
-      ["A", "B", "C"],
     ]);
   });
 

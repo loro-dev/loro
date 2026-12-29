@@ -198,7 +198,7 @@ describe("rich-text style anchors match Rust positions", () => {
     expect(text.convertPos(3, "unicode", "utf8")).toBe(6);
     expect(text.convertPos(6, "utf8", "unicode")).toBe(3);
     expect(text.convertPos(3, "utf16", "unicode")).toBe(2);
-    expect(text.convertPos(2, "utf16", "unicode")).toBeUndefined();
+    expect(text.convertPos(2, "utf16", "unicode")).toBe(1);
     expect(text.slice(1, 4)).toBe("😀b");
     expect(text.charAt(3)).toBe("b");
     expect(text.getCursor(3)?.pos()).toEqual({ peer: "1", counter: 2 });

@@ -761,7 +761,7 @@ const OP_BUILDERS: Record<ContainerType, OpBuilder> = {
     const childCount = (parent: TreeID | undefined): number =>
       parent === undefined
         ? tree.roots().length
-        : tree.getNodeByID(parent)!.children().length;
+        : (tree.getNodeByID(parent)!.children() ?? []).length;
     if (nodes.length > 0 && choice === 0) {
       return { target, method: "delete", args: [nodes[a % nodes.length]!.id] };
     }

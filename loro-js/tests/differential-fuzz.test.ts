@@ -48,22 +48,30 @@ const CI_RUNS: readonly {
   {
     name: "Map/List/Text/Counter: replay, checkout, snapshot, and event oracles",
     features: MAP_LIST_TEXT_COUNTER,
-    checks: { events: true, checkout: true, snapshot: true, shallow: false },
+    checks: { events: true, checkout: true, snapshot: true, shallow: true },
     seeds: seedRange(0, 120),
   },
   {
     name: "MovableList and nested child containers: replay, checkout, snapshot, and event oracles",
     features: { ...MAP_LIST_TEXT_COUNTER, movableList: true, nested: true },
-    checks: { events: true, checkout: true, snapshot: true, shallow: false },
+    checks: { events: true, checkout: true, snapshot: true, shallow: true },
     seeds: seedRange(0, 120),
   },
   {
     name: "nested child containers and snapshot imports: replay, checkout, snapshot, and event oracles",
     features: { ...MAP_LIST_TEXT_COUNTER, nested: true, snapshotSync: true },
-    checks: { events: true, checkout: true, snapshot: true, shallow: false },
+    checks: { events: true, checkout: true, snapshot: true, shallow: true },
     seeds: seedRange(0, 120),
   },
+  {
+    name: "all containers including Tree and rich-text styles: replay, checkout, snapshot, and event oracles",
+    features: ALL_FEATURES,
+    checks: ALL_CHECKS,
+    seeds: seedRange(0, 60),
+  },
 ];
+
+const ciRust = env.FUZZ_SEEDS === undefined ? loadRustReference() : undefined;
 
 describe.skipIf(env.FUZZ_SEEDS !== undefined)("differential fuzz (fixed seeds)", () => {
   test.each(CI_RUNS)(
@@ -73,6 +81,28 @@ describe.skipIf(env.FUZZ_SEEDS !== undefined)("differential fuzz (fixed seeds)",
       for (const seed of run.seeds) {
         const scenario = generateScenario(seed, { features: run.features });
         const failure = runScenario(scenario, { checks: run.checks });
+        if (failure !== undefined) {
+          failures.push(
+            `seed ${seed}: ${failure.message}\n${failure.trace.slice(-40).join("\n")}`,
+          );
+        }
+      }
+      expect(failures).toEqual([]);
+    },
+    120_000,
+  );
+
+  test.skipIf(ciRust === undefined)(
+    "all containers in lockstep with Rust WASM reference",
+    () => {
+      const failures: string[] = [];
+      for (const seed of seedRange(0, 20)) {
+        const scenario = generateScenario(seed, { features: ALL_FEATURES });
+        const failure = runScenario(scenario, {
+          rust: ciRust,
+          checks: ALL_CHECKS,
+          lockstep: true,
+        });
         if (failure !== undefined) {
           failures.push(
             `seed ${seed}: ${failure.message}\n${failure.trace.slice(-40).join("\n")}`,

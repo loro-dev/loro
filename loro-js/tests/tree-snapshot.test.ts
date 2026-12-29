@@ -65,7 +65,7 @@ function lastMoveIds(doc: LoroDoc): Map<string, { peer: string; counter: number 
     doc
       .getTree("tree")
       .getNodes({ withDeleted: true })
-      .map((node) => [node.id, node.getLastMoveId()] as const),
+      .map((node) => [node.id, node.getLastMoveId()!] as const),
   );
 }
 

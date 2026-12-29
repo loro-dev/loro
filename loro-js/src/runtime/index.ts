@@ -1,7 +1,13 @@
 export * from "./containers";
 export * from "./document";
 export * from "./ephemeral";
-export { idStrToId, isContainerId, newContainerID, newRootContainerID } from "./ids";
+export {
+  idStrToId,
+  isContainerId,
+  isValidContainerId,
+  newContainerID,
+  newRootContainerID,
+} from "./ids";
 export * from "./json-updates";
 export * from "./types";
 export * from "./undo";

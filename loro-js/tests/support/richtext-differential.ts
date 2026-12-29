@@ -154,7 +154,7 @@ const DEFAULT_OPTIONS: Required<ScenarioOptions> = {
   crossRuntimeSync: true,
   snapshots: true,
   snapshotCheckout: true,
-  shallowCheckout: false,
+  shallowCheckout: true,
   checkout: true,
   movableList: true,
   revert: true,

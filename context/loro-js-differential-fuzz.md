@@ -1,6 +1,6 @@
 # loro.js Differential Fuzzing
 
-Verified against code 2026-09-30.
+Verified against code 2026-12-29.
 
 `loro-js/tests/fuzz/differential.ts` drives several `loro.js` peers through
 random edits, update exchanges, and checkouts, and checks them against
@@ -77,11 +77,11 @@ signature (oracle plus first differing root or normalized error) and stores the
 minimized action list and a trace written as `loro.js` API calls.
 
 CI runs 120 fixed seeds of Map/List/Text/Counter, 120 with MovableList and
-nested child containers, and 120 more with nested child containers and snapshot
-imports, with the replay, checkout,
-full-snapshot, and event oracles. A seed that fails on `main` for a known
-reason goes into `pending` with that reason until its fix lands; both lists are
-empty on 2026-09-29 (`main` at #1131).
+nested child containers, 120 more with nested child containers and snapshot
+imports, 60 with `ALL_FEATURES` (including Tree and rich-text styles), and (when
+`loadRustReference()` finds the WASM build) 20 `ALL_FEATURES` seeds in lockstep
+with Rust. On 2026-12-29, `FUZZ_SEEDS=0-99 FUZZ_FEATURES=all FUZZ_WASM=1`
+passed 100/100 seeds with 0 failures.
 
 ## Divergences found (2026-09-28/29)
 
@@ -106,29 +106,13 @@ lockstep with Rust, 144 of seeds 0–299 failed on `main` on 2026-09-30 (98
 checkout-vs-replay, 29 lockstep); on the rewrite seeds 0–599 pass, and CI runs
 120 of them without Rust.
 
-Still open, so `CI_RUNS` does not enable them yet:
+Resolved by 2026-12-29 (now covered by `ALL_FEATURES` and WASM lockstep CI runs):
 
-- Tree convergence: `loro.js` applies tree moves per node, last writer wins,
-  with no cycle check. Two peers that move `x` under `y` and `y` under `x`
-  converge to a cycle, so both nodes disappear (Rust keeps `y` as a root with
-  child `x`). Rust applies a tree's ops in (lamport, peer) order and skips a
-  move whose new parent descends from the target (`TreeCacheForDiff::apply`,
-  `diff_calc/tree.rs`). A port needs, per tree, the ops in that order with an
-  effective flag. A new op applies directly when it is the newest; otherwise
-  the suffix after it is retreated and reapplied. Version transitions replay
-  the suffix from the lowest changed op, and the shallow-root placement
-  fallback from #1127 applies when a node's retained ops are all retreated.
-- Tree events: items are a before/after snapshot diff that lists final
-  indexes in op order. Importing two roots created at index 0 emits
-  `create 0@2 @1, create 1@2 @0` (Rust: `@0, @0`); creating a child and
-  deleting its parent in one commit emits the delete first; reviving a node
-  omits `create` for its children. Rust records an item per effective op at
-  the moment it is applied, plus a `create` for each child of a revived node
-  (`TreeState::apply_diff_and_convert`). This belongs with the port above.
-- Events for containers that are unreachable after the batch: Rust drops them
-  (`DocState::get_path`); `loro.js` still sends them. Needs #1147's liveness.
-- Shallow snapshots in the harness need #1144 (the root check fails first on
-  every seed without it).
+- Concurrent tree moves and cycle skipping (`tree-moves.ts`, see
+  [loro-js-tree-moves.md](loro-js-tree-moves.md)), parent-first tree events with
+  revived-subtree creates ([loro-js-tree-diff.md](loro-js-tree-diff.md)),
+  rich-text styles, critical-version shallow roots, and liveness filtering.
+  `FUZZ_SEEDS=0-99 FUZZ_FEATURES=all FUZZ_WASM=1` passes 100/100 seeds.
 
 ## Rust-side findings
 

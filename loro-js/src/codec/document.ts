@@ -49,6 +49,18 @@ export function decodeDocument(
   const checksum = reader.readU32LE();
   const rawMode = reader.readU16BE();
   if (rawMode !== EncodeMode.FastSnapshot && rawMode !== EncodeMode.FastUpdates) {
+    if (rawMode === 1 || rawMode === 2) {
+      throw new LoroDecodeError(
+        `outdated encoding mode ${rawMode} is not supported; re-export with a current Loro release`,
+        20,
+      );
+    }
+    if (rawMode === 255) {
+      throw new LoroDecodeError("invalid import mode `Auto` in encoded blob", 20);
+    }
+    if (rawMode > EncodeMode.FastUpdates) {
+      throw new LoroDecodeError(`incompatible future encoding mode ${rawMode}`, 20);
+    }
     throw new LoroDecodeError(`unsupported document mode ${rawMode}`, 20);
   }
   const body = reader.readRemaining();

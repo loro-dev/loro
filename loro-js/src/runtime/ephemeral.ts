@@ -149,7 +149,9 @@ export class AwarenessWasm<T extends Value = Value> {
     for (const peerInput of peers) {
       const peer = parsePeerId(peerInput);
       const state = this.#states.get(peer);
-      if (state === undefined || now - state.timestamp > this.#timeout) continue;
+      if (state === undefined || isNumberExpired(now, state.timestamp, this.#timeout)) {
+        continue;
+      }
       states.push({ peer, counter: state.counter, value: state.value });
     }
     return encodeAwarenessStates(states);
@@ -173,8 +175,8 @@ export class AwarenessWasm<T extends Value = Value> {
     for (const state of decoded) {
       const current = this.#states.get(state.peer);
       if (
-        state.peer === this.#peer ||
-        (current !== undefined && current.counter >= state.counter)
+        current !== undefined &&
+        (current.counter >= state.counter || state.peer === this.#peer)
       ) {
         continue;
       }
@@ -224,7 +226,7 @@ export class AwarenessWasm<T extends Value = Value> {
     const removed: PeerID[] = [];
     for (const peer of this.orderedPeers()) {
       const state = this.#states.get(peer)!;
-      if (now - state.timestamp <= this.#timeout) continue;
+      if (!isNumberExpired(now, state.timestamp, this.#timeout)) continue;
       this.#states.delete(peer);
       removed.push(peerIdToString(peer));
     }
@@ -236,10 +238,7 @@ export class AwarenessWasm<T extends Value = Value> {
   }
 
   isEmpty(): boolean {
-    for (const state of this.#states.values()) {
-      if (state.value !== undefined) return false;
-    }
-    return true;
+    return this.#states.size === 0;
   }
 
   hasEntries(): boolean {
@@ -301,7 +300,7 @@ export class Awareness<T extends Value = Value> {
 
   setLocalState(state: T): void {
     this.#handle.mutate((inner) => {
-      const wasEmpty = inner.getState(this.#peer) === undefined;
+      const wasEmpty = inner.getState(this.#peer) == null;
       inner.setLocalState(state);
       const peer = inner.peer();
       for (const listener of this.#listeners) {
@@ -361,11 +360,21 @@ export class Awareness<T extends Value = Value> {
 
 interface EphemeralState {
   readonly value: EncodedLoroValue | undefined;
-  readonly timestamp: number;
+  readonly timestamp: bigint;
 }
 
 interface EncodedEphemeralState extends EphemeralState {
   readonly key: string;
+}
+
+const EPHEMERAL_VALUE_MAX_DEPTH = 512;
+
+function isBigIntExpired(now: bigint, ts: bigint, timeout: bigint): boolean {
+  return (now > ts ? now - ts : 0n) > timeout;
+}
+
+function isNumberExpired(now: number, ts: number, timeout: number): boolean {
+  return (now > ts ? now - ts : 0) > timeout;
 }
 
 class ListenerQueue<T> {
@@ -391,13 +400,14 @@ class ListenerQueue<T> {
 
     this.#emitting = true;
     const pending = [value];
+    let index = 0;
     try {
-      while (pending.length > 0) {
-        const current = pending.pop()!;
+      while (index < pending.length) {
+        const current = pending[index++]!;
         for (const listener of [...this.#listeners]) {
           if (this.#listeners.has(listener)) listener(current);
         }
-        pending.push(...this.#pending.splice(0));
+        if (this.#pending.length > 0) pending.push(...this.#pending.splice(0));
       }
     } finally {
       this.#emitting = false;
@@ -408,13 +418,13 @@ class ListenerQueue<T> {
 
 /** The low-level ephemeral key-value store exported by `loro-crdt`. */
 export class EphemeralStoreWasm<T extends Value = Value> {
-  readonly #timeout: number;
+  readonly #timeout: bigint;
   readonly #states = new Map<string, EphemeralState>();
   readonly #events = new ListenerQueue<EphemeralStoreEvent>();
   readonly #localUpdates = new ListenerQueue<Uint8Array>();
 
   constructor(timeout: number) {
-    this.#timeout = assertTimeout(timeout);
+    this.#timeout = BigInt(Math.trunc(assertTimeout(timeout)));
   }
 
   free(): void {
@@ -458,15 +468,17 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   encode(key: string): Uint8Array {
     const state = this.#states.get(key);
     if (state === undefined) return encodeEphemeralStates([]);
-    if (Date.now() - state.timestamp > this.#timeout) return new Uint8Array();
+    if (isBigIntExpired(BigInt(Date.now()), state.timestamp, this.#timeout)) {
+      return new Uint8Array();
+    }
     return encodeEphemeralStates([{ key, ...state }]);
   }
 
   encodeAll(): Uint8Array {
-    const now = Date.now();
+    const now = BigInt(Date.now());
     return encodeEphemeralStates(
       [...this.#states]
-        .filter(([, state]) => now - state.timestamp <= this.#timeout)
+        .filter(([, state]) => !isBigIntExpired(now, state.timestamp, this.#timeout))
         .map(([key, state]) => ({ key, ...state })),
     );
   }
@@ -482,9 +494,9 @@ export class EphemeralStoreWasm<T extends Value = Value> {
     const added: string[] = [];
     const updated: string[] = [];
     const removed: string[] = [];
-    const now = Date.now();
+    const now = BigInt(Date.now());
     for (const state of decoded) {
-      if (now - state.timestamp > this.#timeout) continue;
+      if (isBigIntExpired(now, state.timestamp, this.#timeout)) continue;
       const old = this.#states.get(state.key);
       if (old !== undefined && old.timestamp >= state.timestamp) continue;
       this.#states.set(state.key, { value: state.value, timestamp: state.timestamp });
@@ -496,10 +508,10 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   }
 
   removeOutdated(): void {
-    const now = Date.now();
+    const now = BigInt(Date.now());
     const removed: string[] = [];
     for (const [key, state] of this.#states) {
-      if (now - state.timestamp <= this.#timeout) continue;
+      if (!isBigIntExpired(now, state.timestamp, this.#timeout)) continue;
       this.#states.delete(key);
       if (state.value !== undefined) removed.push(key);
     }
@@ -525,17 +537,26 @@ export class EphemeralStoreWasm<T extends Value = Value> {
 
   private setLocal(key: string, value: EncodedLoroValue | undefined): void {
     const old = this.#states.get(key);
-    this.#states.set(key, { value, timestamp: Date.now() });
+    this.#states.set(key, { value, timestamp: BigInt(Date.now()) });
     const bytes = this.encode(key);
     this.#localUpdates.emit(bytes);
 
     const isDelete = value === undefined;
-    this.#events.emit({
-      by: "local",
-      added: old === undefined && !isDelete ? [key] : [],
-      updated: old !== undefined && !isDelete ? [key] : [],
-      removed: old !== undefined && isDelete ? [key] : [],
-    });
+    if (old !== undefined) {
+      this.#events.emit({
+        by: "local",
+        added: [],
+        updated: !isDelete ? [key] : [],
+        removed: isDelete ? [key] : [],
+      });
+    } else if (!isDelete) {
+      this.#events.emit({
+        by: "local",
+        added: [key],
+        updated: [],
+        removed: [],
+      });
+    }
   }
 }
 
@@ -618,7 +639,7 @@ function encodeAwarenessStates(states: readonly EncodedAwarenessState[]): Uint8A
   for (const state of states) {
     writer.writeU64(state.peer);
     writer.writeI32(state.counter);
-    writePostcardValue(writer, state.value);
+    writePostcardValue(writer, state.value, EPHEMERAL_VALUE_MAX_DEPTH);
   }
   return writer.toUint8Array();
 }
@@ -628,7 +649,7 @@ function decodeAwarenessStates(bytes: Uint8Array): EncodedAwarenessState[] {
   const states = reader.readArray((input) => ({
     peer: input.readU64(),
     counter: input.readI32(),
-    value: readPostcardValue(input),
+    value: readPostcardValue(input, EPHEMERAL_VALUE_MAX_DEPTH),
   }));
   reader.assertEnd();
   return states;
@@ -639,8 +660,10 @@ function encodeEphemeralStates(states: readonly EncodedEphemeralState[]): Uint8A
   writer.writeUsize(states.length);
   for (const state of states) {
     writer.writeString(state.key);
-    writer.writeOption(state.value, writePostcardValue);
-    writer.writeI64(BigInt(state.timestamp));
+    writer.writeOption(state.value, (w, v) =>
+      writePostcardValue(w, v, EPHEMERAL_VALUE_MAX_DEPTH),
+    );
+    writer.writeI64(state.timestamp);
   }
   return writer.toUint8Array();
 }
@@ -649,8 +672,8 @@ function decodeEphemeralStates(bytes: Uint8Array): EncodedEphemeralState[] {
   const reader = new PostcardReader(bytes);
   const states = reader.readArray((input) => ({
     key: input.readString(),
-    value: input.readOption(readPostcardValue),
-    timestamp: Number(input.readI64()),
+    value: input.readOption((r) => readPostcardValue(r, EPHEMERAL_VALUE_MAX_DEPTH)),
+    timestamp: input.readI64(),
   }));
   reader.assertEnd();
   return states;

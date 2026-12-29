@@ -1,6 +1,6 @@
 # loro-js Rich-Text Anchors
 
-Verified against code 2026-09-29.
+Verified against code 2026-12-29.
 
 loro.js keeps rich-text style anchors in the text sequence, as Rust does, so a
 Text op position means the same thing in both runtimes. This article covers the
@@ -111,14 +111,12 @@ Remote ops:
   rebuild; `diff` rebuilds its `from` state in the same case. Missing that
   threw `duplicate sequence id` on `attach` after a snapshot import and two
   checkouts.
-- Undoing a mark gives back, wherever it changed the value, the value from just
-  before its op (`LoroText._undoStyle`, through `mark`). Known gap: `mark` puts
-  the restoring start anchor after a before- or both-expand start anchor, so
-  after undoing such a mark, text typed at its old start still gets the undone
-  value; Rust leaves it unstyled. A fix (start the restoring mark right before
-  the undone style's start anchor) is commit d1663c9e, left for a follow-up.
-  loro.js undo also does not transform against remote edits the way Rust's
-  `UndoManager` does.
+- Undoing a mark uses `loro-js/src/runtime/undo-text-styles.ts`
+  (`restyleTextDiffs`, `findSurvivingStyle`, `DeferredStyles`) inside the
+  unified Rust-parity `UndoManager` (`undo.ts`, `undo-ownership.ts`), matching
+  Rust's style recovery, expand handling, Rule 1 ownership, and surviving-writer
+  semantics (verified against `loro-crdt` by `tests/undo-parity.test.ts` and
+  `undoParity: true` in `tests/richtext-differential.test.ts`).
 
 ## Snapshots
 

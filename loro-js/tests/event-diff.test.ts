@@ -24,7 +24,7 @@ describe("incremental event diffs", () => {
     doc.importBatch(blobs);
     expect(events).toHaveLength(1);
     expect(events[0]?.by).toBe("import");
-    expect(events[0]?.origin).toBe(count === 1 ? undefined : "checkout");
+    expect(events[0]?.origin).toBe(count === 1 ? "" : "checkout");
   });
 
   test("composes randomized text edits against a string model", () => {

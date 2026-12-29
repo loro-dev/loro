@@ -3,7 +3,6 @@ import type * as js from "../src/index";
 import { exchangeUpdates, getRuntimeCases, syncDocs } from "./support/test-utils";
 
 for (const [name, engine] of getRuntimeCases()) {
-  const isRust = name === "loro-crdt";
   describe(`${name} MovableList undo identities`, () => {
     const { LoroDoc, UndoManager, LoroText, LoroMovableList, LoroMap } = engine;
     const doc = (peer: number) => {
@@ -112,9 +111,9 @@ for (const [name, engine] of getRuntimeCases()) {
       remote.set(1, 99);
       b.commit();
       sync(a, b);
-      // In Rust, B's concurrent move won (peer 2 > peer 1), so A's undo leaves
-      // element 0 at index 1; loro.js has not adopted the provenance rule yet.
-      expect(list.toArray()).toEqual(isRust ? [7, 99, 7] : [99, 7, 7]);
+      // Both runtimes apply provenance rules: B's concurrent move won
+      // (peer 2 > peer 1), so A's undo leaves element 0 at index 1.
+      expect(list.toArray()).toEqual([7, 99, 7]);
     });
 
     test.each(["moved", "deleted", "crossed", "inserted"] as const)(
@@ -326,10 +325,102 @@ for (const [name, engine] of getRuntimeCases()) {
       b.commit();
       sync(a, b);
       undo.undo();
-      const expectedIndex = isRust ? 1 : 0;
-      expect((list.get(expectedIndex) as js.LoroText).id).toBe(child.id);
-      expect(list.toJSON()).toEqual(isRust ? [0, "content", 1] : ["content", 0, 1]);
+      expect((list.get(1) as js.LoroText).id).toBe(child.id);
+      expect(list.toJSON()).toEqual([0, "content", 1]);
       sync(a, b);
+    });
+
+    test("concurrent remote set on a deleted element is preserved on undo", () => {
+      const p1 = doc(1);
+      const u1 = new UndoManager(p1, { mergeInterval: 0 });
+      const p2 = doc(2);
+      const p3 = doc(3);
+      const u3 = new UndoManager(p3, { mergeInterval: 0 });
+
+      p1.getMovableList("list2").insert(0, "v0");
+      p1.commit();
+      p2.getMovableList("list2").insert(0, "v2");
+      p2.commit();
+      p1.getMovableList("list2").insert(0, "v3");
+      p1.commit();
+      u1.undo();
+      u1.redo();
+      p1.getMovableList("list2").delete(1, 1);
+      p1.commit();
+      sync(p2, p3);
+      u1.undo();
+      sync(p1, p3);
+      p3.getMovableList("list2").delete(1, 2);
+      p3.commit();
+      p1.getMovableList("list2").set(1, "v11");
+      p1.commit();
+      sync(p1, p3);
+      u3.undo();
+      expect(p3.toJSON()).toEqual({ list2: ["v3", "v11", "v2"] });
+    });
+
+    test("concurrent remote set on an element deleted by undo is preserved on redo", () => {
+      const p1 = doc(1);
+      const u1 = new UndoManager(p1, { mergeInterval: 0 });
+      const p2 = doc(2);
+      const p3 = doc(3);
+
+      p1.getMovableList("list").insert(0, "v0");
+      p1.getMovableList("list2").insert(0, "v1");
+      p2.getMovableList("list").insert(0, "v2");
+      p1.getMovableList("list2").set(0, 3);
+      p1.commit();
+      sync(p1, p3);
+      p2.commit();
+      sync(p2, p3);
+      p2.getMovableList("list2").insert(0, "v4");
+      p3.getMovableList("list2").set(0, "v5");
+      u1.undo();
+      p3.commit();
+      sync(p3, p1);
+      u1.redo();
+      expect(p1.toJSON()).toEqual({ list: ["v0", "v2"], list2: ["v5"] });
+    });
+
+    test("modifying and deleting a child MovableList in one commit restores it empty", () => {
+      const p1 = doc(1);
+      const p3 = doc(3);
+      const u3 = new UndoManager(p3, { mergeInterval: 0 });
+
+      p3.getMovableList("list").insert(0, "v3");
+      p1.getMovableList("list2").insert(0, "v5");
+      const child = p3.getMovableList("list2").insertContainer(0, new LoroMovableList());
+      p3.getMovableList("list2").insert(0, "v12");
+      p3.commit();
+      p1.commit();
+      sync(p1, p3);
+      child.insert(0, "v15");
+      p3.getMovableList("list2").delete(2, 1);
+      p3.commit();
+      u3.undo();
+      expect(p3.toJSON()).toEqual({ list: ["v3"], list2: ["v5", "v12", []] });
+    });
+
+    test("concurrent losing move whose position is deleted falls back to live anchors", () => {
+      const p1 = doc(1);
+      const p2 = doc(2);
+      const p3 = doc(3);
+      const u3 = new UndoManager(p3, { mergeInterval: 0 });
+
+      p2.getMovableList("list").insert(0, 1);
+      p2.getMovableList("list").insert(0, "v4");
+      p2.commit();
+      sync(p2, p3);
+      sync(p2, p1);
+      p1.getMovableList("list").move(0, 1);
+      p1.getMovableList("list").delete(0, 2);
+      p1.getMovableList("list").insert(0, "v11");
+      p1.commit();
+      p3.getMovableList("list").move(0, 1);
+      p3.commit();
+      sync(p1, p3);
+      expect(u3.undo()).toBe(true);
+      expect(p3.toJSON()).toEqual({ list: ["v4", "v11"] });
     });
   });
 }

@@ -160,6 +160,8 @@ export interface FuzzProfile {
   readonly crossEngine: boolean;
   readonly metadata: boolean;
   readonly events: boolean;
+  /** Restrict root edits to `cid:root-list:MovableList` to avoid root-level FxHashMap order ambiguity. */
+  readonly singleRoot?: boolean;
 }
 
 export const ROOT_LISTS: readonly ContainerID[] = [
@@ -365,8 +367,9 @@ export class FuzzRun {
     const containers = reachableContainers(doc).filter(
       ({ id }) => !ROOT_LISTS.includes(id),
     );
+    const roots = this.profile.singleRoot ? [ROOT_LISTS[0]!] : ROOT_LISTS;
     const lists: ContainerID[] = [
-      ...ROOT_LISTS,
+      ...roots,
       ...containers.filter((c) => c.kind === "MovableList").map((c) => c.id),
     ];
     const maps = containers.filter((c) => c.kind === "Map").map((c) => c.id);
