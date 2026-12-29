@@ -316,7 +316,7 @@ impl Drop for LoroDoc {
                 || self.inner.memory_budget.is_poisoned();
             if !any_poisoned {
                 let guard = ReleaseOnUnwind(&mut self.inner);
-                let _ = self.implicit_commit_then_stop();
+                loro::TxnBarrierGuard::enter(self).finish(false);
                 std::mem::forget(guard);
             }
 

@@ -1,6 +1,6 @@
 # User Callbacks: Panics And Deadlocks
 
-Verified against code 2026-12-28.
+Verified against code 2026-12-29.
 
 Subscribers, pre-commit callbacks, and local-update callbacks are user code. A
 panic in one of them reaches the caller of the Loro method that ran it. It must
@@ -65,7 +65,11 @@ Four rules keep that from deadlocking:
      delivering. So whoever unsubscribes after `commit()` still gets the event, and whoever
      subscribes after it does not. If more than `MAX_LEFT` events
      are left, the threads that add to them pause (at most `MAX_PAUSE` each) and take over
-     the delivery, so one thread is not stuck with the events of the others.
+     the delivery, so one thread is not stuck with the events of the others. The
+     callback may wait for a lock which a pausing thread holds, so while one callback runs,
+     each pause that timed out halves the next one, down to `MIN_PAUSE` times the number of
+     pausing threads. It never becomes zero: the callback may also just be slow, and without
+     pauses the backlog has no limit.
 
    Use `take_events` for events that are dropped or returned; a turn that nobody delivers
    holds the others up.
@@ -75,6 +79,15 @@ Every call on the manager that reads or changes its history (`undo`, `can_undo`,
 (`Observer::settle_undo`), so it acts on exactly the edits applied before it. An undo that
 ran while another thread's commit was applied but not recorded failed with `OutOfBound` or
 `UndoInvalidIdSpan`.
+
+An implicit commit (`commit_for_barrier`, before an export, import, checkout, ..) must
+end with nothing pending, but a subscriber that writes something new for every event always
+leaves another edit. So the last of `MAX_IMPLICIT_COMMITS` rounds keeps the transaction lock:
+the undo managers get that commit at once, and `DeferredNotifications::commits` holds its
+event and local update until the operation has released the lock. Whoever calls
+`commit_for_barrier` must therefore deliver the deferred notifications. The answer to
+that last event stays pending, so it is not part of the export. A subscriber that also
+*commits* its answer to every event still never ends: that is a loop of the application.
 
 What subscribers write in reply to an undo is not a new edit, or an app that keeps a
 derived value would lose its redo stack on each undo. A thread or a time span cannot tell a
@@ -104,7 +117,14 @@ What follows for users:
   another thread.
 - The metadata of the item that `on_push` was called for is empty until it returns.
 - `set_peer_id` with pending edits commits them first. What a subscriber of that commit
-  writes still gets the old peer id.
+  writes still gets the old peer id, except after the last of 16 rounds (below).
+- After 16 rounds of replies, the last event is delivered when the operation is done. Its
+  subscriber sees the document as the operation left it: `set_peer_id` has changed the peer
+  id already, and `checkout` may have detached the document, so that an edit fails with
+  `AutoCommitNotStarted`.
+- A change of the peer id is announced before the events of the same operation, whose
+  callbacks may change it again. With several threads, a callback can still get two changes
+  in the other order.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
 there returns an error or panics; it used to hang in release builds. `undo`, `redo`,
@@ -115,7 +135,7 @@ there returns an error or panics; it used to hang in release builds. `undo`, `re
 The mutex is not fair. A thread that called `diff()` in a loop took the transaction lock back
 before a waiting thread woke up, and an edit waited for up to seconds. So a thread that finds
 the lock taken waits for it in the `turnstile` (`lock.rs`), and a barrier
-(`implicit_commit_then_stop`) passes through the turnstile before it locks. A thread in it
+(`commit_for_barrier`) passes through the turnstile before it locks. A thread in it
 waits for nothing but the lock, so it adds no new way to deadlock. The turnstile is
 not fair either: while several threads edit without any pause, `export`, `import` and `diff`
 can wait for tens to hundreds of milliseconds, and those edits get up to about half the

@@ -6,7 +6,7 @@ use loro::{ExportMode, Frontiers, InnerUndoManager, LoroDoc};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Run `f` on its own thread and fail if it does not return.
 fn must_return(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -926,7 +926,9 @@ fn hold_a_callback(doc: &LoroDoc, origin: &'static str) -> impl FnOnce() {
     );
     let doc = doc.clone();
     let thread = std::thread::spawn(move || {
-        doc.get_map("slow").insert("k", 1).unwrap();
+        let slow = doc.get_map("slow");
+        slow.insert("calls", slow.len() as i64 + 1).unwrap();
+        slow.insert(&format!("{}", slow.len()), 1).unwrap();
         doc.set_next_commit_origin(origin);
         doc.commit();
     });
@@ -1380,4 +1382,438 @@ fn a_reply_in_the_same_list_moves_the_other_steps() {
         assert_eq!(values(&doc), [9]);
         assert_replica(&doc);
     }
+}
+
+/// `export` and the like first commit what is pending. A subscriber that writes something new
+/// for every event always leaves more, so that must not go on until nothing is pending.
+#[test]
+fn an_implicit_commit_returns_although_every_event_gets_a_reply() {
+    type Op = fn(LoroDoc);
+    let ops: [(&str, Op); 9] = [
+        ("export", |doc| {
+            let bytes = doc.export(ExportMode::Snapshot).unwrap();
+            let copy = LoroDoc::from_snapshot(&bytes).unwrap();
+            assert_eq!(copy.get_text("t").to_string(), "a");
+        }),
+        ("import", |doc| drop(doc.import(&update(9)).unwrap())),
+        ("import_batch", |doc| {
+            drop(doc.import_batch(&[update(8), update(9)]).unwrap())
+        }),
+        ("checkout", |doc| {
+            doc.checkout(&Default::default()).unwrap();
+            doc.try_checkout_to_latest().unwrap();
+        }),
+        ("diff", |doc| {
+            doc.diff(&Default::default(), &doc.state_frontiers())
+                .unwrap();
+        }),
+        ("revert_to", |doc| {
+            doc.revert_to(&Default::default()).unwrap()
+        }),
+        ("fork", |doc| drop(doc.fork())),
+        ("set_peer_id", |doc| doc.set_peer_id(5).unwrap()),
+        ("travel_change_ancestors", |doc| {
+            doc.commit();
+            let ids: Vec<_> = doc.state_frontiers().iter().collect();
+            doc.get_text("t").insert(0, "b").unwrap();
+            doc.travel_change_ancestors(&ids, &mut |_| std::ops::ControlFlow::Continue(()))
+                .unwrap();
+        }),
+    ];
+    for (name, op) in ops {
+        must_return(name, move || {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(1).unwrap();
+            // Every local commit is announced: the events and the updates have no gap.
+            let local_ops = Arc::new(AtomicUsize::new(0));
+            let (doc2, local_ops2) = (doc.clone(), local_ops.clone());
+            let replies = Arc::new(AtomicUsize::new(0));
+            let _sub = doc.subscribe_root(Arc::new(move |e| {
+                if e.triggered_by.is_local() {
+                    local_ops2.fetch_add(1, Ordering::SeqCst);
+                    let _ = doc2
+                        .get_map("m")
+                        .insert("revision", replies.fetch_add(1, Ordering::SeqCst) as i64);
+                }
+            }));
+            doc.get_text("t").insert(0, "a").unwrap();
+            op(doc.clone());
+            let seen = local_ops.load(Ordering::SeqCst);
+            assert!((1..100).contains(&seen), "{name}: {seen} events");
+            // Nothing is held back once the call has returned.
+            doc.try_checkout_to_latest().unwrap();
+            let before = local_ops.load(Ordering::SeqCst);
+            edit(&doc, "c");
+            assert_eq!(local_ops.load(Ordering::SeqCst), before + 1, "{name}");
+            // The answer to the last event is still pending, so only compare the text.
+            let copy = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+            assert_eq!(
+                copy.get_text("t").to_string(),
+                doc.get_text("t").to_string()
+            );
+        });
+    }
+}
+
+/// The updates that `subscribe_local_update` sends must not have a gap when the last commit of
+/// such an operation is announced later than the others.
+#[test]
+fn an_implicit_commit_with_endless_replies_announces_every_commit() {
+    must_return("mirror", || {
+        let doc = LoroDoc::new();
+        let mirror = LoroDoc::new();
+        let (doc2, mirror2) = (doc.clone(), mirror.clone());
+        let _updates = doc.subscribe_local_update(Box::new(move |bytes| {
+            let status = mirror2.import(bytes).unwrap();
+            assert!(status.pending.is_none());
+            true
+        }));
+        let revision = AtomicUsize::new(0);
+        let _root = doc.subscribe_root(Arc::new(move |_| {
+            let revision = revision.fetch_add(1, Ordering::SeqCst) as i64;
+            doc2.get_map("m").insert("revision", revision).unwrap();
+        }));
+        for _ in 0..5 {
+            doc.get_text("t").insert(0, "a").unwrap();
+            let exported = doc.export(ExportMode::all_updates()).unwrap();
+            let copy = LoroDoc::new();
+            copy.import(&exported).unwrap();
+            assert_eq!(copy.get_deep_value(), mirror.get_deep_value());
+            assert_eq!(copy.oplog_vv(), mirror.oplog_vv());
+        }
+    });
+}
+
+/// A thread slows down while too many events wait for a callback. If that callback waits for
+/// the thread, slowing down on each commit only makes both slower.
+#[test]
+fn commits_do_not_crawl_while_a_callback_waits_for_their_thread() {
+    must_return("commits under a lock of the app", || {
+        let doc = LoroDoc::new();
+        let release = hold_a_callback(&doc, "hold");
+        let start = Instant::now();
+        for _ in 0..60 {
+            edit(&doc, "x");
+        }
+        let elapsed = start.elapsed();
+        release();
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_replica(&doc);
+        // Later commits slow down again.
+        let release = hold_a_callback(&doc, "hold");
+        let start = Instant::now();
+        for _ in 0..30 {
+            edit(&doc, "x");
+        }
+        let elapsed = start.elapsed();
+        release();
+        assert!(elapsed > Duration::from_millis(50), "{elapsed:?}");
+        assert_replica(&doc);
+    });
+}
+
+/// A callback that is only slow does not wait for the threads that commit. They must keep
+/// slowing down, or one of them has to deliver a long backlog in its `commit()`.
+#[test]
+fn commits_slow_down_for_a_slow_callback() {
+    for callback_ms in [20, 50, 150] {
+        must_return("commits with a slow callback", move || {
+            let doc = LoroDoc::new();
+            let _root = doc.subscribe_root(Arc::new(move |_| {
+                std::thread::sleep(Duration::from_millis(callback_ms));
+            }));
+            let start = Instant::now();
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let doc = doc.clone();
+                    std::thread::spawn(move || {
+                        let mut commits = 0;
+                        while start.elapsed() < Duration::from_millis(1000) {
+                            edit(&doc, "x");
+                            commits += 1;
+                        }
+                        commits
+                    })
+                })
+                .collect();
+            let commits: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            // Without slowing down there are several hundred.
+            assert!(commits < 150, "{callback_ms} ms: {commits}");
+        });
+    }
+}
+
+/// Undo and `revert_to` first commit the replies of a subscriber, also if one reply leads to
+/// the next many times. Replies left out would become edits made after the undo.
+#[test]
+fn undo_and_revert_include_a_long_chain_of_replies() {
+    fn chain(replies: usize) -> (LoroDoc, loro::UndoManager, loro::Subscription, Frontiers) {
+        let doc = LoroDoc::new();
+        let mut undo = loro::UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        let list = doc.get_list("l");
+        list.push(100).unwrap();
+        doc.commit();
+        let start = doc.state_frontiers();
+        let written = AtomicUsize::new(0);
+        let sub = doc.subscribe_root(Arc::new(move |_| {
+            let i = written.fetch_add(1, Ordering::SeqCst);
+            if i < replies {
+                list.push(i as i64).unwrap();
+            }
+        }));
+        doc.get_text("t").insert(0, "x").unwrap();
+        (doc, undo, sub, start)
+    }
+    for replies in [1, 9, 10, 12, 15] {
+        must_return("a chain of replies", move || {
+            let all: Vec<_> = [100].into_iter().chain(0..replies as i64).collect();
+            let items = |doc: &LoroDoc| doc.get_list("l").get_deep_value();
+
+            let (doc, mut undo, _sub, _) = chain(replies);
+            assert!(undo.undo().unwrap());
+            assert_eq!(items(&doc), all[..replies].to_vec().into(), "{replies}");
+            assert!(undo.redo().unwrap());
+            assert_eq!(items(&doc), all.into(), "{replies}");
+
+            let (doc, _undo, _sub, start) = chain(replies);
+            doc.revert_to(&start).unwrap();
+            doc.commit();
+            assert_eq!(items(&doc), vec![100].into(), "{replies}");
+        });
+    }
+}
+
+/// More threads do not fill the backlog faster.
+#[test]
+fn many_threads_slow_down_for_a_slow_callback() {
+    must_return("commits of many threads", || {
+        let doc = LoroDoc::new();
+        let release = hold_a_callback(&doc, "hold");
+        let start = Instant::now();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let doc = doc.clone();
+                std::thread::spawn(move || {
+                    let mut commits = 0;
+                    while start.elapsed() < Duration::from_millis(600) {
+                        edit(&doc, "x");
+                        commits += 1;
+                    }
+                    commits
+                })
+            })
+            .collect();
+        let commits: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        release();
+        assert!(commits < 150, "{commits}");
+        assert_replica(&doc);
+    });
+}
+
+/// The same with a pre-commit callback that panics in the last commit: its panic reaches the
+/// caller, and the event of that commit still reaches the subscribers.
+#[test]
+fn a_panic_in_the_last_implicit_commit_does_not_hold_its_event_back() {
+    must_return("panic", || {
+        let doc = LoroDoc::new();
+        let (commits, events) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let commits2 = commits.clone();
+        let _pre = doc.subscribe_pre_commit(Box::new(move |_| {
+            assert!(
+                commits2.fetch_add(1, Ordering::SeqCst) < 10,
+                "from the callback"
+            );
+            true
+        }));
+        let (doc2, events2) = (doc.clone(), events.clone());
+        let _root = doc.subscribe_root(Arc::new(move |_| {
+            let n = events2.fetch_add(1, Ordering::SeqCst) as i64;
+            doc2.get_map("m").insert("revision", n).unwrap();
+        }));
+        doc.get_text("t").insert(0, "a").unwrap();
+        let export = AssertUnwindSafe(|| doc.export(ExportMode::Snapshot));
+        let panic = catch_unwind(export).err().unwrap();
+        assert_eq!(panic.downcast_ref(), Some(&"from the callback"));
+        assert_eq!(commits.load(Ordering::SeqCst), 16);
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            commits.load(Ordering::SeqCst)
+        );
+    });
+}
+
+/// The callback of a traversal is user code too: it can edit the document, and a panic in it
+/// neither loses an event nor stops later edits.
+#[test]
+fn the_callback_of_a_traversal_can_edit_and_panic() {
+    must_return("travel", || {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        edit(&doc, "a");
+        let (commits, events) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let commits2 = commits.clone();
+        let _pre = doc.subscribe_pre_commit(Box::new(move |_| {
+            commits2.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        let (doc2, events2) = (doc.clone(), events.clone());
+        let _root = doc.subscribe_root(Arc::new(move |_| {
+            let n = events2.fetch_add(1, Ordering::SeqCst) as i64;
+            doc2.get_map("m").insert("revision", n).unwrap();
+        }));
+        doc.get_text("t").insert(0, "b").unwrap();
+        let ids = [loro::ID::new(1, 0)];
+        let travel = AssertUnwindSafe(|| {
+            doc.travel_change_ancestors(&ids, &mut |_| {
+                doc.get_text("t").insert(0, "c").unwrap();
+                panic!("from the callback")
+            })
+        });
+        assert!(catch_unwind(travel).is_err());
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            commits.load(Ordering::SeqCst)
+        );
+        edit(&doc, "d");
+        assert_eq!(doc.get_text("t").to_string(), "dcba");
+    });
+}
+
+/// Subscribe a callback that answers this many local events with an edit it does not commit.
+fn reply_times(doc: &LoroDoc, times: usize) -> (loro::Subscription, Arc<AtomicUsize>) {
+    let events = Arc::new(AtomicUsize::new(0));
+    let (doc2, events2) = (doc.clone(), events.clone());
+    let sub = doc.subscribe_root(Arc::new(move |e| {
+        if e.triggered_by.is_local() && events2.fetch_add(1, Ordering::SeqCst) < times {
+            // Fails if the operation around it has detached the document.
+            let _ = doc2.get_text("t").insert(0, "r");
+        }
+    }));
+    (sub, events)
+}
+
+/// The check compares the state with the history, so an answer to the last implicit commit must
+/// not come in between.
+#[test]
+fn the_consistency_check_works_with_many_replies() {
+    for is_shallow in [false, true] {
+        for times in [15, 16, 17, 1000] {
+            must_return("check", move || {
+                let mut doc = LoroDoc::new();
+                edit(&doc, "a");
+                if is_shallow {
+                    edit(&doc, "b");
+                    let mode = ExportMode::shallow_snapshot_owned(doc.oplog_frontiers());
+                    doc = LoroDoc::from_snapshot(&doc.export(mode).unwrap()).unwrap();
+                }
+                doc.get_text("t").insert(0, "c").unwrap();
+                let (sub, _) = reply_times(&doc, times);
+                doc.check_state_correctness_slow();
+                edit(&doc, "d");
+                doc.check_state_correctness_slow();
+                drop(sub);
+                let copy = doc.export(ExportMode::Snapshot).unwrap();
+                let copy = LoroDoc::from_snapshot(&copy).unwrap();
+                assert_eq!(copy.get_deep_value(), doc.get_deep_value());
+            });
+        }
+    }
+}
+
+/// Callers of this public method cannot deliver an event that it holds back.
+#[test]
+fn the_public_barrier_announces_every_commit() {
+    must_return("barrier", || {
+        let doc = LoroDoc::new();
+        let mirror = LoroDoc::new();
+        let mirror2 = mirror.clone();
+        let _updates = doc.subscribe_local_update(Box::new(move |bytes| {
+            assert!(mirror2.import(bytes).unwrap().pending.is_none());
+            true
+        }));
+        let (_sub, events) = reply_times(&doc, 15);
+        doc.get_text("t").insert(0, "a").unwrap();
+        let (options, guard) = doc.inner().implicit_commit_then_stop();
+        drop(guard);
+        doc.inner().renew_txn_if_auto_commit(options);
+        assert_eq!(events.load(Ordering::SeqCst), 16);
+        edit(&doc, "z");
+        assert_eq!(events.load(Ordering::SeqCst), 17);
+        assert_eq!(mirror.get_deep_value(), doc.get_deep_value());
+    });
+}
+
+fn record_peer_ids(doc: &LoroDoc) -> (loro::Subscription, Arc<Mutex<Vec<loro::ID>>>) {
+    let ids = Arc::new(Mutex::new(vec![]));
+    let ids2 = ids.clone();
+    let sub = doc.subscribe_peer_id_change(Box::new(move |id| {
+        ids2.lock().unwrap().push(*id);
+        true
+    }));
+    (sub, ids)
+}
+
+/// The callback of the last implicit commit runs when the peer id has been changed already. It
+/// can change it again, and write with each.
+#[test]
+fn peer_ids_are_announced_in_order() {
+    must_return("peer id", || {
+        for round in [1, 15, 16, 17] {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(1).unwrap();
+            let (_peer, ids) = record_peer_ids(&doc);
+            let events = AtomicUsize::new(0);
+            let doc2 = doc.clone();
+            let _sub = doc.subscribe_root(Arc::new(move |_| {
+                let n = events.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == round {
+                    edit(&doc2, "r");
+                    doc2.set_peer_id(3).unwrap();
+                    doc2.set_peer_id(2).unwrap();
+                } else if n < round {
+                    doc2.get_text("t").insert(0, "r").unwrap();
+                }
+            }));
+            doc.get_text("t").insert(0, "a").unwrap();
+            doc.set_peer_id(2).unwrap();
+            let id = |peer, counter| loro::ID::new(peer, counter);
+            // Up to the 15th round the callback runs before the outer change, and writes with 1.
+            let expected = if round < 16 {
+                vec![id(3, 0), id(2, 0), id(2, 0)]
+            } else if round == 16 {
+                vec![id(2, 0), id(3, 0), id(2, 1)]
+            } else {
+                vec![id(2, 0)]
+            };
+            assert_eq!(*ids.lock().unwrap(), expected, "round {round}");
+        }
+    });
+}
+
+/// A checkout with detached editing picks a peer id. Its subscriber can write with that and
+/// change it, all before the checkout has announced it.
+#[test]
+fn a_peer_id_that_was_used_is_announced() {
+    must_return("checkout", || {
+        let doc = LoroDoc::new();
+        doc.set_detached_editing(true);
+        edit(&doc, "a");
+        let old = doc.state_frontiers();
+        edit(&doc, "b");
+        let (_peer, ids) = record_peer_ids(&doc);
+        let used = Arc::new(Mutex::new(0));
+        let (doc2, used2) = (doc.clone(), used.clone());
+        let _sub = doc.subscribe_root(Arc::new(move |e| {
+            if e.triggered_by == loro::EventTriggerKind::Checkout {
+                *used2.lock().unwrap() = doc2.peer_id();
+                edit(&doc2, "c");
+                doc2.set_peer_id(3).unwrap();
+            }
+        }));
+        doc.checkout(&old).unwrap();
+        let peers: Vec<_> = ids.lock().unwrap().iter().map(|id| id.peer).collect();
+        assert_eq!(peers, [*used.lock().unwrap(), 3]);
+        assert_eq!(doc.peer_id(), 3);
+    });
 }
