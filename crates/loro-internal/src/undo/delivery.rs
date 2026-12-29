@@ -202,7 +202,7 @@ impl PublicOrder {
         f: &mut dyn FnMut(DocDiff, Option<Recipients>),
     ) {
         let mut turn = event.public_turn.take();
-        let Some((_, id)) = turn.0.take() else {
+        let Some(id) = turn.id() else {
             f(event, None);
             return;
         };
@@ -210,10 +210,11 @@ impl PublicOrder {
         let mut found = None;
         if !state.is_next(id) {
             drop(state);
-            // It takes other locks.
+            // It takes other locks. If it panics, dropping `turn` ends the turn.
             let recipients = recipients(&event);
             state = self.state.lock();
             if !state.is_next(id) {
+                turn.0 = None;
                 if let Some((_, left)) = state.open.iter_mut().find(|(open, _)| *open == id) {
                     *left = Some(Box::new((event, recipients)));
                     state.left += 1;
@@ -224,6 +225,7 @@ impl PublicOrder {
             }
             found = Some(recipients);
         }
+        turn.0 = None;
         state.is_delivering = true;
         drop(state);
         f(event, found);
@@ -283,7 +285,13 @@ impl PublicOrder {
 }
 
 impl Order for PublicOrder {
+    /// Without `f` this cannot deliver events left behind the turn. A thread that slows down
+    /// does, or else the next delivery.
     fn end(&self, id: u64) {
-        self.state.lock().open.retain(|(open, _)| *open != id);
+        let mut state = self.state.lock();
+        state.open.retain(|(open, _)| *open != id);
+        if state.paused > 0 {
+            self.changed.notify_one();
+        }
     }
 }

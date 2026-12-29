@@ -11,6 +11,8 @@ the native bindings; JavaScript runs on one thread).
   the changes. `commit()` can return before its event is delivered if another thread is in a
   callback of the document. The event goes to those who were subscribed when it returned.
 - `undo()` no longer fails when another thread commits or changes the peer id at the same moment.
+- Text or list edits that a subscriber makes in reply to an undo or redo no longer make later
+  undos and redos change the wrong positions.
 - A callback that panics during an undo no longer loses the redo step.
 - Commits made while another thread runs `diff()` no longer lose their events, and no longer wait
   for seconds if that thread calls it in a loop.

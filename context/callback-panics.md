@@ -90,6 +90,9 @@ another change in between touches a container of the step or of the reply, the s
 rebased over that change twice. Then the reply is taken like a commit with an excluded
 origin. Either way it never becomes a step and never clears the redo stack. A step whose
 values such a reply overwrote has no effect, so its undo or redo returns `false`.
+A reply that joins the step still moves the positions of the steps on the other stack, since
+those are next while the reply is there. Its map values are not composed there: they would
+make the older steps of a derived value have no effect.
 
 What follows for users:
 

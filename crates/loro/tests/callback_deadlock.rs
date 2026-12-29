@@ -1255,3 +1255,129 @@ fn an_edit_of_another_document_is_no_reply() {
         assert_eq!(undo.undo_count(), 1);
     });
 }
+
+/// A reply can edit the text of the undone step. The older steps, on both stacks, must then
+/// find their own text again.
+#[test]
+fn a_reply_in_the_same_text_moves_the_other_steps() {
+    for commit in [true, false] {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        for (pos, s) in ["a", "b", "c"].into_iter().enumerate() {
+            doc.get_text("t").insert(pos, s).unwrap();
+            doc.commit();
+        }
+        let is_on = Arc::new(AtomicBool::new(true));
+        let (doc2, is_on2) = (doc.clone(), is_on.clone());
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            if is_on2.swap(false, Ordering::SeqCst) {
+                doc2.get_text("t").insert(0, "XY").unwrap();
+                if commit {
+                    doc2.commit();
+                }
+            }
+        }));
+        let text = || doc.get_text("t").to_string();
+        assert!(undo.undo().unwrap());
+        assert_eq!(text(), "XYab");
+        assert!(undo.undo().unwrap());
+        assert_eq!(text(), "XYa");
+        assert!(undo.undo().unwrap());
+        assert_eq!(text(), "XY");
+        // Now a reply to a redo.
+        is_on.store(true, Ordering::SeqCst);
+        assert!(undo.redo().unwrap());
+        assert_eq!(text(), "XYXYa");
+        assert!(undo.redo().unwrap());
+        assert_eq!(text(), "XYXYab");
+        // The undo of a step takes its reply back.
+        assert!(undo.undo().unwrap());
+        assert_eq!(text(), "XYXYa");
+        assert!(undo.undo().unwrap());
+        assert_eq!(text(), "XY");
+        assert_replica(&doc);
+    }
+}
+
+/// What a hook commits is a new edit, also if the undo runs in a subscriber of another undo.
+#[test]
+fn an_edit_in_a_hook_of_a_nested_undo_is_no_reply() {
+    for nested in [false, true] {
+        must_return("nested undo", move || {
+            let doc = LoroDoc::new();
+            let undo = Arc::new(InnerUndoManager::new(doc.inner()));
+            edit(&doc, "a");
+            edit(&doc, "b");
+            let _sub = nested.then(|| {
+                let (undo2, first) = (undo.clone(), once());
+                doc.subscribe_root(Arc::new(move |_| {
+                    if first() {
+                        undo2.undo().unwrap();
+                    }
+                }))
+            });
+            let (doc2, calls) = (doc.clone(), AtomicUsize::new(0));
+            undo.set_on_pop(Some(Box::new(move |_, _, _| {
+                // The nested undo comes first.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    doc2.get_map("m").insert("k", 1).unwrap();
+                    doc2.commit();
+                }
+            })));
+            undo.undo().unwrap();
+            assert_eq!(undo.redo_count(), 0, "nested: {nested}");
+            assert_eq!(undo.undo_count(), if nested { 1 } else { 2 });
+        });
+    }
+}
+
+/// The same with lists.
+#[test]
+fn a_reply_in_the_same_list_moves_the_other_steps() {
+    for movable in [false, true] {
+        let doc = LoroDoc::new();
+        let undo = InnerUndoManager::new(doc.inner());
+        let insert = move |doc: &LoroDoc, pos: usize, value: i64| {
+            if movable {
+                doc.get_movable_list("l").insert(pos, value).unwrap();
+            } else {
+                doc.get_list("l").insert(pos, value).unwrap();
+            }
+            doc.commit();
+        };
+        let values = |doc: &LoroDoc| {
+            let list = if movable {
+                doc.get_movable_list("l").get_value()
+            } else {
+                doc.get_list("l").get_value()
+            };
+            let list = list.into_list().unwrap();
+            list.iter()
+                .map(|x| *x.as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        for i in 0..3 {
+            insert(&doc, i as usize, i);
+        }
+        let is_on = Arc::new(AtomicBool::new(true));
+        let (doc2, is_on2) = (doc.clone(), is_on.clone());
+        let _sub = doc.subscribe_root(Arc::new(move |_| {
+            if is_on2.swap(false, Ordering::SeqCst) {
+                insert(&doc2, 0, 9);
+            }
+        }));
+        undo.undo().unwrap();
+        assert_eq!(values(&doc), [9, 0, 1]);
+        undo.undo().unwrap();
+        undo.undo().unwrap();
+        assert_eq!(values(&doc), [9]);
+        is_on.store(true, Ordering::SeqCst);
+        undo.redo().unwrap();
+        undo.redo().unwrap();
+        assert_eq!(values(&doc), [9, 9, 0, 1]);
+        undo.undo().unwrap();
+        undo.undo().unwrap();
+        assert_eq!(values(&doc), [9]);
+        assert_replica(&doc);
+    }
+}

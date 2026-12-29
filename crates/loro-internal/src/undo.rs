@@ -698,6 +698,7 @@ const MAX_REPLY_COMMITS: usize = 4;
 ///
 /// PeerID cannot be changed during the lifetime of the UndoManager
 pub struct UndoManager {
+    id: reply::UndoneBy,
     peer: Arc<AtomicU64>,
     tables: Arc<Mutex<UndoTables>>,
     inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
@@ -2854,8 +2855,17 @@ impl UndoManagerInner {
                 Some(&group),
             )
         });
-        if is_merged {
+        if let Some(step) = step.filter(|_| is_merged) {
             self.next_counter = latest_counter;
+            // Undoing the step takes the reply back, but the steps on the other stack are
+            // next while it is there, so their positions move. Only positions: a value of the
+            // reply must not win over that of a step, which would then have no effect.
+            let moved = changes
+                .changes_for_undo()
+                .filter(|item| matches!(item.diff, Diff::Text(_) | Diff::List(_)));
+            self.stack_mut(step.kind.opposite())
+                .compose_remote_event(moved, None);
+            self.shrink_to_fit();
         } else {
             self.record_excluded(changes, latest_counter);
         }
@@ -3431,7 +3441,7 @@ impl UndoManager {
     }
 
     fn id(&self) -> reply::UndoneBy {
-        reply::UndoneBy(Arc::as_ptr(&self.inner) as usize)
+        self.id
     }
 
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
@@ -3452,6 +3462,7 @@ impl UndoManager {
         })));
         let inner_clone = inner.clone();
         let dirty = doc.stats_dirty.clone();
+        let id = reply::UndoneBy::new();
         let undo_sub = doc.subscribe_undo(Box::new(move |notice| {
             let event = match notice {
                 ManagerNotice::Event(event) => event,
@@ -3504,15 +3515,14 @@ impl UndoManager {
                             };
                         return None;
                     }
-                    if let Some(id) = local_head {
+                    if let Some(head) = local_head {
                         let is_paused = lock.borrow().paused;
                         let should_exclude = lock
                             .borrow()
                             .exclude_origin_prefixes
                             .iter()
                             .any(|x| event.event_meta.origin.starts_with(&**x));
-                        let latest_counter = id.counter + 1;
-                        let id = reply::UndoneBy(Arc::as_ptr(&inner_clone) as usize);
+                        let latest_counter = head.counter + 1;
                         let is_reply = event.event_meta.undone_by == Some(id);
                         if is_paused || should_exclude {
                             lock.borrow_mut()
@@ -3598,6 +3608,7 @@ impl UndoManager {
         }
 
         UndoManager {
+            id,
             peer,
             tables,
             inner,
@@ -4063,7 +4074,10 @@ impl UndoManager {
             panic.run(|| self.doc.commit_pending_once());
         }
         if let Some((popped, pushed)) = hooks {
-            // What the hooks commit is delivered after both of them.
+            // What the hooks commit is an edit, even if this undo runs in a subscriber of
+            // another undo.
+            let _no_reply = reply::reply_scope(None);
+            // It is delivered after both of them.
             let running = doc.observer.run_hooks();
             if let Some((on_pop, (span, meta))) = popped {
                 panic.run(|| on_pop(kind, span, meta));

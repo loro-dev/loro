@@ -11,10 +11,20 @@
 //! with that the next event.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The manager whose undo/redo caused a change: the address of its state.
+/// The manager whose undo/redo caused a change. Not its address: a new manager could get that
+/// of a dropped one whose events are still on their way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UndoneBy(pub(crate) usize);
+pub(crate) struct UndoneBy(usize);
+
+impl UndoneBy {
+    /// The mark of a new manager.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[cfg(loom)]
 loom::thread_local!(static REPLYING_TO: Cell<Option<UndoneBy>> = Cell::new(None));
