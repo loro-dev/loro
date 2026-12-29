@@ -1,5 +1,54 @@
 # loro-crdt-map
 
+## 1.21.4
+
+### Patch Changes
+
+- 934e136: Fix deadlocks when callbacks use the document, and undo racing with other threads (Rust and
+  the native bindings; JavaScript runs on one thread).
+
+  - Callbacks of `import`, `checkout`, `undo` and `redo` run after the document is released. Using
+    the document in one could hang forever, even on one thread.
+  - A delivery no longer waits for a callback on another thread, and events arrive in the order of
+    the changes. `commit()` can return before its event is delivered if another thread is in a
+    callback of the document. The event goes to those who were subscribed when it returned.
+  - `undo()` no longer fails when another thread commits or changes the peer id at the same moment.
+  - Text or list edits that a subscriber makes in reply to an undo or redo no longer make later
+    undos and redos change the wrong positions.
+  - A callback that panics during an undo no longer loses the redo step.
+  - Commits made while another thread runs `diff()` no longer lose their events, and no longer wait
+    for seconds if that thread calls it in a loop.
+  - `pause()`, grouping and the other undo settings apply to exactly the edits made before or after
+    them, also with several threads.
+  - `set_peer_id()` commits pending edits first. What a subscriber writes in reply to that commit
+    keeps the old peer id.
+
+- 0037a6c: perf: commits with a subscriber or an undo manager, imports with a subscriber, undo and redo do less work per event
+- 5e38e68: `VersionVector.encode()` now writes entries in ascending numeric peer ID order.
+  The same entries produce the same bytes after snapshot import or update replay.
+  Older encodings still decode, but re-encoding them may change their byte order.
+- f8605f7: Clarify in the JS API docs that `importBatch()` can throw after importing valid updates. Show how to use `importBatchDetailed()` to identify individual failures and batch rollbacks.
+- f7b262a: fix: `export`, `import`, `checkout` and other calls that commit first no longer hang when a subscriber writes a new value for every event, and commits no longer crawl while a callback waits for a lock that the committing thread holds
+- 2012f0c: Fix wrong reads and failed edits when several threads use a document (Rust and the native
+  bindings), and a panic in JSONPath.
+
+  - While one thread ran `diff()`, `fork_at()` or some exports, other threads could read the
+    content of an old version, and `fork()` could copy it. They now wait for the operation.
+  - `revert_to()` and `apply_diff()` keep other threads' edits out while they run. `revert_to()`
+    could fail, panic or change the wrong positions, and a failed `apply_diff()` could leave a part
+    of the diff behind. Called in a pre-commit callback, they return an error.
+  - A JSONPath query that needs something that is not implemented (`match()`, `search()`, the
+    children of a tree) returns an error instead of a panic. Rust also gets `try_jsonpath_parsed()`.
+
+- dcf4416: Fix `revertTo()` on trees writing about twice as many ops each time, once a node had been
+  created or deleted since the target version.
+
+  - `revertTo()` and `diff()` now compare the two versions of a tree directly. Nodes that existed
+    only between them are left out, and each other node changes at most once. A deleted child that
+    comes back with its parent, and that the target does not have, is still created and deleted.
+  - Deleting a subtree is reported and written as one deletion of its root.
+  - `revertTo()` restores the order of siblings that have the same fractional index.
+
 ## 1.21.3
 
 ### Patch Changes
