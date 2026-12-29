@@ -191,8 +191,10 @@ edge case. Important current limits are:
 - `diff()` and multi-container undo/revert preserve parent-before-child ordering, but
   independent containers at the same depth can appear in a different order than
   Rust's internal `FxHashMap` iteration.
-- `subscribeJsonpath()` deliberately uses conservative NFA invalidation, so its
-  callback can have false positives (never false negatives).
+- `subscribeJsonpath()` uses conservative event-path invalidation matching Rust's
+  implementation, so its callback can have false positives and can miss mutations
+  inside nested filter predicates (for example, `$.items[?@.nested.flag == true].title`
+  when `nested.flag` changes).
 - `JSONPath` mirrors Rust's current unimplemented errors for `match()`, `search()`,
   and tree length/traversal.
 
@@ -219,6 +221,10 @@ can read differently after the upgrade:
   resolves one character earlier, whatever the characters are (on `abc`, the end
   cursor is at 3 in 0.2 and 2 in 0.3; a side-1 cursor on `b` at 2 and 1). Other
   cursors resolve as before. Get new cursors from the upgraded document.
+- **`LoroTreeNode` nullable return types.** To match `loro-crdt` WASM,
+  `children()`, `index()`, and `getLastMoveId()` now return `| undefined` when a
+  node has no children, is deleted, or is missing. Update strict TypeScript
+  callers to handle `undefined` explicitly.
 
 Documents also edited by `loro-crdt` peers already disagreed with Rust in these cases;
 0.3 makes them agree.

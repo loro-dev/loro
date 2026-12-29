@@ -249,6 +249,7 @@ export interface RestoreLogEntry {
   readonly key?: string;
   readonly elemId?: { readonly peer: bigint; readonly lamport: number };
   readonly treeId?: TreeID;
+  readonly styleStartId?: CodecId;
 }
 
 export interface RestoreLog {

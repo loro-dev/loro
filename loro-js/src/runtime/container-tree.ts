@@ -224,18 +224,14 @@ export function containerToTreeSlice(
   }
   const parsed = parseContainerTreeOptions(options, false);
   assertAttached(container, "toContainerTreeSlice");
-  const raw =
-    container instanceof LoroMovableList
-      ? container._rawValues()
-      : container._visibleElements().map((element) => element.value);
-  const totalLength = raw.length;
+  const totalLength = container.length;
   const clampedStart = Math.min(start, totalLength);
   const clampedEnd = Math.min(end, totalLength);
   const items =
     clampedStart >= clampedEnd
       ? []
-      : raw
-          .slice(clampedStart, clampedEnd)
+      : container
+          ._rawValuesRange(clampedStart, clampedEnd)
           .map((item) => readValueOrContainer(item, parsed.text === "delta", 1));
   return {
     cid: container.id,

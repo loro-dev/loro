@@ -393,17 +393,31 @@ export class ProvenancePair {
   readonly positions = new ProvenanceCore();
   /** Marks relinquished as equal-value duplicates (`idLpKey(op)` -> lamport). */
   readonly relinquished = new Map<string, number>();
+  /** Restored text-style start anchors per container for indexed undo style queries. */
+  readonly #restoredStylesByCid = new Map<
+    ContainerID,
+    { readonly startId: CodecId; readonly written: IdLp }[]
+  >();
 
   clear(): void {
     this.values.clear();
     this.positions.clear();
     this.relinquished.clear();
+    this.#restoredStylesByCid.clear();
   }
 
   recordLog(log: RestoreLog): void {
     for (const entry of log.entries) {
       if (entry.valueRestoredFrom !== undefined) {
         this.values.record(entry.written, entry.valueRestoredFrom);
+        if (entry.targetKind === "text-style" && entry.styleStartId !== undefined) {
+          let list = this.#restoredStylesByCid.get(entry.cid);
+          if (list === undefined) {
+            list = [];
+            this.#restoredStylesByCid.set(entry.cid, list);
+          }
+          list.push({ startId: entry.styleStartId, written: entry.written });
+        }
       }
       if (entry.posRestoredFrom !== undefined) {
         this.positions.record(entry.written, entry.posRestoredFrom);
@@ -414,23 +428,50 @@ export class ProvenancePair {
     }
   }
 
+  restoredStyleStartIds(
+    cid: ContainerID,
+  ): readonly { readonly startId: CodecId; readonly written: IdLp }[] {
+    return this.#restoredStylesByCid.get(cid) ?? [];
+  }
+
   prune(earliestLamport: number): void {
     this.values.prune(earliestLamport);
     this.positions.prune(earliestLamport);
     if (earliestLamport === Infinity) {
       this.relinquished.clear();
-    } else if (this.relinquished.size >= 64) {
-      for (const [k, lp] of this.relinquished) {
-        if (lp < earliestLamport) this.relinquished.delete(k);
+      this.#restoredStylesByCid.clear();
+    } else {
+      if (this.relinquished.size >= 64) {
+        for (const [k, lp] of this.relinquished) {
+          if (lp < earliestLamport) this.relinquished.delete(k);
+        }
+      }
+      for (const [cid, list] of this.#restoredStylesByCid) {
+        if (list.length === 0) {
+          this.#restoredStylesByCid.delete(cid);
+          continue;
+        }
+        const kept = list.filter(
+          (entry) =>
+            entry.written.lamport >= earliestLamport ||
+            this.values.effectiveOp(entry.written) !== entry.written,
+        );
+        if (kept.length === 0) this.#restoredStylesByCid.delete(cid);
+        else if (kept.length !== list.length) this.#restoredStylesByCid.set(cid, kept);
       }
     }
   }
 
   estimatedBytes(): number {
+    let styleBytes = 0;
+    for (const [cid, list] of this.#restoredStylesByCid) {
+      styleBytes += 32 + cid.length * 2 + list.length * 48;
+    }
     return (
       this.values.estimatedBytes() +
       this.positions.estimatedBytes() +
-      this.relinquished.size * 32
+      this.relinquished.size * 32 +
+      styleBytes
     );
   }
 }

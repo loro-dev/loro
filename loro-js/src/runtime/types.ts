@@ -106,6 +106,11 @@ export type Value =
   | readonly Value[]
   | undefined;
 
+export type ValueWithContainerID = {
+  cid: ContainerID;
+  value: Value;
+};
+
 export type Delta<T> =
   | { readonly insert: T; readonly attributes?: Readonly<Record<string, Value>> }
   | { readonly delete: number }

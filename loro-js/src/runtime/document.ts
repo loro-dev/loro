@@ -107,6 +107,7 @@ import {
 import {
   compileJsonPathEventMatcher,
   evaluateJsonPath,
+  LORO_JSONPATH_DOC_ROOT,
   type JsonPathDocRoot,
 } from "./jsonpath";
 import {
@@ -373,6 +374,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #dependencyVersionCache = new WeakMap<DecodedChange, ReadonlyMap<bigint, number>>();
   #mapOperationHistory = new Map<string, Map<string, IndexedSubjectHistory>>();
   #containersWithOperations = new Set<string>();
+  #parentEdges = new Map<string, CodecContainerId>();
   #containerKeys = new WeakMap<CodecContainerId, string>();
   #pendingHistory = new Map<string, HistoryRecord>();
   #deferredSnapshotHistory: DeferredSnapshotHistory | undefined;
@@ -711,11 +713,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const savedPending =
       priorPending !== undefined && priorPending.operations.length > 0
         ? {
-            id: { ...priorPending.id },
-            dependencies: priorPending.dependencies.slice(),
-            lamport: priorPending.lamport,
             keys: priorPending.keys.slice(),
-            operations: priorPending.operations.slice(),
+            operations: priorPending.operations.map(clonePendingOperation),
             operationLength: priorPending.operationLength,
           }
         : undefined;
@@ -732,28 +731,49 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       this.#rebuildFromHistory(savedBaseVersion);
       if (savedPending !== undefined) {
-        this.#applyChange(
-          {
-            id: savedPending.id,
-            dependencies: savedPending.dependencies,
-            lamport: savedPending.lamport,
-            timestamp: 0n,
-            message: undefined,
-            operations: savedPending.operations,
-          },
-          savedPending.keys,
-        );
         const restored = this.#ensurePending();
-        restored.operations.push(...savedPending.operations);
-        restored.operationLength = savedPending.operationLength;
         for (const key of savedPending.keys) {
           if (!restored.keyIndices.has(key)) {
             restored.keyIndices.set(key, restored.keys.length);
             restored.keys.push(key);
           }
         }
+        const recordEvents = this.#hasEventSubscribers();
         for (const op of savedPending.operations) {
-          restored.changedContainers.add(formatContainerId(op.container));
+          const container = this.#getOrCreateContainer(op.container);
+          this.#captureUndoBeforeOp(restored, container, op);
+          restored.operations.push(op);
+          restored.operationLength += op.length;
+          restored.changedContainers.add(container.id);
+          restored.causalVersion.set(
+            restored.id.peer,
+            Math.max(restored.causalVersion.get(restored.id.peer) ?? 0, op.counter),
+          );
+          const finishEvent = this.#prepareEvent(
+            restored,
+            container,
+            op,
+            restored.id,
+            restored.causalVersion,
+          );
+          this.#applyOperation(
+            op,
+            restored.keys,
+            restored.id,
+            restored.lamport,
+            restored.causalVersion,
+            container,
+            container instanceof LoroMovableList && recordEvents
+              ? this.#movableEvents(restored, container)
+              : undefined,
+            true,
+            recordEvents ? restored : undefined,
+          );
+          this.#markDeferredDirty(container.id);
+          finishEvent?.();
+        }
+        if (restored.operationLength !== savedPending.operationLength) {
+          throw new Error("rollback restored pending operation length mismatch");
         }
       }
       throw error;
@@ -937,15 +957,23 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     return this.#isClearedForSnapshot(container);
   }
 
+  #isRootHidden(cid: ContainerID, container = this.#roots.get(cid)): boolean {
+    if (!this.#deletedRootContainers.has(cid)) return false;
+    return container === undefined || this.#isClearedForVisibility(container);
+  }
+
+  #visibleRoots(): Map<ContainerID, LoroContainer> {
+    const visible = new Map<ContainerID, LoroContainer>();
+    for (const [cid, container] of this.#roots) {
+      if (!this.#isRootHidden(cid, container)) visible.set(cid, container);
+    }
+    return visible;
+  }
+
   #rootByName(name: string): LoroContainer | undefined {
     let found: LoroContainer | undefined;
     for (const [cid, container] of this.#roots) {
-      if (
-        this.#deletedRootContainers.has(cid) &&
-        this.#isClearedForVisibility(container)
-      ) {
-        continue;
-      }
+      if (this.#isRootHidden(cid, container)) continue;
       if (container._codecId?.kind === "root" && container._codecId.name === name) {
         found = container;
       }
@@ -956,12 +984,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #rootsByName(): Map<string, LoroContainer> {
     const out = new Map<string, LoroContainer>();
     for (const [cid, container] of this.#roots) {
-      if (
-        this.#deletedRootContainers.has(cid) &&
-        this.#isClearedForVisibility(container)
-      ) {
-        continue;
-      }
+      if (this.#isRootHidden(cid, container)) continue;
       if (container._codecId?.kind === "root") {
         out.set(container._codecId.name, container);
       }
@@ -985,7 +1008,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     options: CommitOptions,
     preserveOptionsOnEmpty: boolean,
     replyTokenForSubscribers?: number,
-  ): void {
+    captureCallbackErrors = false,
+  ): { readonly error: unknown } | undefined {
     if (this.#committing) return;
     const pending = this.#pending;
     if (pending === undefined || pending.operations.length === 0) {
@@ -1139,7 +1163,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         capture(() => listener(localUpdateBytes.slice()));
       }
     }
-    if (hasError) throw firstError;
+    if (hasError) {
+      if (captureCallbackErrors) return { error: firstError };
+      throw firstError;
+    }
+    return undefined;
   }
 
   getPendingTxnLength(): number {
@@ -1674,7 +1702,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     };
   }
 
-  /** Imports every blob or, when one fails, none of them. */
+  /**
+   * Imports a batch of blobs. Independent per-blob validation failures retain
+   * valid blobs and emit their events before rethrowing; a failed closing
+   * checkout or state application rolls back the entire batch with no events.
+   */
   importBatch(blobs: readonly Uint8Array[]): ImportStatus {
     if (blobs.length === 0) return { success: new Map(), pending: null };
     if (blobs.length === 1) return this.import(blobs[0]!);
@@ -1690,10 +1722,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (detail.rollbackError !== null) {
       throw new Error(detail.rollbackError);
     }
+    emit();
     if (lastError !== undefined) {
       throw lastError;
     }
-    emit();
     return detail.status;
   }
 
@@ -1707,13 +1739,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       };
     }
     if (blobs.length === 1) {
+      this.#commit({}, true);
+      let imported: { status: ImportStatus; emit: () => void };
       try {
-        const status = this.import(blobs[0]!);
-        return {
-          blobs: [{ type: "imported", status }],
-          status: { success: status.success, pending: this.#pendingStatusOrNull() },
-          rollbackError: null,
-        };
+        imported = this.#atomically(() => this.#importBlob(blobs[0]!));
       } catch (error) {
         return {
           blobs: [{ type: "failed", error: errorMessage(error) }],
@@ -1721,6 +1750,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           rollbackError: null,
         };
       }
+      imported.emit();
+      return {
+        blobs: [{ type: "imported", status: imported.status }],
+        status: {
+          success: imported.status.success,
+          pending: this.#pendingStatusOrNull(),
+        },
+        rollbackError: null,
+      };
     }
     const outcomes = new Array<ImportBlobOutcome | undefined>(blobs.length);
     const decoded: { index: number; data: DecodedImportData }[] = [];
@@ -2081,23 +2119,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   toContainerTree<A extends [options?: DocumentContainerTreeOptions]>(
     ...args: A
   ): DocumentContainerTree<A[0]> {
-    const visible = new Map<ContainerID, LoroContainer>();
-    for (const [cid, container] of this.#roots) {
-      if (!this.#deletedRootContainers.has(cid)) visible.set(cid, container);
-    }
     return documentToContainerTree(
-      visible,
+      this.#visibleRoots(),
       this.#hideEmptyRoots,
       args[0],
     ) as DocumentContainerTree<A[0]>;
   }
 
   toContainerTreeJson(options?: DocumentContainerTreeOptions): string {
-    const visible = new Map<ContainerID, LoroContainer>();
-    for (const [cid, container] of this.#roots) {
-      if (!this.#deletedRootContainers.has(cid)) visible.set(cid, container);
-    }
-    return documentToContainerTreeJson(visible, this.#hideEmptyRoots, options);
+    return documentToContainerTreeJson(
+      this.#visibleRoots(),
+      this.#hideEmptyRoots,
+      options,
+    );
   }
 
   toJsonWithReplacer(
@@ -2885,11 +2919,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     container: LoroContainer,
     hiddenNodes: Map<LoroTree, Map<string, boolean>> = new Map(),
   ): boolean {
+    let depth = 0;
+    let seen: Set<LoroContainer> | undefined;
     for (let current: LoroContainer | undefined = container; current !== undefined; ) {
+      depth += 1;
+      if (depth > 32) {
+        seen ??= new Set();
+        if (seen.has(current)) return false;
+        seen.add(current);
+      }
       const id = current._codecId;
       if (id?.kind === "root" && !isMergeableContainerId(id)) {
         const formatted = formatContainerId(id);
-        return this.#roots.has(formatted) && !this.#deletedRootContainers.has(formatted);
+        return this.#roots.has(formatted) && !this.#isRootHidden(formatted, current);
       }
       if (this._isContainerDeleted(current)) return false;
       const parent = current.parent();
@@ -3479,8 +3521,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #peekDiffContainer(id: ContainerID): Container | undefined {
     const parsed = parseContainerId(id);
     if (parsed.kind === "root" && !isMergeableContainerId(parsed)) {
-      if (this.#deletedRootContainers.has(id)) return undefined;
-      return this.#roots.get(id) as Container | undefined;
+      const existing = this.#roots.get(id);
+      if (existing === undefined || this.#isRootHidden(id, existing)) return undefined;
+      return existing as Container;
     }
     const existing = this.getContainerById(id);
     return existing !== undefined &&
@@ -4428,7 +4471,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
   JSONPath(path: string): unknown[] {
     const docRoot: JsonPathDocRoot = {
-      kind: "loro-doc-root",
+      [LORO_JSONPATH_DOC_ROOT]: true,
       getRoots: () => [...this.#rootsByName().values()],
       getRootByKey: (key) => this.#rootsByName().get(key),
       toJSON: () => this.toJSON(),
@@ -4633,11 +4676,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
    */
   _isContainerUnreachable(container: LoroContainer): boolean {
     let last: LoroContainer = container;
+    let depth = 0;
+    let seen: Set<LoroContainer> | undefined;
     for (
       let current: LoroContainer | undefined = container;
       current !== undefined;
       current = current.parent()
     ) {
+      depth += 1;
+      if (depth > 32) {
+        seen ??= new Set();
+        if (seen.has(current)) return true;
+        seen.add(current);
+      }
       last = current;
       if (this._isContainerDeleted(current)) return true;
       const binding = current._parentLink?.binding;
@@ -4782,17 +4833,25 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   _containerPresence(cid: ContainerID): UndoPresence {
     const parsed = parseContainerId(cid);
     if (parsed.kind === "root" && !isMergeableContainerId(parsed)) {
-      return this.#deletedRootContainers.has(cid) ? "gone" : "alive";
+      return this.#isRootHidden(cid) ? "gone" : "alive";
     }
     const container = this.getContainerById(cid);
     if (container === undefined) return "gone";
     let hidden = false;
     let last: LoroContainer = container;
+    let depth = 0;
+    let seen: Set<LoroContainer> | undefined;
     for (
       let current: LoroContainer | undefined = container;
       current !== undefined;
       current = current.parent()
     ) {
+      depth += 1;
+      if (depth > 32) {
+        seen ??= new Set();
+        if (seen.has(current)) return "gone";
+        seen.add(current);
+      }
       last = current;
       const parent = current.parent();
       const binding: ReturnType<typeof recoverParentBinding> =
@@ -5498,7 +5557,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     key: string,
     value: Value,
     expand?: TextStyleExpand,
-  ): IdLp | undefined {
+  ): { readonly written: IdLp; readonly startId: CodecId } | undefined {
     const bounds = text._undoMarkEntityBounds(start, end);
     if (bounds === undefined) return undefined;
     const pending = this.#ensurePending();
@@ -5518,8 +5577,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     );
     this.#appendAndApply(text, { type: "text-mark-end" }, 1);
     return {
-      peer: pending.id.peer,
-      lamport: pending.lamport + op.counter - pending.id.counter,
+      written: {
+        peer: pending.id.peer,
+        lamport: pending.lamport + op.counter - pending.id.counter,
+      },
+      startId: { peer: pending.id.peer, counter: op.counter },
     };
   }
 
@@ -5628,6 +5690,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   ): {
     readonly restoreLog: RestoreLog;
     readonly newCopies: [ContainerID, ContainerID][];
+    readonly callbackError: { readonly error: unknown } | undefined;
   } {
     // Bug B: pre-check unknown containers BEFORE mutating state.
     for (const [rawCid, d] of decided.diff) {
@@ -5952,9 +6015,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
 
     // Bug E: keep step's own commit outside #activeUndoReplyToken; scope token strictly to subscriber delivery.
-    this.#commit({ origin: "undo" }, false, replyToken);
+    const callbackError = this.#commit({ origin: "undo" }, false, replyToken, true);
 
-    return { restoreLog, newCopies };
+    return { restoreLog, newCopies, callbackError };
   }
 
   _transformUndoCursor(
@@ -6812,10 +6875,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     const container = this.#getOrCreateContainer(id);
     if (id.kind === "root" && !isMergeableContainerId(id)) {
-      const formatted = formatContainerId(id);
-      if (!this.#deletedRootContainers.has(formatted)) {
-        this.#roots.set(formatted, container);
-      }
+      this.#roots.set(formatContainerId(id), container);
     }
     return container;
   }
@@ -6850,9 +6910,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const cid = formatContainerId(id);
       const roots = this.#roots;
       const previous = roots.get(cid);
-      if (!this.#deletedRootContainers.has(cid)) {
-        roots.set(cid, container);
-      }
+      roots.set(cid, container);
       this.#importUndo?.push(() => {
         if (previous === undefined) roots.delete(cid);
         else roots.set(cid, previous);
@@ -7051,6 +7109,13 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       throw new Error("container is detached");
     if (!this.#purgeScope?.has(container.id) && this._isContainerUnreachable(container)) {
       throw new Error(`Container ${container.id} has been deleted`);
+    }
+    if (
+      container._codecId.kind === "root" &&
+      !isMergeableContainerId(container._codecId) &&
+      !this.#roots.has(container.id)
+    ) {
+      this.#roots.set(container.id, container);
     }
     this._ensureContainerHydrated(container);
     const pending = this.#ensurePending();
@@ -7752,6 +7817,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       dependencyVersionCache: this.#dependencyVersionCache,
       mapOperationHistory: this.#mapOperationHistory,
       containersWithOperations: this.#containersWithOperations,
+      parentEdges: this.#parentEdges,
       pendingHistory: new Map(this.#pendingHistory),
       seenCommittedPeers: new Set(this.#seenCommittedPeers),
       deferredSnapshotHistory: this.#deferredSnapshotHistory,
@@ -7787,6 +7853,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         checkpoint.historyEndByPeer.clear();
         checkpoint.mapOperationHistory.clear();
         checkpoint.containersWithOperations.clear();
+        checkpoint.parentEdges.clear();
       }
     } else {
       for (let index = undo.length - 1; index >= 0; index -= 1) undo[index]!();
@@ -7801,6 +7868,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     this.#dependencyVersionCache = checkpoint.dependencyVersionCache;
     this.#mapOperationHistory = checkpoint.mapOperationHistory;
     this.#containersWithOperations = checkpoint.containersWithOperations;
+    this.#parentEdges = checkpoint.parentEdges;
     this.#pendingHistory = checkpoint.pendingHistory;
     this.#seenCommittedPeers = checkpoint.seenCommittedPeers;
     this.#deferredSnapshotHistory = checkpoint.deferredSnapshotHistory;
@@ -9457,6 +9525,20 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
   #indexHistoryOperations(record: HistoryRecord): void {
     const undo = this.#importUndo;
+    const parentEdges = this.#parentEdges;
+    collectCreatedChildren(record, (parent, child) => {
+      if (parent.kind === "root" && !isMergeableContainerId(parent)) return;
+      const childKey = this.#containerKey(child);
+      if (undo) {
+        const had = parentEdges.has(childKey);
+        const previous = parentEdges.get(childKey);
+        undo.push(() => {
+          if (had) parentEdges.set(childKey, previous!);
+          else parentEdges.delete(childKey);
+        });
+      }
+      parentEdges.set(childKey, parent);
+    });
     for (const operation of record.change.operations) {
       const containerKey = this.#containerKey(operation.container);
       if (undo && !this.#containersWithOperations.has(containerKey)) {
@@ -9665,6 +9747,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     this.#dependencyVersionCache = staged.#dependencyVersionCache;
     this.#mapOperationHistory = staged.#mapOperationHistory;
     this.#containersWithOperations = staged.#containersWithOperations;
+    this.#parentEdges = staged.#parentEdges;
     this.#containerKeys = staged.#containerKeys;
     // Pending changes stay pending: their dependencies were already checked
     // against the deferred version (`#historyContainsId`).
@@ -10828,6 +10911,28 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const existing = this.#containers.get(key);
       const existingParent = existing?._parentLink?.container._codecId;
       if (existingParent !== undefined) return existingParent;
+      const indexedParent = this.#parentEdges.get(key);
+      if (indexedParent !== undefined) return indexedParent;
+      if (this.#deferredSnapshotState !== undefined) {
+        const deferredParent = getLazyStateSnapshotContainer(
+          this.#deferredSnapshotState.store,
+          id,
+        )?.wrapper.parent;
+        if (deferredParent !== undefined) return deferredParent;
+      }
+      if (this.#shallowRootStore !== undefined) {
+        const shallowParent = this.#shallowRootEntryIndex().get(key)?.wrapper.parent;
+        if (shallowParent !== undefined) return shallowParent;
+      }
+      if (
+        id.kind === "normal" &&
+        this.#deferredSnapshotHistory !== undefined &&
+        id.counter < (this.#deferredSnapshotHistory.endVersion.get(id.peer) ?? 0)
+      ) {
+        this.#materializeDeferredHistory();
+        const materializedParent = this.#parentEdges.get(key);
+        if (materializedParent !== undefined) return materializedParent;
+      }
       if (this.#pendingHistory.size > 0) {
         const pendingParent = getPendingEdges().get(key);
         if (pendingParent !== undefined) return pendingParent;
@@ -13142,7 +13247,7 @@ function sliceOperation(
         content: {
           ...content,
           position: content.position + from,
-          value: Array.from(content.value).slice(from, to).join(""),
+          value: sliceUnicodeScalars(content.value, from, to, operation.length),
         },
       };
     case "list-insert":
@@ -15555,6 +15660,7 @@ interface ImportCheckpoint {
   dependencyVersionCache: WeakMap<DecodedChange, ReadonlyMap<bigint, number>>;
   mapOperationHistory: Map<string, Map<string, IndexedSubjectHistory>>;
   containersWithOperations: Set<string>;
+  parentEdges: Map<string, CodecContainerId>;
   pendingHistory: Map<string, HistoryRecord>;
   seenCommittedPeers: Set<bigint>;
   deferredSnapshotHistory: DeferredSnapshotHistory | undefined;
@@ -15702,13 +15808,103 @@ function firstRecordMismatch(
     const aSlice = sliceOpIfNeeded(aOp, ctr, len);
     const bSlice = sliceOpIfNeeded(bOp, ctr, len);
     if (!operationEqual(a, b, aSlice, bSlice, jsonLossy)) {
+      return firstOperationMismatch(a, b, aOp, bOp, ctr, len, jsonLossy);
+    }
+    ctr += len;
+  }
+  return undefined;
+}
+
+function clonePendingOperation(operation: DecodedOperation): DecodedOperation {
+  if (
+    operation.content.type === "list-insert" ||
+    operation.content.type === "movable-list-insert"
+  ) {
+    return {
+      ...operation,
+      content: {
+        ...operation.content,
+        values: operation.content.values.slice(),
+      },
+    };
+  }
+  return operation;
+}
+
+function scalarUtf16Offset(
+  str: string,
+  scalarIndex: number,
+  totalScalars: number,
+): number {
+  if (scalarIndex <= 0) return 0;
+  if (str.length === totalScalars) return scalarIndex;
+  let off = 0;
+  for (let i = 0; i < scalarIndex && off < str.length; i += 1) {
+    off += str.codePointAt(off)! > 0xffff ? 2 : 1;
+  }
+  return off;
+}
+
+function sliceUnicodeScalars(
+  str: string,
+  from: number,
+  to: number,
+  totalScalars: number,
+): string {
+  if (str.length === totalScalars) return str.slice(from, to);
+  const utf16From = scalarUtf16Offset(str, from, totalScalars);
+  let utf16To = utf16From;
+  for (let i = from; i < to && utf16To < str.length; i += 1) {
+    utf16To += str.codePointAt(utf16To)! > 0xffff ? 2 : 1;
+  }
+  return str.slice(utf16From, utf16To);
+}
+
+function firstOperationMismatch(
+  aRecord: HistoryRecord,
+  bRecord: HistoryRecord,
+  aOp: DecodedOperation,
+  bOp: DecodedOperation,
+  ctr: number,
+  len: number,
+  jsonLossy: boolean,
+): number {
+  if (
+    !containerIdsEqual(aOp.container, bOp.container) ||
+    aOp.content.type !== bOp.content.type
+  ) {
+    return ctr;
+  }
+  const aFrom = ctr - aOp.counter;
+  const bFrom = ctr - bOp.counter;
+  const ac = aOp.content;
+  const bc = bOp.content;
+  switch (ac.type) {
+    case "text-insert": {
+      const other = bc as typeof ac;
+      if (ac.position + aFrom !== other.position + bFrom) return ctr;
+      let aOff = scalarUtf16Offset(ac.value, aFrom, aOp.length);
+      let bOff = scalarUtf16Offset(other.value, bFrom, bOp.length);
+      for (let i = 0; i < len; i += 1) {
+        const aCp = ac.value.codePointAt(aOff);
+        const bCp = other.value.codePointAt(bOff);
+        if (aCp !== bCp || aCp === undefined || bCp === undefined) return ctr + i;
+        aOff += aCp > 0xffff ? 2 : 1;
+        bOff += bCp > 0xffff ? 2 : 1;
+      }
+      return ctr;
+    }
+    case "list-insert":
+    case "movable-list-insert": {
+      const other = bc as typeof ac;
+      if (ac.position + aFrom !== other.position + bFrom) return ctr;
       for (let i = 0; i < len; i += 1) {
         if (
-          !operationEqual(
-            a,
-            b,
-            sliceOpIfNeeded(aOp, ctr + i, 1),
-            sliceOpIfNeeded(bOp, ctr + i, 1),
+          !changeLoroValuesEqual(
+            aRecord.keys,
+            bRecord.keys,
+            ac.values[aFrom + i]!,
+            other.values[bFrom + i]!,
             jsonLossy,
           )
         ) {
@@ -15717,9 +15913,32 @@ function firstRecordMismatch(
       }
       return ctr;
     }
-    ctr += len;
+    case "text-delete":
+    case "list-delete":
+    case "movable-list-delete": {
+      const other = bc as typeof ac;
+      const aPositive = ac.length >= 0n;
+      const bPositive = other.length >= 0n;
+      for (let i = 0; i < len; i += 1) {
+        const aPos = aPositive ? ac.position : ac.position - (aFrom + i);
+        const bPos = bPositive ? other.position : other.position - (bFrom + i);
+        const aStartCounter =
+          ac.startId.counter + (aPositive ? aFrom + i : aOp.length - (aFrom + i + 1));
+        const bStartCounter =
+          other.startId.counter + (bPositive ? bFrom + i : bOp.length - (bFrom + i + 1));
+        if (
+          aPos !== bPos ||
+          ac.startId.peer !== other.startId.peer ||
+          aStartCounter !== bStartCounter
+        ) {
+          return ctr + i;
+        }
+      }
+      return ctr;
+    }
+    default:
+      return ctr;
   }
-  return undefined;
 }
 
 function operationEqual(

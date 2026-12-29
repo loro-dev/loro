@@ -113,6 +113,20 @@ export class TextStyleIndex<Meta extends IndexedTextStyleMeta> {
     return found;
   }
 
+  /** Visits each style segment overlapping `runs` that has any history for `key`. */
+  visitRunKeyHistories(
+    runs: readonly SequenceIdRun[],
+    key: string,
+    visit: (peer: bigint, start: number, end: number, history: readonly Meta[]) => void,
+  ): void {
+    this.#scanRunSegments(runs, (peer, start, end, segment) => {
+      const history = segment.histories.get(key);
+      if (history !== undefined && history.length > 0) {
+        visit(peer, start, end, history);
+      }
+    });
+  }
+
   /**
    * Sub-runs where `meta` now resolves `key` and changed the resolved value:
    * the elements whose attribute an applied style changes.

@@ -1,6 +1,6 @@
 # `import_batch` Atomicity and the Detached-Mode Invariant
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-29.
 
 `LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) stops the auto-commit txn,
 keeps the txn mutex for the whole critical section, force-detaches with
@@ -346,9 +346,12 @@ through `LoroDoc.#atomically`:
   state, and gets its snapshot entry back.
 - Importing into a pristine document skips the journal: a failure empties it
   again.
-- `import` and `importBatch` emit their event only after the import succeeded,
-  so subscribers and `UndoManager` never see a partial import. A multi-blob
-  batch fails as a whole.
+- `import` emits its event only after the import succeeded, so subscribers and
+  `UndoManager` never see a partial single-blob import. In `importBatch` and
+  `importBatchDetailed`, independent per-blob validation failures retain the
+  other successfully integrated blobs and emit their events (with `importBatch`
+  rethrowing after delivery), while a failed closing checkout or state
+  application rolls back the entire batch and suppresses event delivery.
 - `checkout`/`attach` that fail (for example on a forged op a detached import
   recorded) restore the previous version and attachment instead of leaving the
   document half switched (`#transitionTo`, from loro-dev/loro#1126).

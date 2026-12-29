@@ -91,11 +91,57 @@ function sameFrontiers(a: readonly CodecId[], b: readonly CodecId[]): boolean {
   return true;
 }
 
-function estimateMetaBytes(meta: UndoItemValue): number {
-  let total = 32 + meta.cursors.length * 48;
-  if (typeof meta.value === "string") total += meta.value.length * 2 + 16;
-  else if (meta.value !== null && meta.value !== undefined) total += 24;
+function estimateValueBytes(root: unknown): number {
+  let total = 0;
+  const stack: unknown[] = [root];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (v === null || v === undefined) continue;
+    const t = typeof v;
+    if (t === "string") {
+      total += 24 + (v as string).length * 2;
+      continue;
+    }
+    if (t !== "object") continue;
+    const obj = v as object;
+    if (ArrayBuffer.isView(obj)) {
+      total += 40 + obj.byteLength;
+      continue;
+    }
+    if (obj instanceof ArrayBuffer) {
+      total += 40 + obj.byteLength;
+      continue;
+    }
+    if (seen.has(obj)) continue;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      total += 40 + obj.length * 24;
+      for (let i = obj.length - 1; i >= 0; i -= 1) {
+        stack.push(obj[i]);
+      }
+      continue;
+    }
+    if (obj instanceof Map) {
+      total += 64 + obj.size * 48;
+      for (const [k, val] of obj) {
+        total += typeof k === "string" ? k.length * 2 : 16;
+        stack.push(val);
+      }
+      continue;
+    }
+    const entries = Object.entries(obj as Record<string, unknown>);
+    total += 64 + entries.length * 48;
+    for (const [k, val] of entries) {
+      total += k.length * 2;
+      stack.push(val);
+    }
+  }
   return total;
+}
+
+function estimateMetaBytes(meta: UndoItemValue): number {
+  return 32 + meta.cursors.length * 48 + estimateValueBytes(meta.value);
 }
 
 function estimateItemBytes(item: StackItem): number {
@@ -347,9 +393,10 @@ class UndoStack {
   }
 
   trimToMaxSteps(maxSteps: number): boolean {
+    const limit = Math.max(0, maxSteps);
     let dropped = false;
-    while (this.#size > maxSteps) {
-      this.dropOldest();
+    while (this.#size > limit) {
+      if (this.dropOldest() === undefined) break;
       dropped = true;
     }
     return dropped;
@@ -416,9 +463,27 @@ export class UndoManager {
     this.#replyToken = nextReplyToken++;
     this.#peer = doc.peerIdStr;
     this.#nextCounter = doc._getCounterEnd(doc.peerId);
-    this.#mergeInterval = config.mergeInterval ?? 1000;
-    this.#maxUndoSteps = config.maxUndoSteps ?? 100;
-    this.#maxUndoBytes = config.maxUndoBytes ?? Infinity;
+    const rawMerge = config.mergeInterval;
+    this.#mergeInterval =
+      rawMerge === undefined
+        ? 1000
+        : !Number.isFinite(rawMerge)
+          ? 0
+          : Math.max(0, rawMerge);
+    const rawSteps = config.maxUndoSteps;
+    this.#maxUndoSteps =
+      rawSteps === undefined
+        ? 100
+        : rawSteps === Infinity
+          ? Number.MAX_SAFE_INTEGER
+          : !Number.isFinite(rawSteps)
+            ? 0
+            : Math.max(0, Math.trunc(rawSteps));
+    const rawBytes = config.maxUndoBytes;
+    this.#maxUndoBytes =
+      rawBytes !== undefined && Number.isFinite(rawBytes) && rawBytes >= 0
+        ? Math.trunc(rawBytes)
+        : Infinity;
     this.#onPush = config.onPush;
     this.#onPop = config.onPop;
     for (const prefix of config.excludeOriginPrefixes ?? []) {
@@ -973,11 +1038,15 @@ export class UndoManager {
     this.#pendingReplies = [];
 
     let executed = false;
+    let committed = false;
+    let callbackError: { readonly error: unknown } | undefined;
     let appliedStepDiff: UndoDiffBatch | undefined;
     let newCopies: [ContainerID, ContainerID][] = [];
     let newCounter = endCounter;
     let poppedMeta: UndoItemValue | undefined;
     let nextPushSelection: Cursor[] | undefined;
+    let pushedInfo: { span: CounterSpan; loopCursors: Cursor[] | undefined } | undefined;
+    const opposite = this.#stack(!isUndo);
 
     try {
       const prepared = this.#prepareStep(peerBig, item, remoteDiff);
@@ -998,6 +1067,8 @@ export class UndoManager {
           this.#elementRemap,
           this.#replyToken,
         );
+        committed = true;
+        callbackError = result.callbackError;
         newCopies = result.newCopies;
         this.#provenance.recordLog(result.restoreLog);
         for (const [k, v] of view.map) {
@@ -1046,10 +1117,6 @@ export class UndoManager {
         this.#lastPoppedSelection = transformedCursors;
       }
 
-      const opposite = this.#stack(!isUndo);
-      let pushedInfo:
-        | { span: CounterSpan; loopCursors: Cursor[] | undefined }
-        | undefined;
       if (endCounter !== newCounter) {
         const pushedSpan: CounterSpan = { start: endCounter, end: newCounter };
         const loopCursors = isUndo && opposite.isEmpty ? undefined : nextPushSelection;
@@ -1085,48 +1152,64 @@ export class UndoManager {
         const r = replies[i]!;
         this.#recordReply(r, r.nextCounter);
       }
-
-      // Fire onPop then onPush (outside processingUndo guard, matching Rust).
-      if (this.#onPop !== undefined && poppedMeta !== undefined) {
-        this.#onPop(isUndo, poppedMeta, { start: item.span.start, end: item.span.end });
-      }
-      if (pushedInfo !== undefined && this.#onPush !== undefined) {
-        const currentSpan = opposite.spanFrom(pushedInfo.span.start) ?? pushedInfo.span;
-        const meta = normalizeMeta(
-          this.#onPush(
-            !isUndo,
-            { start: currentSpan.start, end: currentSpan.end },
-            undefined,
-          ),
-        );
-        if (pushedInfo.loopCursors !== undefined) {
-          opposite.setMeta(
-            { value: meta.value, cursors: [...pushedInfo.loopCursors] },
-            currentSpan,
-          );
-        } else {
-          opposite.setMeta(meta, currentSpan);
-        }
-      }
-      this.#shrinkToFit();
-      this.#reconcileTables();
-      return executed;
     } catch (error) {
       this.#processingUndo = false;
       this.#processingInverses = undefined;
       this.#processingStepEndCounter = undefined;
       this.#pendingReplies = [];
-      this.#elementRemap.endStep(false);
-      // Unknown-container errors consume the step (context/unknown-containers.md).
-      const isUnknownErr =
-        error instanceof Error &&
-        (error.message.includes("Unknown") ||
-          error.message.includes("unknown container"));
-      if (!isUnknownErr) {
-        source.restorePopped(item, remoteDiff);
+      if (!committed) {
+        this.#elementRemap.endStep(false);
+        // Unknown-container errors consume the step (context/unknown-containers.md).
+        const isUnknownErr =
+          error instanceof Error &&
+          (error.message.includes("Unknown") ||
+            error.message.includes("unknown container"));
+        if (!isUnknownErr) {
+          source.restorePopped(item, remoteDiff);
+        }
       }
       throw error;
     }
+
+    // Post-commit callbacks run outside rollback: once the undo committed and
+    // moved onto the opposite stack, callback errors must preserve that transition.
+    let firstPostError: { readonly error: unknown } | undefined = callbackError;
+    try {
+      if (this.#onPop !== undefined && poppedMeta !== undefined) {
+        try {
+          this.#onPop(isUndo, poppedMeta, { start: item.span.start, end: item.span.end });
+        } catch (error) {
+          firstPostError ??= { error };
+        }
+      }
+      if (pushedInfo !== undefined && this.#onPush !== undefined) {
+        try {
+          const currentSpan = opposite.spanFrom(pushedInfo.span.start) ?? pushedInfo.span;
+          const meta = normalizeMeta(
+            this.#onPush(
+              !isUndo,
+              { start: currentSpan.start, end: currentSpan.end },
+              undefined,
+            ),
+          );
+          if (pushedInfo.loopCursors !== undefined) {
+            opposite.setMeta(
+              { value: meta.value, cursors: [...pushedInfo.loopCursors] },
+              currentSpan,
+            );
+          } else {
+            opposite.setMeta(meta, currentSpan);
+          }
+        } catch (error) {
+          firstPostError ??= { error };
+        }
+      }
+    } finally {
+      this.#shrinkToFit();
+      this.#reconcileTables();
+    }
+    if (firstPostError !== undefined) throw firstPostError.error;
+    return executed;
   }
 
   #chainProcessingInverses(start: number, end: number): LocalInverse | undefined {
@@ -1333,11 +1416,11 @@ export class UndoManager {
     }
     if (this.#maxUndoBytes !== Infinity) {
       while (this.#undo.length > 0 && this.usedBytes() > this.#maxUndoBytes) {
-        this.#undo.dropOldest();
+        if (this.#undo.dropOldest() === undefined) break;
         this.#provenanceDirty = true;
       }
       while (this.#redo.length > 0 && this.usedBytes() > this.#maxUndoBytes) {
-        this.#redo.dropOldest();
+        if (this.#redo.dropOldest() === undefined) break;
         this.#provenanceDirty = true;
       }
     }

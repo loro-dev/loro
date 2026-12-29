@@ -53,6 +53,7 @@ import type {
   TreeNodeShallowValue,
   TreeNodeValue,
   Value,
+  ValueWithContainerID,
 } from "./types";
 
 export type RuntimeValue =
@@ -333,8 +334,8 @@ export class LoroMap<
     );
   }
 
-  getDeepValueWithID(): unknown {
-    return containerDeepValueWithId(this);
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
   }
 
   toContainerTree<A extends [options?: ContainerTreeOptions]>(
@@ -531,8 +532,8 @@ export class LoroList<T = unknown> extends LoroContainer {
     return this._visibleElements().map((element) => runtimeValueToShallow(element.value));
   }
 
-  getDeepValueWithID(): unknown {
-    return containerDeepValueWithId(this);
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
   }
 
   getRangeValue(start: number, end: number): Value[] {
@@ -547,16 +548,25 @@ export class LoroList<T = unknown> extends LoroContainer {
     );
   }
 
-  getRangeDeepValueWithID(start: number, end: number): unknown[] {
+  getRangeDeepValueWithID(start: number, end: number): (ValueWithContainerID | Value)[] {
     const length = this.length;
     const from = Math.max(0, Math.min(length, Math.trunc(start)));
     const to = Math.max(0, Math.min(length, Math.trunc(end)));
     if (from >= to) return [];
-    return this._valuesRange(from, to).map((value) =>
-      runtimeValueDeepWithId(value as RuntimeValue),
+    return this._valuesRange(from, to).map(
+      (value) =>
+        runtimeValueDeepWithId(value as RuntimeValue) as ValueWithContainerID | Value,
     );
   }
 
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    this: LoroMovableList<T>,
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "MovableList" }>;
+  toContainerTree<A extends [options?: ContainerTreeOptions]>(
+    this: LoroList<T>,
+    ...args: A
+  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "List" }>;
   toContainerTree<A extends [options?: ContainerTreeOptions]>(
     ...args: A
   ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "List" | "MovableList" }> {
@@ -584,6 +594,11 @@ export class LoroList<T = unknown> extends LoroContainer {
   _visibleElementsRange(start: number, end: number): SequenceElement[] {
     this._ensureHydrated();
     return this._sequence.visibleRange(start, end);
+  }
+
+  _rawValuesRange(start: number, end: number): RuntimeValue[] {
+    this._ensureHydrated();
+    return this._sequence.visibleRange(start, end).map((element) => element.value);
   }
 
   _valuesRange(start: number, end: number): unknown[] {
@@ -1801,8 +1816,8 @@ export class LoroText extends LoroContainer {
     return this.toString();
   }
 
-  getDeepValueWithID(): unknown {
-    return containerDeepValueWithId(this);
+  getDeepValueWithID(): { cid: ContainerID; value: string } {
+    return containerDeepValueWithId(this) as { cid: ContainerID; value: string };
   }
 
   toContainerTree<A extends [options?: ContainerTreeOptions]>(
@@ -1996,6 +2011,32 @@ export class LoroText extends LoroContainer {
   _styleAt(startId: CodecId): TextStyle | undefined {
     const anchor = this._sequence.findById(startId)?.anchor;
     return anchor === undefined || anchor.isEnd ? undefined : anchor.style;
+  }
+
+  _stylesInLamportRange(
+    peer: bigint,
+    firstLamport: number,
+    lastLamport: number,
+  ): TextStyle[] {
+    if (firstLamport > lastLamport || this._styleIndex.isEmpty) return [];
+    const starts = this.#anchorStarts.get(peer);
+    if (starts === undefined || starts.length === 0) return [];
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const style = this._styleAt({ peer, counter: starts[middle]! });
+      if (style === undefined || style.lamport < firstLamport) low = middle + 1;
+      else high = middle;
+    }
+    const output: TextStyle[] = [];
+    for (let index = low; index < starts.length; index += 1) {
+      const style = this._styleAt({ peer, counter: starts[index]! });
+      if (style === undefined) continue;
+      if (style.lamport > lastLamport) break;
+      output.push(style);
+    }
+    return output;
   }
 
   /**
@@ -2692,15 +2733,6 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
     return this._rawValues().map((value) => runtimeValueToShallow(value));
   }
 
-  override toContainerTree<A extends [options?: ContainerTreeOptions]>(
-    ...args: A
-  ): Extract<ContainerNode<ContainerTreeText<A[0]>>, { type: "MovableList" }> {
-    return containerToTree(this, args[0]) as Extract<
-      ContainerNode<ContainerTreeText<A[0]>>,
-      { type: "MovableList" }
-    >;
-  }
-
   override insert(pos: number, value: T): void {
     this._validateInsertPosition(pos);
     if (isContainer(value))
@@ -2870,6 +2902,12 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
 
   override _visibleElementAt(): never {
     throw new Error("LoroMovableList has no element sequence; use _state");
+  }
+
+  override _rawValuesRange(start: number, end: number): RuntimeValue[] {
+    if (this._doc === undefined) return this._detachedValues.slice(start, end);
+    this._ensureHydrated();
+    return this._state.visibleElementsRange(start, end).map((element) => element.value);
   }
 
   override _valuesRange(start: number, end: number): unknown[] {
@@ -3290,8 +3328,8 @@ export class LoroTree<
     );
   }
 
-  getDeepValueWithID(): unknown {
-    return containerDeepValueWithId(this);
+  getDeepValueWithID(): ValueWithContainerID {
+    return containerDeepValueWithId(this) as ValueWithContainerID;
   }
 
   toContainerTree<A extends [options?: ContainerTreeOptions]>(

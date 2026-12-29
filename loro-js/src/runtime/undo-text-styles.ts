@@ -1,4 +1,6 @@
+import type { Id as CodecId } from "../codec/types";
 import { LoroText, type TextStyle } from "./containers";
+import type { SequenceIdRun } from "./sequence-index";
 import type { ContainerID, Value } from "./types";
 import {
   idLpKey,
@@ -26,7 +28,7 @@ export interface TextStyleApplyHost {
     key: string,
     value: Value,
     expand?: "before" | "after" | "both" | "none",
-  ): IdLp | undefined;
+  ): { readonly written: IdLp; readonly startId: CodecId } | undefined;
 }
 
 export class DeferredStyles {
@@ -99,14 +101,15 @@ function applyMarks(
     const end = Math.max(start, Math.min(mark.end, len));
     if (start >= end) continue;
     const expand = mark.expand ?? doc._styleExpand(mark.key);
-    const written = doc._applyRawUndoMark(text, start, end, mark.key, mark.value, expand);
-    if (written !== undefined && mark.restoredFrom !== undefined) {
+    const applied = doc._applyRawUndoMark(text, start, end, mark.key, mark.value, expand);
+    if (applied !== undefined && mark.restoredFrom !== undefined) {
       restoreLog.entries.push({
-        written,
+        written: applied.written,
         valueRestoredFrom: mark.restoredFrom,
         targetKind: "text-style",
         cid,
         key: mark.key,
+        styleStartId: applied.startId,
       });
     }
   }
@@ -289,53 +292,93 @@ export function restyleTextDiffs(
     if (!(container instanceof LoroText)) continue;
     if (!container._hasAnyStyles()) continue;
 
-    const marksByKey = new Map<string, UndoTextStyleMark[]>();
-    const len = container.length;
-    container._visitVisibleStyleRuns(0, len, (start, end, histories) => {
-      if (histories === undefined) return;
-      for (const [key, history] of histories) {
-        if (history.length === 0) continue;
-        const winner = history[history.length - 1]!;
-        const match = ownership.effectiveStyleOp(winner);
-        if (match.kind !== "in-step" && match.kind !== "restored") continue;
-        const surviving = findSurvivingStyle(history, winner, match, ownership);
-        const targetValue = (surviving?.value ?? null) as Value;
-        const winnerId: IdLp = {
-          peer: winner.startId.peer,
-          lamport: winner.lamport,
-        };
-        const restoredFrom =
-          surviving === undefined
-            ? undefined
-            : { peer: surviving.startId.peer, lamport: surviving.lamport };
+    const candidateStyles: TextStyle[] = [];
+    const seenStyleIds = new Set<string>();
+    const addCandidate = (style: TextStyle | undefined): void => {
+      if (style === undefined) return;
+      const sk = `${style.startId.counter}@${style.startId.peer}`;
+      if (seenStyleIds.has(sk)) return;
+      seenStyleIds.add(sk);
+      candidateStyles.push(style);
+    };
+    for (const style of container._stylesInLamportRange(
+      ownership.step.peer,
+      ownership.step.first,
+      ownership.step.last,
+    )) {
+      addCandidate(style);
+    }
+    for (const { startId } of ownership.provenance.restoredStyleStartIds(cid)) {
+      addCandidate(container._styleAt(startId));
+    }
+    if (candidateStyles.length === 0) continue;
 
-        // Equal-value mark: record relinquished provenance rather than writing a no-op mark.
-        if (deepValuesEqual(winner.value ?? null, targetValue, STYLE_EQ_OPTS)) {
-          const rk = idLpKey(winnerId);
-          if (!relinquishedKeys.has(rk)) {
-            relinquishedKeys.add(rk);
-            writes.relinquished.push(winnerId);
+    const rawMarksByKey = new Map<string, UndoTextStyleMark[]>();
+    for (const style of candidateStyles) {
+      const match = ownership.effectiveStyleOp(style);
+      if (match.kind !== "in-step" && match.kind !== "restored") continue;
+      const memberRuns = container._styleMemberRuns(style);
+      if (memberRuns.length === 0) continue;
+      const key = style.key;
+      const winnerId: IdLp = {
+        peer: style.startId.peer,
+        lamport: style.lamport,
+      };
+      container._styleIndex.visitRunKeyHistories(
+        memberRuns,
+        key,
+        (peer, start, end, history) => {
+          if (history[history.length - 1] !== style) return;
+          const run: SequenceIdRun = {
+            start: { peer, counter: start },
+            length: end - start,
+          };
+          const visibleRanges = container._sequence.visibleMetricRangesForIdRuns(
+            [run],
+            "utf16",
+          );
+          if (visibleRanges.length === 0) return;
+          const surviving = findSurvivingStyle(history, style, match, ownership);
+          const targetValue = (surviving?.value ?? null) as Value;
+          const restoredFrom =
+            surviving === undefined
+              ? undefined
+              : { peer: surviving.startId.peer, lamport: surviving.lamport };
+
+          // Equal-value mark: record relinquished provenance rather than writing a no-op mark.
+          if (deepValuesEqual(style.value ?? null, targetValue, STYLE_EQ_OPTS)) {
+            const rk = idLpKey(winnerId);
+            if (!relinquishedKeys.has(rk)) {
+              relinquishedKeys.add(rk);
+              writes.relinquished.push(winnerId);
+            }
+            return;
           }
-          continue;
-        }
-        let list = marksByKey.get(key);
-        if (list === undefined) {
-          list = [];
-          marksByKey.set(key, list);
-        }
-        pushMergedMark(list, {
-          start,
-          end,
-          key,
-          value: targetValue,
-          ...(restoredFrom !== undefined ? { restoredFrom } : {}),
-        });
-      }
-    });
+          let list = rawMarksByKey.get(key);
+          if (list === undefined) {
+            list = [];
+            rawMarksByKey.set(key, list);
+          }
+          for (const range of visibleRanges) {
+            if (range.start >= range.end) continue;
+            list.push({
+              start: range.start,
+              end: range.end,
+              key,
+              value: targetValue,
+              ...(restoredFrom !== undefined ? { restoredFrom } : {}),
+            });
+          }
+        },
+      );
+    }
 
     const allMarks: UndoTextStyleMark[] = [];
-    for (const key of [...marksByKey.keys()].sort()) {
-      for (const mark of marksByKey.get(key)!) allMarks.push(mark);
+    for (const key of [...rawMarksByKey.keys()].sort()) {
+      const sorted = rawMarksByKey.get(key)!.sort((a, b) => a.start - b.start);
+      const merged: UndoTextStyleMark[] = [];
+      for (const mark of sorted) pushMergedMark(merged, mark);
+      for (const mark of merged) allMarks.push(mark);
     }
     if (allMarks.length === 0) continue;
     if (mode === "dry-run") {

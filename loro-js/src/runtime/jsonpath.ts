@@ -9,9 +9,12 @@ import {
 } from "./containers";
 import type { LoroEvent } from "./types";
 
+/** Private marker distinguishing `LoroDoc.JSONPath()` root adapter from user objects. */
+export const LORO_JSONPATH_DOC_ROOT = Symbol("loro-doc-root");
+
 /** Adapter passed by `LoroDoc.JSONPath()` so `$` yields plain JSON while `$.foo` yields handlers. */
 export interface JsonPathDocRoot {
-  readonly kind: "loro-doc-root";
+  readonly [LORO_JSONPATH_DOC_ROOT]: true;
   getRoots(): readonly LoroContainer[];
   getRootByKey(key: string): LoroContainer | undefined;
   toJSON(): Record<string, unknown>;
@@ -21,7 +24,7 @@ function isDocRoot(value: unknown): value is JsonPathDocRoot {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as JsonPathDocRoot).kind === "loro-doc-root"
+    (value as Record<symbol, unknown>)[LORO_JSONPATH_DOC_ROOT] === true
   );
 }
 
@@ -993,6 +996,7 @@ function getByKey(
     return child === undefined ? undefined : { found: true, value: child };
   }
   if (node instanceof LoroMap) {
+    node._ensureHydrated();
     const record = node._entries.get(key);
     return record === undefined || record.deleted
       ? undefined
@@ -1126,6 +1130,37 @@ function compareNums(a: number, op: ComparisonOperator, b: number): boolean {
   return compareOrd(a, op, b);
 }
 
+function compareUnicodeStrings(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return i === a.length ? (j === b.length ? 0 : -1) : 1;
+}
+
+function compareStrings(a: string, op: ComparisonOperator, b: string): boolean {
+  if (op === "==") return a === b;
+  if (op === "!=") return a !== b;
+  const cmp = compareUnicodeStrings(a, b);
+  switch (op) {
+    case "<":
+      return cmp < 0;
+    case "<=":
+      return cmp <= 0;
+    case ">":
+      return cmp > 0;
+    case ">=":
+      return cmp >= 0;
+    default:
+      return false;
+  }
+}
+
 function compareValRef(l: ValRef, op: ComparisonOperator, r: ValRef): boolean {
   if (op === "in") {
     return (
@@ -1144,7 +1179,7 @@ function compareValRef(l: ValRef, op: ComparisonOperator, r: ValRef): boolean {
   if (l.kind === "str" && r.kind === "str") {
     return op === "contains"
       ? l.value.includes(r.value)
-      : compareOrd(l.value, op, r.value);
+      : compareStrings(l.value, op, r.value);
   }
   if (l.kind === "bool" && r.kind === "bool") {
     if (op === "==") return l.value === r.value;
