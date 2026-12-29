@@ -320,6 +320,84 @@ for (const [name, engine] of getRuntimeCases()) {
         },
       );
 
+      test.each(["deletes what is above", "moves below the node"] as const)(
+        "undoing a tree move leaves the node where it is when a peer %s its old parent",
+        (peerEdit) => {
+          const [a, b] = loadTwice(mode, (doc) => {
+            const tree = doc.getTree("tr");
+            const outer = tree.createNode();
+            outer.data.set("name", "outer");
+            const parent = outer.createNode();
+            parent.data.set("name", "parent");
+            parent.createNode().data.set("name", "node");
+          });
+          const find = (doc: Js.LoroDoc, wanted: string): Js.LoroTreeNode =>
+            doc
+              .getTree("tr")
+              .getNodes({ withDeleted: false })
+              .find((n: Js.LoroTreeNode) => n.data.get("name") === wanted)!;
+          const undo = track(a);
+          a.getMap("m").set("k", 1);
+          a.commit();
+          find(a, "node").move();
+          a.commit();
+          sync(a, b);
+          if (peerEdit === "deletes what is above") {
+            b.getTree("tr").delete(find(b, "outer").id);
+          } else {
+            find(b, "parent").move(find(b, "node"));
+          }
+          b.commit();
+          sync(a, b);
+          const before = a.getTree("tr").toJSON();
+
+          // The move cannot be undone: its step is used up and the node stays.
+          expect(undo.undo()).toBe(false);
+          expect(a.getTree("tr").toJSON()).toEqual(before);
+          expect(find(a, "node").parent()).toBeUndefined();
+          expect(a.getMap("m").toJSON()).toEqual({ k: 1 });
+          expect(undo.undo()).toBe(true);
+          expect(a.getTree("tr").toJSON()).toEqual(before);
+          expect(a.getMap("m").toJSON()).toEqual({});
+          sync(a, b);
+        },
+      );
+
+      test("redoing a tree move below a node that a peer deleted hides the node again", () => {
+        const [a, b] = loadTwice(mode, (doc) => {
+          const tree = doc.getTree("tr");
+          tree.createNode().data.set("name", "node");
+          const outer = tree.createNode();
+          outer.data.set("name", "outer");
+          outer.createNode().data.set("name", "parent");
+        });
+        const names = (): unknown[] =>
+          a
+            .getTree("tr")
+            .getNodes({ withDeleted: false })
+            .map((n: Js.LoroTreeNode) => n.data.get("name"));
+        const find = (doc: Js.LoroDoc, wanted: string): Js.LoroTreeNode =>
+          doc
+            .getTree("tr")
+            .getNodes({ withDeleted: false })
+            .find((n: Js.LoroTreeNode) => n.data.get("name") === wanted)!;
+        const undo = track(a);
+        find(a, "node").move(find(a, "parent"));
+        a.commit();
+        b.getTree("tr").delete(find(b, "outer").id);
+        b.commit();
+        sync(a, b);
+        expect(names()).toEqual([]);
+
+        expect(undo.undo()).toBe(true);
+        expect(names()).toEqual(["node"]);
+        expect(undo.redo()).toBe(true);
+        expect(names()).toEqual([]);
+        expect(undo.undo()).toBe(true);
+        expect(names()).toEqual(["node"]);
+        sync(a, b);
+      });
+
       test("undoing one step that edits a tree node's data and deletes it restores the data", () => {
         const [a, b] = loadTwice(mode, (doc) => {
           const node = doc.getTree("tr").createNode();

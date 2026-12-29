@@ -66,6 +66,17 @@ the original list at the step's deps, not its present content.
 A restored child container's provenance belongs to the op that places it, not to the last
 op that filled it.
 
+## Tree moves and deleted parents
+
+An undone move that would put the node below a deleted node, or below itself, leaves the
+node where it is (`keepOwnedTreePositions`; Rust's `move_at_with_target_for_apply_diff`).
+"Deleted" means the node or any ancestor. The dry run keeps such an item, so the step is
+used up and `undo()` returns `false`; it is not skipped.
+
+The other direction: a node that was hidden before the step and is visible after it gets a
+delete as its inverse, not a move below the deleted parent (`#treeInverseItems`). A node
+hidden at both ends keeps its placement, because an earlier step may revive the parent.
+
 ## Equal values
 
 An undo that restores a value another peer also wrote must still hand the target over,
@@ -100,3 +111,8 @@ In these cases 1.21.3 is wrong and loro.js does not copy it:
   first commit's entry is pruned on its own, so the step's deps writer is lost.
 
 Tests: `loro-js/tests/undo-regressions.test.ts` runs on both implementations.
+- One step that edits a tree node's data and also moves or deletes the node: when a peer
+  deleted the parent, or moved the node, in between, undo/redo leaves the data out.
+  loro.js restores it with the node, as 0.4.5 did.
+- A nested movable list that an undo recreated: undoing an earlier `set` on it can miss the
+  item and bring back one that a peer deleted (found once by random comparison).

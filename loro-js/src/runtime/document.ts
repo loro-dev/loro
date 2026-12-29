@@ -5761,7 +5761,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         container instanceof LoroTree &&
         this._containerPresence(container.id) !== "gone"
       ) {
-        return { type: "tree", diff: this.#treeInverseItems(container, depsTree) };
+        const hidden = new Set<TreeID>();
+        for (const item of diff.diff) {
+          if (item.action === "delete") hidden.add(item.target);
+        }
+        return {
+          type: "tree",
+          diff: this.#treeInverseItems(container, depsTree, (node) => hidden.has(node)),
+        };
       }
       const items: UndoTreeDiffItem[] = [];
       for (const item of diff.diff) {
@@ -6795,6 +6802,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #treeInverseItems(
     tree: LoroTree,
     placements: ReadonlyMap<TreeID, UndoTreePlacement>,
+    wasHidden: (node: TreeID) => boolean,
   ): UndoTreeDiffItem[] {
     const depths = new Map<TreeID, number>();
     const depthOf = (node: TreeID): number => {
@@ -6829,7 +6837,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const [target, placement] of placements) {
       const placedBy =
         placement.placedBy === undefined ? {} : { placedBy: placement.placedBy };
-      if (placement.deleted) {
+      if (placement.deleted || wasHidden(target)) {
         deletes.push({
           action: "delete",
           target,
@@ -6910,7 +6918,29 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       treePlacements.set(cid as ContainerID, map as Map<TreeID, UndoTreePlacement>);
       const tree = this.#containers.get(cid);
       if (!(tree instanceof LoroTree)) return undefined;
-      const items = this.#treeInverseItems(tree, map as Map<TreeID, UndoTreePlacement>);
+      const placements = map as Map<TreeID, UndoTreePlacement>;
+      const hiddenBefore = (node: TreeID): boolean => {
+        let current: TreeID | undefined = node;
+        for (let steps = 0; steps <= tree._nodes.size; steps += 1) {
+          if (current === undefined) return false;
+          const placed = placements.get(current);
+          const record = tree._nodes.get(current);
+          if (placed?.deleted ?? record?.deleted ?? true) return true;
+          const parent: CodecId | undefined = record?.parent;
+          current =
+            placed !== undefined
+              ? placed.parent
+              : parent === undefined
+                ? undefined
+                : formatTreeId(parent);
+        }
+        return true;
+      };
+      const items = this.#treeInverseItems(
+        tree,
+        placements,
+        (node) => !tree.isNodeDeleted(node) && hiddenBefore(node),
+      );
       if (items.length > 0)
         diff.upsert(cid as ContainerID, { type: "tree", diff: items });
     }

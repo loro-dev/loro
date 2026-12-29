@@ -770,6 +770,17 @@ export function keepOwnedTreePositions(
       }
       return false;
     };
+    // Deleted itself, or below a deleted node.
+    const isHidden = (node: TreeID): boolean => {
+      let current: TreeID | undefined = node;
+      for (let steps = placed.size + container._nodes.size; steps >= 0; steps -= 1) {
+        if (current === undefined) return false;
+        const now = placementNow(current);
+        if (now === undefined || now.deleted) return true;
+        current = now.parent;
+      }
+      return true;
+    };
     // A node's winner is read once: its later items follow its first one.
     const owned = new Map<TreeID, boolean>();
     for (const item of d.diff) {
@@ -789,6 +800,7 @@ export function keepOwnedTreePositions(
       let next: Placed;
       if (item.action === "delete") {
         if (now === undefined || now.deleted) continue;
+        if (mode === "full" && isHidden(item.target)) continue;
         next = { deleted: true, parent: undefined, position: "" };
       } else {
         next = {
@@ -804,13 +816,16 @@ export function keepOwnedTreePositions(
         ) {
           continue;
         }
+        // A peer deleted the parent (or something above it), or moved it below
+        // this node. Placing the node there would hide it or close a cycle, so
+        // it stays where it is. Only the real run drops the item: like Rust, a
+        // step that comes to nothing this way is used up instead of skipped.
         if (
           mode === "full" &&
           item.parent !== undefined &&
-          (item.parent === item.target ||
-            (now !== undefined && isBelow(item.parent, item.target)))
+          (isHidden(item.parent) || isBelow(item.parent, item.target))
         ) {
-          throw new Error("Cyclic move detected");
+          continue;
         }
       }
 
