@@ -1543,6 +1543,47 @@ fn commits_slow_down_for_a_slow_callback() {
     }
 }
 
+/// Undo and `revert_to` first commit the replies of a subscriber, also if one reply leads to
+/// the next many times. Replies left out would become edits made after the undo.
+#[test]
+fn undo_and_revert_include_a_long_chain_of_replies() {
+    fn chain(replies: usize) -> (LoroDoc, loro::UndoManager, loro::Subscription, Frontiers) {
+        let doc = LoroDoc::new();
+        let mut undo = loro::UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        let list = doc.get_list("l");
+        list.push(100).unwrap();
+        doc.commit();
+        let start = doc.state_frontiers();
+        let written = AtomicUsize::new(0);
+        let sub = doc.subscribe_root(Arc::new(move |_| {
+            let i = written.fetch_add(1, Ordering::SeqCst);
+            if i < replies {
+                list.push(i as i64).unwrap();
+            }
+        }));
+        doc.get_text("t").insert(0, "x").unwrap();
+        (doc, undo, sub, start)
+    }
+    for replies in [1, 9, 10, 12, 15] {
+        must_return("a chain of replies", move || {
+            let all: Vec<_> = [100].into_iter().chain(0..replies as i64).collect();
+            let items = |doc: &LoroDoc| doc.get_list("l").get_deep_value();
+
+            let (doc, mut undo, _sub, _) = chain(replies);
+            assert!(undo.undo().unwrap());
+            assert_eq!(items(&doc), all[..replies].to_vec().into(), "{replies}");
+            assert!(undo.redo().unwrap());
+            assert_eq!(items(&doc), all.into(), "{replies}");
+
+            let (doc, _undo, _sub, start) = chain(replies);
+            doc.revert_to(&start).unwrap();
+            doc.commit();
+            assert_eq!(items(&doc), vec![100].into(), "{replies}");
+        });
+    }
+}
+
 /// More threads do not fill the backlog faster.
 #[test]
 fn many_threads_slow_down_for_a_slow_callback() {
