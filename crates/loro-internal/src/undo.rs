@@ -1632,12 +1632,7 @@ impl LoroDoc {
         for attempt in 0.. {
             if commit_pending {
                 // An implicit commit preserves next-commit options across an empty commit.
-                if attempt == 0 {
-                    self.with_barrier(|| {});
-                } else {
-                    // The barrier did what it could for a subscriber that answers every event.
-                    self.commit_pending_once();
-                }
+                self.commit_pending_once();
             }
             self.observer.settle_undo();
             let gate = txn.lock_exclusive();

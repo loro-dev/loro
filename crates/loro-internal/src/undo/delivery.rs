@@ -158,8 +158,6 @@ struct PublicTurns {
     is_delivering: bool,
     /// Threads that slow down. They can take over.
     paused: usize,
-    /// The deliveries that ended.
-    finished: u64,
     /// The pauses in vain since the last delivery ended. The callback may need a lock which
     /// a pausing thread holds, but it may also just be slow.
     vain_pauses: u32,
@@ -252,12 +250,11 @@ impl PublicOrder {
         let pause = (MAX_PAUSE / (1 << vain_pauses.min(10))).max(MIN_PAUSE);
         let pause = (pause * (state.paused as u32 + 1)).min(MAX_PAUSE);
         let end = Instant::now() + pause;
-        let finished = state.finished;
         state.paused += 1;
         while state.left > MAX_LEFT && state.is_delivering {
             let Some(rest) = end.checked_duration_since(Instant::now()) else {
                 // Threads that paused at the same time count once.
-                if state.finished == finished && state.vain_pauses == vain_pauses {
+                if state.vain_pauses == vain_pauses {
                     state.vain_pauses += 1;
                 }
                 break;
@@ -293,7 +290,6 @@ impl PublicOrder {
         let mut state = self.state.lock();
         state.open.retain(|(open, _)| *open != id);
         state.is_delivering = false;
-        state.finished += 1;
         state.vain_pauses = 0;
         if state.paused > 0 {
             self.changed.notify_one();

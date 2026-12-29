@@ -5,7 +5,6 @@ pub(crate) mod fast_snapshot;
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;
 mod shallow_snapshot;
-pub(crate) use shallow_snapshot::with_temporary_checkout;
 #[cfg(test)]
 pub(crate) use shallow_snapshot::{
     export_multi_head_shallow_snapshot_for_test, export_multi_head_state_only_snapshot_for_test,

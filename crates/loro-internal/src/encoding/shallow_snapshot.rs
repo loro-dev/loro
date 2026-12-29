@@ -862,20 +862,6 @@ impl Drop for TemporaryCheckout<'_> {
     }
 }
 
-/// Run `f` with the document checked out at `frontiers`, hidden from other threads. Call it with
-/// the transaction lock held.
-pub(crate) fn with_temporary_checkout<R>(
-    doc: &LoroDoc,
-    frontiers: &Frontiers,
-    f: impl FnOnce() -> R,
-) -> Result<R, LoroEncodeError> {
-    let checkout = TemporaryCheckout::new(doc);
-    doc._checkout_without_emitting(frontiers, false, false)?;
-    let result = f();
-    checkout.restore()?;
-    Ok(result)
-}
-
 /// Picks the shallow root for an export at `frontiers`.
 ///
 /// The root must be a *critical version* of every op the export retains: each
