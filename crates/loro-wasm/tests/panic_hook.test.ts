@@ -6,7 +6,7 @@ import { LoroDoc } from "../bundler/index";
 // the only trap-triggering test in this file: after a trap the instance must be
 // considered corrupt. Other test files get fresh module instances.
 // The first is the message of a debug build, the second that of a release build.
-const LOCKED = /Locking order violation|cannot recursively acquire mutex/;
+const LOCKED = /Locking order violation|in the middle of a commit/;
 
 describe("panic hook global slot", () => {
   it("captures the full panic message and the complete stack on globalThis", () => {

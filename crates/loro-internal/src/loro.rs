@@ -2296,6 +2296,7 @@ impl LoroDoc {
         // TODO: test when the doc is detached but enabled editing
         // An edit of another thread in between would not be in the diff.
         let _exclusive = self.lock_exclusive(true)?;
+        // Includes edits that are still pending.
         let f = self.state_frontiers();
         let diff = self.diff_events(&f, target, Recording::Revert)?;
         // This doc kept the state of the mergeable children and of the tree nodes the

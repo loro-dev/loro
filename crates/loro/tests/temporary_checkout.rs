@@ -334,3 +334,28 @@ fn subscribers_of_revert_to_may_use_the_document() {
         assert_replica(&doc);
     });
 }
+
+/// The import of a shallow snapshot without the latest state starts at its root and replays.
+#[test]
+fn other_threads_do_not_see_the_root_of_an_imported_shallow_snapshot() {
+    must_return("import", || {
+        let (source, old) = doc_with_history();
+        let snapshot = source.export(ExportMode::shallow_snapshot(&old)).unwrap();
+        for _ in 0..100 {
+            let doc = LoroDoc::new();
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    doc.import(&snapshot).unwrap();
+                    done.store(true, Ordering::SeqCst);
+                });
+                while !done.load(Ordering::SeqCst) {
+                    assert!(!doc.is_detached());
+                    let text = doc.get_text("t").to_string();
+                    assert!(text.is_empty() || text == NEW, "{text}");
+                }
+            });
+            assert_eq!(content(&doc), content(&source));
+        }
+    });
+}

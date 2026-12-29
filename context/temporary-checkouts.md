@@ -4,7 +4,8 @@ Verified against code 2026-12-29.
 
 `diff`, `revert_to`, undo without a record, `fork_at`, `export(snapshot_at)`, state-only
 exports and shallow snapshots that cannot replay forward check the state out at another
-version, read it and check it out back. They hold the transaction lock, so nobody writes.
+version, read it and check it out back. The import of a shallow snapshot without the latest
+state starts at the shallow root and replays. They hold the transaction lock, so nobody writes.
 But they release the `DocState` lock in between, and readers take only that one. A reader
 on another thread silently got the content of the other version, and `fork()` copied it.
 `is_detached()` was true for a moment, so edits failed with `EditWhenDetached`.
@@ -18,7 +19,8 @@ before. A new temporary checkout must:
 
 - call it inside a barrier, without holding the `OpLog` or `DocState` lock;
 - restore the state and the detached flag before the guard is dropped, also on errors
-  (declare the guard before a restoring guard, so it is dropped after it);
+  (declare the guard before a restoring guard, so it is dropped after it, or use
+  `TemporaryCheckout` of `encoding/shallow_snapshot.rs`);
 - run no user code while it holds the guard.
 
 A checkout that the caller asked for is not hidden.
