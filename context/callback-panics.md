@@ -67,8 +67,9 @@ Four rules keep that from deadlocking:
      are left, the threads that add to them pause (at most `MAX_PAUSE` each) and take over
      the delivery, so one thread is not stuck with the events of the others. The
      callback may wait for a lock which a pausing thread holds, so while one callback runs,
-     each pause that timed out halves the next one, down to `MIN_PAUSE`. It never becomes
-     zero: the callback may also just be slow, and without pauses the backlog has no limit.
+     each pause that timed out halves the next one, down to `MIN_PAUSE` times the number of
+     pausing threads. It never becomes zero: the callback may also just be slow, and without
+     pauses the backlog has no limit.
 
    Use `take_events` for events that are dropped or returned; a turn that nobody delivers
    holds the others up.

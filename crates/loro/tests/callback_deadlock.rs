@@ -1543,6 +1543,33 @@ fn commits_slow_down_for_a_slow_callback() {
     }
 }
 
+/// More threads do not fill the backlog faster.
+#[test]
+fn many_threads_slow_down_for_a_slow_callback() {
+    must_return("commits of many threads", || {
+        let doc = LoroDoc::new();
+        let release = hold_a_callback(&doc, "hold");
+        let start = Instant::now();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let doc = doc.clone();
+                std::thread::spawn(move || {
+                    let mut commits = 0;
+                    while start.elapsed() < Duration::from_millis(600) {
+                        edit(&doc, "x");
+                        commits += 1;
+                    }
+                    commits
+                })
+            })
+            .collect();
+        let commits: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        release();
+        assert!(commits < 150, "{commits}");
+        assert_replica(&doc);
+    });
+}
+
 /// The same with a pre-commit callback that panics in the last commit: its panic reaches the
 /// caller, and the event of that commit still reaches the subscribers.
 #[test]

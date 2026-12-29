@@ -247,13 +247,17 @@ impl PublicOrder {
         if state.left <= MAX_LEFT {
             return state;
         }
-        let pause = (MAX_PAUSE / (1 << state.vain_pauses.min(10))).max(MIN_PAUSE);
+        let vain_pauses = state.vain_pauses;
+        // More threads must not add more events, so each of them pauses longer.
+        let pause = (MAX_PAUSE / (1 << vain_pauses.min(10))).max(MIN_PAUSE);
+        let pause = (pause * (state.paused as u32 + 1)).min(MAX_PAUSE);
         let end = Instant::now() + pause;
         let finished = state.finished;
         state.paused += 1;
         while state.left > MAX_LEFT && state.is_delivering {
             let Some(rest) = end.checked_duration_since(Instant::now()) else {
-                if state.finished == finished {
+                // Threads that paused at the same time count once.
+                if state.finished == finished && state.vain_pauses == vain_pauses {
                     state.vain_pauses += 1;
                 }
                 break;
