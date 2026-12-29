@@ -447,6 +447,9 @@ impl LoroDoc {
     /// `Some(CommitOptions)` preserves next-commit options such as message and
     /// timestamp so they can carry into the renewed transaction. Transient
     /// labels like `origin` do not carry across an empty commit.
+    ///
+    /// The last commit may not be announced yet: call [`Self::take_deferred_notifications`]
+    /// before releasing the lock and [`Self::notify_deferred`] after it.
     #[inline]
     #[must_use]
     pub fn implicit_commit_then_stop(
@@ -511,6 +514,11 @@ impl LoroDoc {
     /// - When `preserve_on_empty` is false (explicit commits), commit options from an
     ///   empty transaction are swallowed and NOT carried over.
     ///
+    /// Without `immediate_renew` it commits until nothing is pending. A subscriber that
+    /// answers every event with an edit always leaves more, so an implicit commit announces
+    /// the last of [`MAX_IMPLICIT_COMMITS`] only when its caller releases the lock
+    /// (`DeferredNotifications::commits`).
+    ///
     /// A pre-commit callback that panics does not stop the commit; its panic is
     /// raised after the txn lock is released, so the lock is not poisoned.
     #[instrument(skip_all)]
@@ -522,7 +530,11 @@ impl LoroDoc {
         if !panic.has_panic() {
             return ans;
         }
+        let notifications = ans.1.is_some().then(|| self.take_deferred_notifications());
         drop(ans);
+        if let Some(notifications) = notifications {
+            panic.run(|| self.notify_deferred(notifications));
+        }
         panic.resume();
         unreachable!("resume raises the deferred panic")
     }
@@ -541,7 +553,7 @@ impl LoroDoc {
             return Ok((None, Some(txn_guard)));
         }
 
-        loop {
+        for round in 1.. {
             if let Some(txn_guard) = self.before_commit() {
                 return Ok((None, Some(txn_guard)));
             }
@@ -588,6 +600,11 @@ impl LoroDoc {
             }
 
             if emit_on_commit && self.has_post_commit_work(&post_commit.events, id_span) {
+                let is_implicit = preserve_on_empty && !config.immediate_renew;
+                if is_implicit && round >= MAX_IMPLICIT_COMMITS {
+                    self.defer_post_commit(post_commit, id_span);
+                    return Ok((options, Some(txn_guard)));
+                }
                 drop(txn_guard);
                 self.emit_post_commit(post_commit, id_span);
                 if !config.immediate_renew {
@@ -610,6 +627,7 @@ impl LoroDoc {
                 },
             ));
         }
+        unreachable!()
     }
 
     /// Commit the cumulative auto commit transaction (explicit API).
@@ -1680,12 +1698,12 @@ impl LoroDoc {
     /// releasing the transaction lock and pass the result to [`Self::notify_deferred`]
     /// once the lock is released and the transaction renewed.
     #[must_use]
-    fn take_deferred_notifications(&self) -> DeferredNotifications {
+    pub(crate) fn take_deferred_notifications(&self) -> DeferredNotifications {
         std::mem::take(&mut *self.deferred_notifications.lock())
     }
 
-    fn notify_deferred(&self, mut notifications: DeferredNotifications) {
-        if notifications.events.is_empty() && notifications.peer_ids.is_empty() {
+    pub(crate) fn notify_deferred(&self, mut notifications: DeferredNotifications) {
+        if notifications.is_empty() {
             return;
         }
         let mut panic = DeferredPanic::default();
@@ -1694,6 +1712,9 @@ impl LoroDoc {
         let hooks = self
             .observer
             .notify_managers(&mut notifications.events, &mut notifications.peer_ids);
+        for (post_commit, id_span, hooks) in notifications.commits {
+            panic.run(|| self.emit_notified_post_commit(post_commit, id_span, hooks));
+        }
         panic.run(|| self.observer.emit_notified(notifications.events, hooks));
         for (id, _) in notifications.peer_ids {
             panic.run(|| self.peer_id_change_subs.emit(&(), id));
@@ -4664,7 +4685,10 @@ impl LoroDoc {
             let peer_id = self.peer_id();
             let s = info_span!("CheckStateDiffCalcConsistencySlow", ?peer_id);
             let _g = s.enter();
-            let options = self.implicit_commit_then_stop().0;
+            let (options, guard) = self.implicit_commit_then_stop();
+            let notifications = self.take_deferred_notifications();
+            drop(guard);
+            self.notify_deferred(notifications);
             self.oplog.lock().check_dag_correctness();
             if self.is_shallow() {
                 // For shallow documents, we cannot replay from the beginning as the history is not complete.
@@ -5275,6 +5299,7 @@ impl LoroDoc {
         f: &mut dyn FnMut(ChangeMeta) -> ControlFlow<()>,
     ) -> Result<(), ChangeTravelError> {
         let (options, guard) = self.implicit_commit_then_stop();
+        let notifications = self.take_deferred_notifications();
         drop(guard);
         struct PendingNode(ChangeMeta);
         impl PartialEq for PendingNode {
@@ -5343,6 +5368,7 @@ impl LoroDoc {
             Ok(())
         })();
         self.renew_txn_if_auto_commit(options);
+        self.notify_deferred(notifications);
         ans
     }
 
@@ -8578,6 +8604,8 @@ fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet
 /// lock. See [`LoroDoc::emit_events`].
 #[derive(Default)]
 pub(crate) struct DeferredNotifications {
+    /// Commits made before the other changes. The undo managers have them already.
+    pub(crate) commits: Vec<crate::txn::HeldCommit>,
     events: Vec<DocDiff>,
     /// Peer ids set under the lock.
     peer_ids: Vec<(
@@ -8586,9 +8614,20 @@ pub(crate) struct DeferredNotifications {
     )>,
 }
 
+impl DeferredNotifications {
+    fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.events.is_empty() && self.peer_ids.is_empty()
+    }
+}
+
+/// So many times an implicit commit commits what subscribers left pending, before it stops
+/// waiting for them to be done.
+const MAX_IMPLICIT_COMMITS: usize = 16;
+
 /// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):
 /// keeps the `txn` lock held across the critical section and renews the
-/// auto-commit transaction via `_renew_txn_if_auto_commit_with_guard` on drop
+/// auto-commit transaction via `_renew_txn_if_auto_commit_with_guard` on drop,
+/// then delivers what was deferred
 /// (unless released early via `into_parts` or suppressed via `finish(false)`).
 struct TxnBarrierGuard<'a> {
     doc: &'a LoroDoc,
@@ -8625,11 +8664,13 @@ impl<'a> TxnBarrierGuard<'a> {
     fn finish(mut self, renew: bool) {
         if let Some(txn) = self.txn.take() {
             let options = self.options.take();
+            let notifications = self.doc.take_deferred_notifications();
             if renew {
                 self.doc._renew_txn_if_auto_commit_with_guard(options, txn);
             } else {
                 drop(txn);
             }
+            self.doc.notify_deferred(notifications);
         }
     }
 }
@@ -8639,7 +8680,9 @@ impl Drop for TxnBarrierGuard<'_> {
         if let Some(txn) = self.txn.take() {
             let options = self.options.take();
             if !std::thread::panicking() {
+                let notifications = self.doc.take_deferred_notifications();
                 self.doc._renew_txn_if_auto_commit_with_guard(options, txn);
+                self.doc.notify_deferred(notifications);
             }
         }
     }

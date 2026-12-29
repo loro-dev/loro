@@ -1,6 +1,6 @@
 # User Callbacks: Panics And Deadlocks
 
-Verified against code 2026-12-28.
+Verified against code 2026-12-29.
 
 Subscribers, pre-commit callbacks, and local-update callbacks are user code. A
 panic in one of them reaches the caller of the Loro method that ran it. It must
@@ -65,7 +65,9 @@ Four rules keep that from deadlocking:
      delivering. So whoever unsubscribes after `commit()` still gets the event, and whoever
      subscribes after it does not. If more than `MAX_LEFT` events
      are left, the threads that add to them pause (at most `MAX_PAUSE` each) and take over
-     the delivery, so one thread is not stuck with the events of the others.
+     the delivery, so one thread is not stuck with the events of the others. A pause that
+     timed out sets `is_stuck`: the callback may wait for a lock which the pausing thread
+     holds, so nobody pauses again until that callback returns.
 
    Use `take_events` for events that are dropped or returned; a turn that nobody delivers
    holds the others up.
@@ -75,6 +77,15 @@ Every call on the manager that reads or changes its history (`undo`, `can_undo`,
 (`Observer::settle_undo`), so it acts on exactly the edits applied before it. An undo that
 ran while another thread's commit was applied but not recorded failed with `OutOfBound` or
 `UndoInvalidIdSpan`.
+
+An implicit commit (`implicit_commit_then_stop`, before an export, import, checkout, ..) must
+end with nothing pending, but a subscriber that writes something new for every event always
+leaves another edit. So the last of `MAX_IMPLICIT_COMMITS` rounds keeps the transaction lock:
+the undo managers get that commit at once, and `DeferredNotifications::commits` holds its
+event and local update until the operation has released the lock. Whoever calls
+`implicit_commit_then_stop` must therefore deliver the deferred notifications. The answer to
+that last event stays pending, so it is not part of the export. A subscriber that also
+*commits* its answer to every event still never ends: that is a loop of the application.
 
 What subscribers write in reply to an undo is not a new edit, or an app that keeps a
 derived value would lose its redo stack on each undo. A thread or a time span cannot tell a

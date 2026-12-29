@@ -156,6 +156,9 @@ struct PublicTurns {
     is_delivering: bool,
     /// Threads that slow down. They can take over.
     paused: usize,
+    /// A thread slowed down in vain since the last delivery ended. The callback may need a
+    /// lock which that thread holds, so nobody slows down until the callback returns.
+    is_stuck: bool,
 }
 
 impl PublicTurns {
@@ -237,13 +240,14 @@ impl PublicOrder {
 
     /// Wait a little if too many events are left.
     fn pause<'a>(&'a self, mut state: MutexGuard<'a, PublicTurns>) -> MutexGuard<'a, PublicTurns> {
-        if state.left <= MAX_LEFT {
+        if state.left <= MAX_LEFT || state.is_stuck {
             return state;
         }
         let end = Instant::now() + MAX_PAUSE;
         state.paused += 1;
-        while state.left > MAX_LEFT && state.is_delivering {
+        while state.left > MAX_LEFT && state.is_delivering && !state.is_stuck {
             let Some(rest) = end.checked_duration_since(Instant::now()) else {
+                state.is_stuck = true;
                 break;
             };
             state = match self.changed.wait_timeout(state, rest) {
@@ -277,6 +281,7 @@ impl PublicOrder {
         let mut state = self.state.lock();
         state.open.retain(|(open, _)| *open != id);
         state.is_delivering = false;
+        state.is_stuck = false;
         if state.paused > 0 {
             self.changed.notify_one();
         }

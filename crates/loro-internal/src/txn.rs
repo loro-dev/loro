@@ -47,6 +47,9 @@ pub(crate) struct PostCommit {
     local_update: Option<Vec<u8>>,
 }
 
+/// A commit that the undo managers have, but not the subscribers.
+pub(crate) type HeldCommit = (PostCommit, IdSpan, crate::subscription::HookCalls);
+
 impl crate::LoroDoc {
     /// Create a new transaction.
     /// Every ops created inside one transaction will be packed into a single
@@ -119,22 +122,32 @@ impl crate::LoroDoc {
             || (id_span.atom_len() != 0 && !self.local_update_subs.inner().is_empty_fast())
     }
 
-    pub(crate) fn emit_post_commit(&self, mut post_commit: PostCommit, id_span: IdSpan) {
+    pub(crate) fn emit_post_commit(&self, post_commit: PostCommit, id_span: IdSpan) {
         // Under the undo gate only the undo managers hear of the commit now.
         if self.txn.is_exclusive_to_current_thread() && self.held_deliveries.lock().is_some() {
-            let hooks = self
-                .observer
-                .notify_managers(&mut post_commit.events, &mut []);
+            let commit = self.hold_post_commit(post_commit, id_span);
             if let Some(held) = self.held_deliveries.lock().as_mut() {
-                held.post_commits.push((post_commit, id_span, hooks));
+                held.post_commits.push(commit);
             }
             return;
         }
 
+        let (post_commit, id_span, hooks) = self.hold_post_commit(post_commit, id_span);
+        self.emit_notified_post_commit(post_commit, id_span, hooks)
+    }
+
+    /// Announce the commit when the transaction lock, which this thread has, is released. The
+    /// undo managers hear of it now: other threads wait for that (`undo/delivery.rs`).
+    pub(crate) fn defer_post_commit(&self, post_commit: PostCommit, id_span: IdSpan) {
+        let commit = self.hold_post_commit(post_commit, id_span);
+        self.deferred_notifications.lock().commits.push(commit);
+    }
+
+    fn hold_post_commit(&self, mut post_commit: PostCommit, id_span: IdSpan) -> HeldCommit {
         let hooks = self
             .observer
             .notify_managers(&mut post_commit.events, &mut []);
-        self.emit_notified_post_commit(post_commit, id_span, hooks)
+        (post_commit, id_span, hooks)
     }
 
     /// The part of [`Self::emit_post_commit`] that runs user code.
