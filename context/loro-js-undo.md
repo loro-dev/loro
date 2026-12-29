@@ -103,9 +103,10 @@ change op counters and lamports, so a later concurrent write can win in one impl
 and lose in the other. Compare the ops of each step before treating such a difference as an
 undo bug.
 
-In these cases 1.21.3 is wrong and loro.js does not copy it:
+In these cases Rust is wrong (checked with 1.21.3 and 1.21.4) and loro.js does not copy it:
 
-- `revertTo` can leave a tree child that the target version does not have.
+- `revertTo` can leave a tree child that the target version does not have (1.21.3 only),
+  and can swap siblings that have the same fractional index.
 - One step of several commits that deletes an already deleted key and then sets it: undoing
   it leaves the key deleted, although a peer's concurrent write should decide it. The
   first commit's entry is pruned on its own, so the step's deps writer is lost.
