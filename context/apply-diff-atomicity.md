@@ -1,6 +1,6 @@
 # `apply_diff` / `revert_to` Atomicity
 
-Verified against code 2026-09-30 (loro-dev/loro#1154).
+Verified against code 2026-12-29 (loro-dev/loro#1154).
 
 `LoroDoc::apply_diff` and `revert_to` (and loro-crdt `applyDiff` / `revertTo`)
 are all or nothing. When they return `Err`, the doc's state, history, version
@@ -89,17 +89,15 @@ anything keyed by them must not survive:
 
 ## Other threads
 
-The handlers lock the transaction per op, so another thread can edit or commit
-while a batch runs. Rolling back would then drop that thread's edits, so the
-batch is left partly applied (the behavior before #1154) and a warning is
-logged:
+`revert_to` and `apply_diff` keep other writers out for the whole call
+(`LoroDoc::lock_exclusive`, the gate that undo uses). So nobody else can edit or
+commit while a batch runs, and `revert_to` applies its diff to the version it was
+computed for. `apply_diff` does not commit: it joins the edits that are pending.
+In a pre-commit callback both return `DuplicatedTransactionError`.
 
-- another thread's op in the scoped transaction sets `foreign_ops` (checked in
-  `Transaction::apply_local_op` by a thread-local address);
-- a commit, import, checkout or export on another thread commits the scoped
-  transaction, so the transaction found at failure is not the scoped one;
-- a batch that starts while another thread's batch runs in the same
-  transaction gets no scope.
+`foreign_ops` (checked in `Transaction::apply_local_op`) and the comparison of the
+transaction found at a failure with the scoped one remain as a second line of
+defence. If they ever fire, the batch is left partly applied and a warning is logged.
 
 Scope ids also key the `DocState` journal, so a stale scope cannot end a newer
 one's journal.

@@ -49,8 +49,8 @@ stack-overflow traps remain unreportable.
 
 ## Testing
 
-- `tests/panic_hook.test.ts` triggers a real panic (JSONPath `match()` is
-  `unimplemented!()` in loro-internal) and asserts the slot carries the
+- `tests/panic_hook.test.ts` triggers a real panic (`commit()` inside a pre-commit callback,
+  where the transaction lock is held) and asserts the slot carries the
   message and a deep stack.
 - `tests/oom.test.ts` spawns a child `node --wasm-max-mem-pages=1024` process
   (V8 flag caps wasm memory) to force a deterministic OOM, and skips itself if

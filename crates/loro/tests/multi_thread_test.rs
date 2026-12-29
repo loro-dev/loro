@@ -36,6 +36,30 @@ mod loom_test {
     }
 
     #[test]
+    fn a_reader_does_not_see_a_temporary_checkout() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            stop_exploring();
+            let doc = LoroDoc::new();
+            doc.get_text("text").insert(0, "old").unwrap();
+            doc.commit();
+            let old = doc.state_frontiers();
+            doc.get_text("text").insert(3, "new").unwrap();
+            doc.commit();
+            let text = doc.get_text("text");
+            explore();
+            let other = doc.clone();
+            let thread = loom::thread::spawn(move || {
+                other.diff(&other.oplog_frontiers(), &old).unwrap();
+            });
+            assert_eq!(text.len_unicode(), 6);
+            assert!(!doc.is_detached());
+            thread.join().unwrap();
+        });
+    }
+
+    #[test]
     fn concurrently_creating_events_with_subscriber() {
         loom::model(|| {
             let doc = LoroDoc::new();

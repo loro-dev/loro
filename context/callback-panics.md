@@ -46,9 +46,9 @@ Four rules keep that from deadlocking:
 3. **No user code runs under the undo gate or an undo manager's lock.** What updates the
    stacks is separate from what calls the application: a manager's callback
    (`subscribe_manager`, `ManagerCallback`) records the step and returns the `on_push`
-   call as a `HookCall`. `UndoManager::lock_exclusive` commits the pending edits before it
+   call as a `HookCall`. `LoroDoc::lock_exclusive` commits the pending edits before it
    takes the gate. A commit made under the gate updates the managers at once, and
-   `held_deliveries` keeps the hooks and the public event until `UndoExclusive` releases the
+   `held_deliveries` keeps the hooks and the public event until `Exclusive` releases the
    gate, also after an error. By then the stacks are complete, so a callback that panics
    cannot leave them behind the document. An item is pushed with empty metadata and
    `on_push` fills it in (`push_meta`), found by the start of its span. Counters start
@@ -107,8 +107,8 @@ What follows for users:
   writes still gets the old peer id.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
-there returns an error or panics; it used to hang in release builds. `undo` and `redo`
-return `DuplicatedTransactionError`.
+there returns an error or panics; it used to hang in release builds. `undo`, `redo`,
+`revert_to` and `apply_diff` return `DuplicatedTransactionError`.
 
 ### A busy thread must not starve the others
 

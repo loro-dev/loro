@@ -237,6 +237,7 @@ fn export_shallow_by_checkout(
     root_vv: &VersionVector,
     include_overlay: bool,
 ) -> Result<Snapshot, LoroEncodeError> {
+    doc.debug_assert_checkouts_hidden();
     doc._checkout_without_emitting(start_from, false, false)
         .map_err(LoroEncodeError::from)?;
     let (shallow_root_state_kv, mut alive_c_bytes) = {
@@ -432,6 +433,7 @@ pub(crate) fn export_shallow_snapshot_inner(
     }
     drop(oplog);
     let mut pre_root_updates = pre_root_updates;
+    let mut _hidden = None;
     let result = (|| -> Result<Snapshot, LoroEncodeError> {
         if let Some(pre_root_updates) = pre_root_updates.take() {
             // The live state is already at the latest version: build the root
@@ -502,6 +504,7 @@ pub(crate) fn export_shallow_snapshot_inner(
             );
         }
 
+        _hidden = doc.hide_checkouts();
         export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -767,6 +770,7 @@ fn export_state_only_snapshot_with_clamp(
     let state_frontiers = doc.state_frontiers();
     let is_attached = !doc.is_detached();
     drop(oplog);
+    let _hidden = doc.hide_checkouts();
     let result = export_shallow_by_checkout(
         doc,
         oplog_bytes,
@@ -984,6 +988,7 @@ pub(crate) fn export_multi_head_shallow_snapshot_for_test(
             force_overlay.unwrap_or(ops_num > MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE);
         drop(oplog);
 
+        let _hidden = doc.hide_checkouts();
         let result = export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -1022,6 +1027,7 @@ pub(crate) fn export_multi_head_state_only_snapshot_for_test(
         let is_attached = !doc.is_detached();
         drop(oplog);
 
+        let _hidden = doc.hide_checkouts();
         let result = export_shallow_by_checkout(
             doc,
             oplog_bytes,
@@ -1094,6 +1100,7 @@ pub(super) fn encode_snapshot_at_inner(
 ) -> Result<Snapshot, LoroEncodeError> {
     let is_attached = !doc.is_detached();
     let version_before_start = doc.state_frontiers().clone();
+    let _hidden = doc.hide_checkouts();
     // The caller already resolved the same minimal frontier for history and state.
     doc._checkout_without_emitting(frontiers, false, false)
         .map_err(LoroEncodeError::from)?;

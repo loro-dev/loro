@@ -299,14 +299,15 @@ impl LoroDoc {
     }
 
     pub fn fork(&self) -> Self {
-        if self.is_detached() {
-            return self
-                .fork_at_inner(&self.state_frontiers(), false)
-                .expect("fork_at on detached doc should not fail");
-        }
-
+        // Decide under the barrier: another thread can attach or detach the document.
         let snapshot = self
-            .with_barrier(|| encoding::fast_snapshot::encode_snapshot_inner_for_fork(self))
+            .with_barrier(|| {
+                if self.is_detached() {
+                    encoding::export_snapshot_at_inner(self, &self.state_frontiers())
+                } else {
+                    encoding::fast_snapshot::encode_snapshot_inner_for_fork(self)
+                }
+            })
             .expect("forking a valid document should encode a snapshot");
         self.fork_from_snapshot(snapshot).unwrap()
     }
@@ -808,7 +809,29 @@ impl LoroDoc {
     /// You need to call `checkout` to make it take effect.
     #[inline(always)]
     pub fn is_detached(&self) -> bool {
-        self.detached.load(Acquire)
+        self.oplog.view().read_detached(&self.detached)
+    }
+
+    /// What checks the state out and back asserts this, so a new caller that forgets
+    /// [`Self::hide_checkouts`] is noticed.
+    #[inline]
+    pub(crate) fn debug_assert_checkouts_hidden(&self) {
+        debug_assert!(
+            self.oplog.view().is_owned_by_current_thread(),
+            "a temporary checkout must be hidden from other threads"
+        );
+    }
+
+    /// Hide temporary checkouts from other threads until the guard is dropped: they wait when
+    /// they read the document, and [`Self::is_detached`] tells them what it was before. Call
+    /// it in a barrier, and run no user code until the state is restored.
+    pub(crate) fn hide_checkouts(&self) -> Option<crate::lock::ClosedView<'_>> {
+        let is_detached = self.detached.load(Acquire);
+        let view = self.oplog.view();
+        view.let_waiters_first();
+        let _oplog = self.oplog.lock();
+        let _state = self.state.lock();
+        view.close(is_detached)
     }
 
     pub(crate) fn set_detached(&self, detached: bool) {
@@ -1969,6 +1992,7 @@ impl LoroDoc {
         };
 
         let latest_frontiers = self.state_frontiers();
+        let hidden = self.hide_checkouts();
         let recording_guard = self.suspend_recording();
 
         let stored_remap: &FxHashMap<ContainerID, ContainerID> = &tables.container_remap;
@@ -2133,6 +2157,7 @@ impl LoroDoc {
         }
 
         drop(recording_guard);
+        drop(hidden);
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
@@ -2269,6 +2294,8 @@ impl LoroDoc {
     pub fn revert_to(&self, target: &Frontiers) -> LoroResult<()> {
         // TODO: test when the doc is readonly
         // TODO: test when the doc is detached but enabled editing
+        // An edit of another thread in between would not be in the diff.
+        let _exclusive = self.lock_exclusive(true)?;
         let f = self.state_frontiers();
         let diff = self.diff_events(&f, target, Recording::Revert)?;
         // This doc kept the state of the mergeable children and of the tree nodes the
@@ -2298,6 +2325,7 @@ impl LoroDoc {
         latest: &Frontiers,
         read: impl FnOnce() -> LoroResult<T>,
     ) -> LoroResult<T> {
+        self.debug_assert_checkouts_hidden();
         let was_detached = self.is_detached();
         let result = read();
         let restored = self._checkout_without_emitting(latest, false, false);
@@ -2379,6 +2407,7 @@ impl LoroDoc {
         to_shrink_frontiers: bool,
         recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
+        self.debug_assert_checkouts_hidden();
         self._checkout_without_emitting(from, to_shrink_frontiers, false)?;
         self.record_checkout(to, to_shrink_frontiers, recording)
     }
@@ -2428,6 +2457,7 @@ impl LoroDoc {
         }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
+        let hidden = self.hide_checkouts();
         let recording_guard = self.suspend_recording();
         let mut result = self.checkout_diff_events(a, b, true, recording);
         if let Ok(events) = &mut result {
@@ -2442,6 +2472,7 @@ impl LoroDoc {
         }
         // Record again before another thread can commit, or its event is lost.
         drop(recording_guard);
+        drop(hidden);
         barrier.finish(!was_detached);
         result
     }
@@ -2457,6 +2488,8 @@ impl LoroDoc {
     /// `context/apply-diff-atomicity.md`.
     #[inline]
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
+        // Otherwise a rollback would have to drop what other threads wrote meanwhile.
+        let _exclusive = self.lock_exclusive(false)?;
         self.apply_diff_all_or_nothing(diff, &mut Default::default(), true)
     }
 

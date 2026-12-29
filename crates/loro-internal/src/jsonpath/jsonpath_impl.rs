@@ -83,12 +83,28 @@ impl LoroDoc {
     #[inline]
     pub fn jsonpath(&self, jsonpath: &str) -> Result<Vec<ValueOrHandler>, JsonPathError> {
         let query = parse_cached(jsonpath)?;
-        Ok(evaluate_doc_parsed(self, &query))
+        evaluate_doc_parsed(self, &query)
     }
 
     /// Evaluate an already parsed query against the current document state.
+    ///
+    /// # Panics
+    ///
+    /// If the query needs something that is not implemented, see [`Self::try_jsonpath_parsed`].
     #[inline]
     pub fn jsonpath_parsed(&self, query: &ParsedJsonPath) -> Vec<ValueOrHandler> {
+        evaluate_doc_parsed(self, query).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Evaluate an already parsed query against the current document state.
+    ///
+    /// Fails if the query needs something that is not implemented: `match()`, `search()`, or
+    /// the length or the children of a tree container.
+    #[inline]
+    pub fn try_jsonpath_parsed(
+        &self,
+        query: &ParsedJsonPath,
+    ) -> Result<Vec<ValueOrHandler>, JsonPathError> {
         evaluate_doc_parsed(self, query)
     }
 }
@@ -666,7 +682,7 @@ struct DocBackend<'a> {
     arena: &'a SharedArena,
     /// Deferred `unimplemented!` panic message so we release `DocState`'s lock cleanly
     /// before unwinding and never poison `LoroMutex`.
-    unimplemented_panic: Option<String>,
+    unimplemented: Option<String>,
 }
 
 impl DocBackend<'_> {
@@ -894,33 +910,36 @@ impl EvalBackend for DocBackend<'_> {
 
     #[inline]
     fn is_aborted(&self) -> bool {
-        self.unimplemented_panic.is_some()
+        self.unimplemented.is_some()
     }
 
     fn report_unimplemented(&mut self, msg: String) {
-        self.unimplemented_panic.get_or_insert(msg);
+        self.unimplemented.get_or_insert(msg);
     }
 }
 
-fn evaluate_doc_parsed(doc: &LoroDoc, query: &ParsedJsonPath) -> Vec<ValueOrHandler> {
-    let (nodes, unimplemented_panic) = {
+fn evaluate_doc_parsed(
+    doc: &LoroDoc,
+    query: &ParsedJsonPath,
+) -> Result<Vec<ValueOrHandler>, JsonPathError> {
+    let (nodes, unimplemented) = {
         let mut state = doc.state.lock();
         let arena = doc.arena();
         let mut eval = Evaluator::new(DocBackend {
             state: &mut state,
             arena,
-            unimplemented_panic: None,
+            unimplemented: None,
         });
         let mut results = NodeSet::new();
         eval.evaluate_segment(&DocNode::DocRoot, &query.query.segments, &mut results);
-        (results, eval.backend.unimplemented_panic)
+        (results, eval.backend.unimplemented)
     };
-    if let Some(msg) = unimplemented_panic {
-        unimplemented!("{msg}");
+    if let Some(msg) = unimplemented {
+        return Err(JsonPathError::EvaluationError(msg));
     }
 
     let arena = doc.arena();
-    nodes
+    Ok(nodes
         .into_iter()
         .filter_map(|node| match node {
             DocNode::DocRoot => Some(ValueOrHandler::Value(doc.get_deep_value())),
@@ -930,7 +949,7 @@ fn evaluate_doc_parsed(doc: &LoroDoc, query: &ParsedJsonPath) -> Vec<ValueOrHand
                 .map(ValueOrHandler::Handler),
             DocNode::Value(v) => Some(ValueOrHandler::Value(v)),
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Clone)]
