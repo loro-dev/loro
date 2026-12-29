@@ -222,13 +222,18 @@ handles) fixes it without locking a drop-gate mutex on every handle drop:
   temporary event handlers created during post-commit emission take the `> 1`
   fast path rather than nesting a second final commit, and a subscriber that
   retains a cloned handle causes the `1 -> 0` CAS to retry as a non-final drop).
+- `drop_except_last_handles` (`last_handle.rs`) drops any value, but hands a last
+  handle back instead of committing. Its count stays `1` until the returned
+  `LastHandles` is dropped. Bindings use it to release their interpreter lock
+  only when a drop commits. There is no "is this the last handle" query: another
+  thread can release the others between the answer and the drop.
 - The registry never commits. Its `RegistryRef` holds only `Arc<LoroDocInner>`,
   and `snapshot_live_docs` upgrades `Weak<LoroDocInner>` entries under the
   registry lock without per-document gate allocations.
 - Registry code must not create a counted `LoroDoc` handle from a registry
   reference (`LoroDocInner::arm_budget_scope_on_txn` exists for that reason).
 
-Tests: `reclamation_work_tests` in `loro.rs`, two threaded tests in
+Tests: `crates/loro/tests/last_handle.rs`, `reclamation_work_tests` in `loro.rs`, two threaded tests in
 `crates/loro/tests/global_memory_budget.rs`, concurrent clone/drop tests in
 `crates/loro/tests/hot_path_regressions.rs`, and the Loom models in
 `crates/loro/tests/global_registry_loom.rs` (part of `pnpm test-loom`).

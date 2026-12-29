@@ -3,7 +3,10 @@
 //! which would make the other models explore the registry too.
 #[cfg(loom)]
 mod loom_test {
-    use loro::{global_memory_stats, set_global_memory_budget, GlobalMemoryBudget, LoroDoc};
+    use loro::{
+        drop_except_last_handles, global_memory_stats, set_global_memory_budget,
+        GlobalMemoryBudget, LoroDoc,
+    };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -71,6 +74,31 @@ mod loom_test {
             });
             drop(doc);
             worker.join().unwrap();
+            assert_eq!(updates.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn one_of_two_racing_handles_is_kept() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let doc = LoroDoc::new();
+            let updates = Arc::new(AtomicUsize::new(0));
+            let counter = updates.clone();
+            doc.subscribe_local_update(Box::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                true
+            }))
+            .detach();
+            let text = doc.get_text("t");
+            text.insert(0, "x").unwrap();
+            let worker = loom::thread::spawn(move || drop_except_last_handles(text));
+            let last = [drop_except_last_handles(doc), worker.join().unwrap()];
+            assert_eq!(last.iter().filter(|x| !x.is_empty()).count(), 1);
+            assert_eq!(updates.load(Ordering::SeqCst), 0);
+            drop(last);
             assert_eq!(updates.load(Ordering::SeqCst), 1);
         });
     }
