@@ -195,6 +195,17 @@ class UndoStack {
   }
 
   clear(): void {
+    if (
+      this.#size === 0 &&
+      this.#rows.length === 1 &&
+      this.#rows[0]!.items.length === 0 &&
+      this.#rows[0]!.remoteDiff.isEmpty &&
+      !this.#rows[0]!.remoteDiff.tracksLocalMarks &&
+      this.missed.length === 0 &&
+      this.#cachedBytes === 0
+    ) {
+      return;
+    }
     this.#rows.length = 0;
     this.#rows.push({ items: [], remoteDiff: new UndoDiffBatch() });
     this.missed.length = 0;
@@ -1379,6 +1390,7 @@ export class UndoManager {
           source.restorePopped(item);
         }
       }
+      this.#reconcileTables();
       throw error;
     }
 
@@ -1656,6 +1668,10 @@ export class UndoManager {
     if (this.#undo.trimToMaxSteps(this.#maxUndoSteps)) {
       this.#provenanceDirty = true;
     }
+    if (!this.#processingUndo) {
+      if (this.#undo.isEmpty) this.#undo.clear();
+      if (this.#redo.isEmpty) this.#redo.clear();
+    }
     if (this.#maxUndoBytes !== Infinity) {
       while (this.#undo.length > 0 && this.usedBytes() > this.#maxUndoBytes) {
         if (this.#undo.dropOldest() === undefined) break;
@@ -1670,6 +1686,9 @@ export class UndoManager {
   }
 
   #reconcileTables(): void {
+    if (this.#processingUndo) return;
+    if (this.#undo.isEmpty) this.#undo.clear();
+    if (this.#redo.isEmpty) this.#redo.clear();
     if (!this.#provenanceDirty) return;
     this.#provenanceDirty = false;
     if (this.#undo.length === 0 && this.#redo.length === 0) {

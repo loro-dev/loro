@@ -20,7 +20,6 @@ export interface TextStyleTransition<Meta> {
   readonly run: SequenceIdRun;
   readonly before: Meta | undefined;
   readonly after: Meta | undefined;
-  readonly intermediateChanged?: boolean;
 }
 
 interface StyleSegment<Meta> {
@@ -129,22 +128,20 @@ export class TextStyleIndex<Meta extends IndexedTextStyleMeta> {
   }
 
   /**
-   * Sub-runs where `meta` now resolves `key` and changed the resolved value:
-   * the elements whose attribute an applied style changes.
+   * Sub-runs where `meta` now resolves `key`, covering the op's full winning span
+   * (matching Rust's `StyleRangeMap::annotate`, even when the prior winner had an
+   * equal value).
    */
   winningRuns(
     runs: readonly SequenceIdRun[],
     key: string,
     meta: Meta,
     version: ReadonlyMap<bigint, number> | undefined,
-    valuesEqual: (left: Meta["value"] | null, right: Meta["value"] | null) => boolean,
   ): SequenceIdRun[] {
     const output: { start: SequenceId; length: number }[] = [];
     this.#scanRunSegments(runs, (peer, start, end, segment) => {
       const history = segment.histories.get(key);
       if (latestIncluded(history, version) !== meta) return;
-      const previous = latestIncluded(history, version, meta);
-      if (valuesEqual(previous?.value ?? null, meta.value)) return;
       appendIdRun(output, peer, start, end - start);
     });
     return output;
@@ -185,43 +182,19 @@ export class TextStyleIndex<Meta extends IndexedTextStyleMeta> {
     key: string,
     beforeVersion: ReadonlyMap<bigint, number> | undefined,
     afterVersion: ReadonlyMap<bigint, number> | undefined,
-    valuesEqual?: (left: Meta["value"] | null, right: Meta["value"] | null) => boolean,
   ): TextStyleTransition<Meta>[] {
     const transitions: TextStyleTransition<Meta>[] = [];
     this.#scanRunSegments(runs, (peer, start, end, segment) => {
       const history = segment.histories.get(key);
-      const beforeIdx = latestIncludedIndex(history, beforeVersion);
-      const afterIdx = latestIncludedIndex(history, afterVersion);
-      const before = beforeIdx >= 0 ? history![beforeIdx] : undefined;
-      const after = afterIdx >= 0 ? history![afterIdx] : undefined;
+      const before = latestIncluded(history, beforeVersion);
+      const after = latestIncluded(history, afterVersion);
       const length = end - start;
       if (before === after || length === 0) return;
-      let intermediateChanged = false;
-      if (
-        valuesEqual !== undefined &&
-        history !== undefined &&
-        valuesEqual(before?.value ?? null, after?.value ?? null)
-      ) {
-        const lo = Math.min(beforeIdx, afterIdx);
-        const hi = Math.max(beforeIdx, afterIdx);
-        const checkVer = afterIdx > beforeIdx ? afterVersion : beforeVersion;
-        for (let i = lo + 1; i < hi; i += 1) {
-          const mid = history[i]!;
-          if (
-            isIncludedAtVersion(mid, checkVer) &&
-            !valuesEqual(before?.value ?? null, mid.value ?? null)
-          ) {
-            intermediateChanged = true;
-            break;
-          }
-        }
-      }
       const previous = transitions.at(-1);
       if (
         previous !== undefined &&
         previous.before === before &&
         previous.after === after &&
-        Boolean(previous.intermediateChanged) === intermediateChanged &&
         previous.run.start.peer === peer &&
         previous.run.start.counter + previous.run.length === start
       ) {
@@ -229,14 +202,12 @@ export class TextStyleIndex<Meta extends IndexedTextStyleMeta> {
           run: { start: previous.run.start, length: previous.run.length + length },
           before,
           after,
-          ...(intermediateChanged ? { intermediateChanged: true } : {}),
         };
       } else {
         transitions.push({
           run: { start: { peer, counter: start }, length },
           before,
           after,
-          ...(intermediateChanged ? { intermediateChanged: true } : {}),
         });
       }
     });
@@ -403,39 +374,23 @@ function normalizePositiveRuns(runs: readonly SequenceIdRun[]): SequenceIdRun[] 
   );
 }
 
-function isIncludedAtVersion<Meta extends IndexedTextStyleMeta>(
-  meta: Meta,
-  version: ReadonlyMap<bigint, number> | undefined,
-): boolean {
-  return (
-    version === undefined ||
-    meta.startId.counter + 1 < (version.get(meta.startId.peer) ?? 0)
-  );
-}
-
-function latestIncludedIndex<Meta extends IndexedTextStyleMeta>(
-  history: readonly Meta[] | undefined,
-  version: ReadonlyMap<bigint, number> | undefined,
-  excluded?: Meta,
-): number {
-  if (history === undefined) return -1;
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const meta = history[index]!;
-    if (meta === excluded) continue;
-    if (isIncludedAtVersion(meta, version)) return index;
-  }
-  return -1;
-}
-
 /**
- * The winning style of a history at a version, optionally ignoring one style.
+ * The winning style of a history at a version.
  * A style applies once its end anchor (the op after `startId`) is included.
  */
 function latestIncluded<Meta extends IndexedTextStyleMeta>(
   history: readonly Meta[] | undefined,
   version: ReadonlyMap<bigint, number> | undefined,
-  excluded?: Meta,
 ): Meta | undefined {
-  const index = latestIncludedIndex(history, version, excluded);
-  return index >= 0 ? history![index] : undefined;
+  if (history === undefined) return undefined;
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const meta = history[index]!;
+    if (
+      version === undefined ||
+      meta.startId.counter + 1 < (version.get(meta.startId.peer) ?? 0)
+    ) {
+      return meta;
+    }
+  }
+  return undefined;
 }

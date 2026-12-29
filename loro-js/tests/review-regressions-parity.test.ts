@@ -1384,6 +1384,179 @@ for (const [name, engine] of getRuntimeCases()) {
       doc.import(makeFastUpdate(alternating, []));
       expect(doc.getText("t").length).toBe(count * 2);
     });
+
+    test("B5: undo preserves equal-valued remote style when final mark extends past intermediate mark", () => {
+      const send = (
+        from: InstanceType<typeof LoroDoc>,
+        to: InstanceType<typeof LoroDoc>,
+      ) => {
+        to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+      };
+
+      // Astra Round 5 exact reproduction (live and delayed) + sync A -> B.
+      for (const delayed of [false, true]) {
+        const a = new LoroDoc();
+        const b = new LoroDoc();
+        a.setPeerId(1);
+        b.setPeerId(2);
+        a.configTextStyle({ p: { expand: "none" } });
+        b.configTextStyle({ p: { expand: "none" } });
+
+        const text = a.getText("t");
+        text.insert(0, "ab");
+        a.commit();
+
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        a.commit();
+
+        undo.pause();
+        text.mark({ start: 0, end: 2 }, "p", "blue");
+        a.commit();
+        undo.resume();
+        send(a, b);
+
+        const f1 = a.frontiers();
+        b.getText("t").mark({ start: 1, end: 2 }, "p", "yellow");
+        b.commit();
+        b.getText("t").mark({ start: 0, end: 2 }, "p", "blue");
+        b.commit();
+
+        if (delayed) {
+          undo.pause();
+          a.detach();
+        }
+        send(b, a);
+        const expectedDiff = [{ retain: 2, attributes: { p: "blue" } }];
+        let observedDiff: unknown = expectedDiff;
+        if (delayed) {
+          a.attach();
+        } else {
+          const raw = a.diff(f1, a.frontiers()) as [
+            string,
+            {
+              readonly type: string;
+              readonly diff: { retain?: number; attributes?: Record<string, unknown> }[];
+            },
+          ][];
+          const normalized: { retain?: number; attributes?: Record<string, unknown> }[] =
+            [];
+          for (const item of raw[0]![1].diff) {
+            const prev = normalized.at(-1);
+            if (
+              prev?.retain !== undefined &&
+              item.retain !== undefined &&
+              JSON.stringify(prev.attributes) === JSON.stringify(item.attributes)
+            ) {
+              prev.retain += item.retain;
+            } else {
+              normalized.push({ ...item });
+            }
+          }
+          observedDiff = normalized;
+        }
+        expect(observedDiff).toEqual(expectedDiff);
+
+        text.delete(0, 1);
+        if (delayed) undo.resume();
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        expect(undo.undo()).toBe(false);
+        expect(text.toDelta()).toEqual([{ insert: "ab", attributes: { p: "blue" } }]);
+        send(a, b);
+        expect(b.getText("t").toDelta()).toEqual([
+          { insert: "ab", attributes: { p: "blue" } },
+        ]);
+      }
+
+      // Concurrent equal-valued remote mark (without intermediate yellow), live and delayed.
+      for (const delayed of [false, true]) {
+        const a = new LoroDoc();
+        const b = new LoroDoc();
+        a.setPeerId(1);
+        b.setPeerId(2);
+        a.configTextStyle({ p: { expand: "none" } });
+        b.configTextStyle({ p: { expand: "none" } });
+
+        const text = a.getText("t");
+        text.insert(0, "ab");
+        a.commit();
+
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        a.commit();
+        send(a, b);
+
+        undo.pause();
+        text.mark({ start: 0, end: 2 }, "p", "blue");
+        a.commit();
+        undo.resume();
+
+        b.getText("t").mark({ start: 0, end: 2 }, "p", "blue");
+        b.commit();
+
+        if (delayed) {
+          undo.pause();
+          a.detach();
+        }
+        send(b, a);
+        if (delayed) a.attach();
+
+        text.delete(0, 1);
+        if (delayed) undo.resume();
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        expect(undo.undo()).toBe(false);
+        expect(text.toDelta()).toEqual([{ insert: "ab", attributes: { p: "blue" } }]);
+        send(a, b);
+        expect(b.getText("t").toDelta()).toEqual([
+          { insert: "ab", attributes: { p: "blue" } },
+        ]);
+      }
+    });
+
+    test("M19: drained undo stack drops stale remote diffs and preserves byte-budgeted steps", () => {
+      const send = (
+        from: InstanceType<typeof LoroDoc>,
+        to: InstanceType<typeof LoroDoc>,
+      ) => {
+        to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+      };
+
+      const a = new LoroDoc();
+      const b = new LoroDoc();
+      a.setPeerId(1);
+      b.setPeerId(2);
+      const text = a.getText("t");
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      const chunk = "x".repeat(10_000);
+
+      for (let i = 0; i < 10; i += 1) {
+        text.insert(0, "a");
+        a.commit();
+        send(a, b);
+        b.getText("t").insert(0, chunk);
+        b.commit();
+        send(b, a);
+        expect(undo.undo()).toBe(true);
+        // Individual undo-stack cleanup must drop the 10k remote diff even while redo is non-empty.
+        // (WASM base overhead for a single redo entry is ~1,388 bytes vs >20,000 if leaked.)
+        expect(undo.canUndo()).toBe(false);
+        expect(undo.canRedo()).toBe(true);
+        expect(undo.usedBytes()).toBeLessThan(2_000);
+
+        undo.clearRedo();
+        expect(undo.canUndo()).toBe(false);
+        expect(undo.canRedo()).toBe(false);
+        expect(undo.usedBytes()).toBeLessThan(500);
+      }
+
+      undo.setMaxUndoBytes(10_000);
+      text.insert(0, "Y");
+      a.commit();
+      expect(undo.canUndo()).toBe(true);
+      expect(undo.undo()).toBe(true);
+    });
   });
 }
 

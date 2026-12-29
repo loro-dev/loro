@@ -1971,14 +1971,13 @@ export class LoroText extends LoroContainer {
     return this._sequence.physicalIdRuns(from, to + 1);
   }
 
-  /** Runs of the elements whose attribute an applied style changes. */
+  /** Runs of the elements whose winning style is `style`. */
   _styleChangeRuns(style: TextStyle): SequenceIdRun[] {
     return this._styleIndex.winningRuns(
       this._styleMemberRuns(style),
       style.key,
       style,
       this._styleVersion,
-      styleValuesEqual,
     );
   }
 

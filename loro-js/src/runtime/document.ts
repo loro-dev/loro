@@ -8655,23 +8655,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           key,
           text._styleVersion,
           styleVersion,
-          (l, r) =>
-            (l !== null) === (r !== null) &&
-            eventValuesEqual(l ?? undefined, r ?? undefined),
         )) {
-          const beforePresent =
-            transition.before !== undefined && transition.before.value !== null;
-          const beforeValue = beforePresent ? transition.before!.value : undefined;
           const afterPresent =
             transition.after !== undefined && transition.after.value !== null;
           const afterValue = afterPresent ? transition.after!.value : undefined;
-          if (
-            !transition.intermediateChanged &&
-            beforePresent === afterPresent &&
-            eventValuesEqual(beforeValue, afterValue)
-          ) {
-            continue;
-          }
           const retainedRuns = subtractSequenceIdRuns([transition.run], removedRuns);
           for (const range of text._sequence.visibleMetricRangesForIdRuns(
             retainedRuns,
