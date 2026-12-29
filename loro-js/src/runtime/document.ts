@@ -2199,6 +2199,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     to: Frontiers,
     forJson: boolean,
     onAtFrom?: () => void,
+    onAtTo?: (diffs: [ContainerID, Diff][]) => void,
   ): [ContainerID, Diff | JsonDiff][] {
     this.#commit({}, true);
     const fromVersion = this.#versionForExistingFrontiers(from);
@@ -2352,13 +2353,17 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         fromVersion,
         this.#changesOnlyDiff,
       );
-      return completed.map(
+      const result = completed.map(
         ([id, diff]) =>
           [id, forJson ? diffForJson(diff) : stripUnknownFromDiff(diff)] as [
             ContainerID,
             Diff | JsonDiff,
           ],
       );
+      if (!forJson && onAtTo !== undefined) {
+        onAtTo(result as [ContainerID, Diff][]);
+      }
+      return result;
     } catch (error) {
       failed = true;
       throw error;
@@ -5284,7 +5289,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   _diffUndoRange(
     from: readonly CodecId[],
     to: readonly CodecId[],
-    options: { changesOnly: boolean; onAtFrom?: () => void },
+    options: {
+      changesOnly: boolean;
+      onAtFrom?: () => void;
+      onAtTo?: (batch: UndoDiffBatch) => void;
+    },
   ): {
     readonly diff: UndoDiffBatch;
     readonly treePlacementsAtDeps: Map<ContainerID, Map<TreeID, UndoTreePlacement>>;
@@ -5440,15 +5449,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
     }
 
-    try {
-      this.#changesOnlyDiff = options.changesOnly;
-      this.#skipRevivedTreeSubtree = options.changesOnly;
-      const publicDiffs = this.#diffWithHook(
-        from.map(formatOpId),
-        to.map(formatOpId),
-        false,
-        options.onAtFrom,
-      ) as [ContainerID, Diff][];
+    const populateBatch = (publicDiffs: [ContainerID, Diff][]): void => {
       for (const [cid, d] of publicDiffs) {
         const container = this.getContainerById(cid);
         const undoDiff = this.#publicDiffToUndoDiff(
@@ -5462,6 +5463,25 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         if (undoDiff !== undefined) {
           batch.upsert(cid, undoDiff);
         }
+      }
+    };
+    try {
+      this.#changesOnlyDiff = options.changesOnly;
+      this.#skipRevivedTreeSubtree = options.changesOnly;
+      const publicDiffs = this.#diffWithHook(
+        from.map(formatOpId),
+        to.map(formatOpId),
+        false,
+        options.onAtFrom,
+        options.onAtTo !== undefined
+          ? (diffs) => {
+              populateBatch(diffs);
+              options.onAtTo!(batch);
+            }
+          : undefined,
+      ) as [ContainerID, Diff][];
+      if (options.onAtTo === undefined) {
+        populateBatch(publicDiffs);
       }
     } finally {
       this.#changesOnlyDiff = prevChangesOnly;
@@ -8635,6 +8655,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           key,
           text._styleVersion,
           styleVersion,
+          (l, r) =>
+            (l !== null) === (r !== null) &&
+            eventValuesEqual(l ?? undefined, r ?? undefined),
         )) {
           const beforePresent =
             transition.before !== undefined && transition.before.value !== null;
@@ -8643,6 +8666,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             transition.after !== undefined && transition.after.value !== null;
           const afterValue = afterPresent ? transition.after!.value : undefined;
           if (
+            !transition.intermediateChanged &&
             beforePresent === afterPresent &&
             eventValuesEqual(beforeValue, afterValue)
           ) {
@@ -15919,7 +15943,7 @@ function buildScalarCheckpoints(str: string): number[] {
   while (off < str.length) {
     off += str.codePointAt(off)! > 0xffff ? 2 : 1;
     scalar += 1;
-    if ((scalar & 63) === 0) checkpoints.push(off);
+    if ((scalar & 15) === 0) checkpoints.push(off);
   }
   return checkpoints;
 }
@@ -15935,21 +15959,32 @@ function resolveScalarUtf16Offset(
   const entry = cache?.get(op);
   if (entry !== undefined) {
     if (targetScalar === entry.scalar) return entry.utf16;
-    if (targetScalar > entry.scalar) {
-      let off = entry.utf16;
-      let scalar = entry.scalar;
-      while (scalar < targetScalar && off < str.length) {
-        off += str.codePointAt(off)! > 0xffff ? 2 : 1;
-        scalar += 1;
+    let scalar: number;
+    let off: number;
+    if (targetScalar < entry.scalar) {
+      const checkpoints = (entry.checkpoints ??= buildScalarCheckpoints(str));
+      const block = Math.min(targetScalar >>> 4, checkpoints.length - 1);
+      scalar = block << 4;
+      off = checkpoints[block]!;
+    } else {
+      if (entry.checkpoints === undefined && targetScalar - entry.scalar > 64) {
+        entry.checkpoints = buildScalarCheckpoints(str);
       }
-      entry.scalar = scalar;
-      entry.utf16 = off;
-      return off;
+      if (entry.checkpoints !== undefined) {
+        const block = Math.min(targetScalar >>> 4, entry.checkpoints.length - 1);
+        const cpScalar = block << 4;
+        if (cpScalar > entry.scalar) {
+          scalar = cpScalar;
+          off = entry.checkpoints[block]!;
+        } else {
+          scalar = entry.scalar;
+          off = entry.utf16;
+        }
+      } else {
+        scalar = entry.scalar;
+        off = entry.utf16;
+      }
     }
-    const checkpoints = (entry.checkpoints ??= buildScalarCheckpoints(str));
-    const block = targetScalar >>> 6;
-    let scalar = block << 6;
-    let off = checkpoints[block] ?? checkpoints[checkpoints.length - 1] ?? 0;
     while (scalar < targetScalar && off < str.length) {
       off += str.codePointAt(off)! > 0xffff ? 2 : 1;
       scalar += 1;
@@ -15958,13 +15993,25 @@ function resolveScalarUtf16Offset(
     entry.utf16 = off;
     return off;
   }
-  let off = 0;
   let scalar = 0;
+  let off = 0;
+  let checkpoints: number[] | undefined;
+  if (cache !== undefined && targetScalar > 64) {
+    checkpoints = buildScalarCheckpoints(str);
+    const block = Math.min(targetScalar >>> 4, checkpoints.length - 1);
+    scalar = block << 4;
+    off = checkpoints[block]!;
+  }
   while (scalar < targetScalar && off < str.length) {
     off += str.codePointAt(off)! > 0xffff ? 2 : 1;
     scalar += 1;
   }
-  cache?.set(op, { scalar, utf16: off });
+  cache?.set(
+    op,
+    checkpoints === undefined
+      ? { scalar, utf16: off }
+      : { scalar, utf16: off, checkpoints },
+  );
   return off;
 }
 

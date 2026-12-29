@@ -10,7 +10,7 @@ import {
 } from "./containers";
 import { formatTreeId } from "./ids";
 import { deepValuesEqual } from "./internal";
-import type { ContainerID, CounterSpan, TreeID } from "./types";
+import type { ContainerID, CounterSpan, PeerID, TreeID } from "./types";
 import {
   compareIdLp,
   idLpKey,
@@ -60,6 +60,7 @@ export interface UndoHostDoc {
   _treeStyleExpand(key: string): "before" | "after" | "both" | "none" | undefined;
   _styleExpand(key: string): "before" | "after" | "both" | "none";
   _isContainerUnknown(cid: ContainerID): boolean;
+  _lamportOf(peer: PeerID, counter: number): number;
 }
 
 export type UndoHistoryOp =
@@ -1092,7 +1093,14 @@ export function decideUndoStep(
     if (doc._containerPresence(targetCid) === "gone") continue;
     if (d.type === "text") {
       if (
-        d.diff.some((item) => (item.insert?.length ?? 0) > 0 || (item.delete ?? 0) > 0)
+        d.diff.some(
+          (item) =>
+            (item.insert?.length ?? 0) > 0 ||
+            (item.delete ?? 0) > 0 ||
+            (item.retain !== undefined &&
+              item.attributes !== undefined &&
+              Object.keys(item.attributes).length > 0),
+        )
       ) {
         hasDiffWrites = true;
         break;

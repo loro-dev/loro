@@ -1013,6 +1013,377 @@ for (const [name, engine] of getRuntimeCases()) {
       );
       expect(d1.getText("t").toString()).toBe("");
     });
+
+    test("B4: undo preserves collaborator formatting on restored text (including shifted remote overwrites)", () => {
+      const send = (
+        from: InstanceType<typeof LoroDoc>,
+        to: InstanceType<typeof LoroDoc>,
+      ) => {
+        to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+      };
+      const makePair = (
+        expand: "none" | "before" | "after" | "both",
+        initial: string,
+      ) => {
+        const a = new LoroDoc();
+        const b = new LoroDoc();
+        a.setPeerId(1);
+        b.setPeerId(2);
+        a.configTextStyle({ p: { expand }, q: { expand: "before" } });
+        b.configTextStyle({ p: { expand }, q: { expand: "before" } });
+        a.getText("text").insert(0, initial);
+        a.commit();
+        send(a, b);
+        return { a, b };
+      };
+
+      // 1. Astra Round 4 exact reproduction + sync A -> B.
+      {
+        const { a, b } = makePair("none", "ab");
+        const text = a.getText("text");
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        a.commit();
+        send(a, b);
+        b.getText("text").mark({ start: 1, end: 2 }, "p", "blue");
+        b.commit();
+        send(b, a);
+        text.delete(1, 1);
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([
+          { insert: "a" },
+          { insert: "b", attributes: { p: "blue" } },
+        ]);
+        send(a, b);
+        expect(b.getText("text").toDelta()).toEqual(text.toDelta());
+      }
+
+      // 2. Rust undo_on_a_reinserted_character_keeps_a_shifted_remote_overwrite.
+      {
+        const { a, b } = makePair("none", "ab");
+        const text = a.getText("text");
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        a.commit();
+        send(a, b);
+        b.getText("text").mark({ start: 1, end: 2 }, "p", "blue");
+        b.commit();
+        send(b, a);
+        text.delete(1, 1);
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        send(a, b);
+        b.getText("text").insert(0, "🐈");
+        b.commit();
+        send(b, a);
+        const shifted = text.toDelta();
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([
+          { insert: "🐈a" },
+          { insert: "b", attributes: { p: "blue" } },
+        ]);
+        expect(undo.redo()).toBe(true);
+        expect(text.toDelta()).toEqual(shifted);
+      }
+
+      // 3. Rust undo_of_a_mark_keeps_a_later_remote_style_on_original_and_restored_chars.
+      {
+        const { a, b } = makePair("none", "#ab#");
+        const text = a.getText("text");
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 1, end: 3 }, "p", "red");
+        a.commit();
+        text.delete(2, 1);
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        send(a, b);
+        b.getText("text").mark({ start: 1, end: 3 }, "p", "blue");
+        b.commit();
+        send(b, a);
+        const blue = b.getText("text").toDelta();
+        undo.undo();
+        expect(text.toDelta()).toEqual(blue);
+        send(a, b);
+        expect(b.getText("text").toDelta()).toEqual(blue);
+      }
+
+      // 4. Rust undo_after_an_excluded_unmark_and_reinsertion_keeps_a_remote_overwrite.
+      {
+        const { a, b } = makePair("none", "ab");
+        const text = a.getText("text");
+        text.mark({ start: 0, end: 2 }, "p", "green");
+        a.commit();
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        undo.addExcludeOriginPrefix("sys");
+        undo.groupStart();
+        text.mark({ start: 0, end: 2 }, "q", true);
+        a.commit();
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        a.commit();
+        undo.groupEnd();
+
+        text.unmark({ start: 0, end: 2 }, "p");
+        a.setNextCommitOrigin("sys:style");
+        a.commit();
+        send(a, b);
+        b.getText("text").mark({ start: 1, end: 2 }, "p", "blue");
+        b.commit();
+        send(b, a);
+
+        const before = text.toDelta();
+        text.delete(0, 2);
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual(before);
+        send(a, b);
+        b.getText("text").insert(0, "🐈");
+        b.commit();
+        send(b, a);
+
+        const shifted = text.toDelta();
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual([
+            { insert: "🐈" },
+            { insert: "a", attributes: { p: "green" } },
+            { insert: "b", attributes: { p: "blue" } },
+          ]);
+          expect(undo.redo()).toBe(true);
+          expect(text.toDelta()).toEqual(shifted);
+        }
+        send(a, b);
+        expect(b.getText("text").toDelta()).toEqual(shifted);
+      }
+
+      // 5. Rust skipped_local_style_does_not_claim_a_matching_remote_color_after_catch_up.
+      const cases: readonly (readonly [
+        boolean,
+        string,
+        readonly [number, number],
+        boolean,
+      ])[] = [
+        [false, "blue", [0, 3], false],
+        [true, "blue", [0, 3], false],
+        [false, "red", [0, 3], false],
+        [true, "red", [0, 3], false],
+        [false, "red", [1, 2], false],
+        [true, "red", [1, 2], true],
+        [false, "red", [0, 1], true],
+      ];
+      for (const [delayed, color, skipped, other] of cases) {
+        const { a, b } = makePair("none", "abc");
+        const text = a.getText("text");
+        if (other) {
+          const c = new LoroDoc();
+          c.setPeerId(3);
+          c.configTextStyle({ p: { expand: "none" }, q: { expand: "before" } });
+          send(a, c);
+          c.getText("text").mark({ start: 0, end: 3 }, "p", "green");
+          c.commit();
+          send(c, a);
+        } else {
+          text.mark({ start: 0, end: 3 }, "p", "green");
+          a.commit();
+        }
+        const undo = new UndoManager(a, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 3 }, "p", "red");
+        a.commit();
+        undo.pause();
+        text.mark({ start: skipped[0], end: skipped[1] }, "p", "blue");
+        a.commit();
+        undo.resume();
+        send(a, b);
+        b.getText("text").mark({ start: 1, end: 2 }, "p", "yellow");
+        b.commit();
+        b.getText("text").mark({ start: 1, end: 2 }, "p", color);
+        b.commit();
+
+        if (delayed) {
+          undo.pause();
+          a.detach();
+        }
+        send(b, a);
+        if (delayed) {
+          a.attach();
+        }
+        const before = text.toDelta();
+        text.delete(1, 1);
+        if (delayed) {
+          undo.resume();
+        }
+        a.commit();
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual(before);
+        expect(undo.undo()).toBe(true);
+        expect(text.toDelta()).toEqual([
+          { insert: "a", attributes: { p: "green" } },
+          { insert: "b", attributes: { p: color } },
+          { insert: "c", attributes: { p: "green" } },
+        ]);
+        expect(undo.redo()).toBe(true);
+        expect(text.toDelta()).toEqual(before);
+      }
+    });
+
+    test("M17: paused and excluded local formatting matches across restored and original characters", () => {
+      // Astra Round 4 reproduction without deletion (and redo).
+      {
+        const doc = new LoroDoc();
+        doc.setPeerId(1);
+        doc.configTextStyle({ p: { expand: "none" } });
+        const text = doc.getText("t");
+        text.insert(0, "ab");
+        doc.commit();
+        const plain = text.toDelta();
+
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        text.mark({ start: 0, end: 2 }, "p", "red");
+        doc.commit();
+        undo.pause();
+        text.mark({ start: 0, end: 2 }, "p", "blue");
+        doc.commit();
+        undo.resume();
+        const blue = text.toDelta();
+
+        for (let cycle = 0; cycle < 2; cycle += 1) {
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual(plain);
+          expect(undo.redo()).toBe(true);
+          expect(text.toDelta()).toEqual(blue);
+        }
+      }
+
+      // Rust undo_of_a_mark_treats_a_later_local_style_the_same_on_restored_chars.
+      for (const paused of [false, true]) {
+        for (const deleted of [1, 2]) {
+          const doc = new LoroDoc();
+          doc.setPeerId(1);
+          doc.configTextStyle({ p: { expand: "none" }, q: { expand: "before" } });
+          const text = doc.getText("text");
+          text.insert(0, "#ab#");
+          doc.commit();
+          const plain = text.toDelta();
+          const undo = new UndoManager(doc, { mergeInterval: 0 });
+          undo.addExcludeOriginPrefix("sys");
+          text.mark({ start: 1, end: 3 }, "p", "red");
+          doc.commit();
+          const red = text.toDelta();
+          text.delete(deleted, 1);
+          doc.commit();
+          expect(undo.undo()).toBe(true);
+          expect(text.toDelta()).toEqual(red);
+
+          if (paused) undo.pause();
+          text.mark({ start: 1, end: 3 }, "p", "blue");
+          if (!paused) doc.setNextCommitOrigin("sys:style");
+          doc.commit();
+          if (paused) undo.resume();
+          const blue = text.toDelta();
+
+          for (let cycle = 0; cycle < 2; cycle += 1) {
+            expect(undo.undo()).toBe(true);
+            expect(text.toDelta()).toEqual(plain);
+            expect(undo.redo()).toBe(true);
+            expect(text.toDelta()).toEqual(blue);
+          }
+        }
+      }
+
+      // Rust undo_keeps_a_skipped_style_outside_the_range_it_changed.
+      for (const grouped of [false, true]) {
+        for (const paused of [false, true]) {
+          const doc = new LoroDoc();
+          doc.setPeerId(1);
+          doc.configTextStyle({ p: { expand: "none" }, q: { expand: "before" } });
+          const text = doc.getText("text");
+          text.insert(0, "ab");
+          text.mark({ start: 0, end: 2 }, "p", "green");
+          doc.commit();
+          const undo = new UndoManager(doc, { mergeInterval: 0 });
+          undo.addExcludeOriginPrefix("sys");
+          if (grouped) {
+            undo.groupStart();
+            text.mark({ start: 1, end: 2 }, "p", "red");
+            doc.commit();
+          }
+          text.mark({ start: 0, end: 2 }, "q", true);
+          doc.commit();
+          if (grouped) undo.groupEnd();
+          if (paused) undo.pause();
+          text.mark({ start: 0, end: 2 }, "p", "blue");
+          if (!paused) doc.setNextCommitOrigin("sys:paint");
+          doc.commit();
+          if (paused) undo.resume();
+
+          const blue = text.toDelta();
+          let deletedUndoOk = true;
+          let afterDeleteUndo = blue;
+          if (grouped) {
+            text.delete(0, 1);
+            doc.commit();
+            deletedUndoOk = undo.undo();
+            afterDeleteUndo = text.toDelta();
+          }
+          expect(deletedUndoOk).toBe(true);
+          expect(afterDeleteUndo).toEqual(blue);
+          const expected = grouped
+            ? [
+                { insert: "a", attributes: { p: "blue" } },
+                { insert: "b", attributes: { p: "green" } },
+              ]
+            : [{ insert: "ab", attributes: { p: "blue" } }];
+
+          for (let cycle = 0; cycle < 2; cycle += 1) {
+            expect(undo.undo()).toBe(true);
+            expect(text.toDelta()).toEqual(expected);
+            expect(undo.redo()).toBe(true);
+            expect(text.toDelta()).toEqual(blue);
+          }
+        }
+      }
+    });
+
+    test("M18: alternating-order astral Unicode history is accepted", () => {
+      const count = 1_000;
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      doc.getText("t").insert(0, "😀".repeat(count));
+      doc.commit();
+
+      const changes: DecodedChange[] = [];
+      for (let i = 0; i < count; i += 1) {
+        changes.push({
+          id: { peer: 1n, counter: i },
+          dependencies: i === 0 ? [] : [{ peer: 1n, counter: i - 1 }],
+          lamport: i,
+          timestamp: 0n,
+          message: undefined,
+          operations: [
+            {
+              container: { kind: "root", name: "t", containerType: ContainerType.Text },
+              counter: i,
+              length: 1,
+              content: { type: "text-insert", position: i, value: "😀" },
+            },
+          ],
+        });
+      }
+      const alternating: DecodedChange[] = [];
+      let lo = 0;
+      let hi = changes.length - 1;
+      while (lo <= hi) {
+        alternating.push(changes[lo]!);
+        lo += 1;
+        if (lo <= hi) {
+          alternating.push(changes[hi]!);
+          hi -= 1;
+        }
+      }
+      doc.import(makeFastUpdate(alternating, []));
+      expect(doc.getText("t").length).toBe(count * 2);
+    });
   });
 }
 
@@ -1182,9 +1553,8 @@ describe("loro.js review regression specifics", () => {
     expect(u2.usedBytes()).toBeLessThan(200);
   });
 
-  test("M16: codePointAt call count stays linear across forward and reverse astral changes", () => {
-    const count = 4_000;
-    const makeChanges = (): DecodedChange[] => {
+  test("M16/M18: codePointAt call count stays linear across forward, reverse, and alternating astral changes", () => {
+    const makeChanges = (count: number): DecodedChange[] => {
       const changes: DecodedChange[] = [];
       for (let i = 0; i < count; i += 1) {
         changes.push({
@@ -1205,15 +1575,32 @@ describe("loro.js review regression specifics", () => {
       }
       return changes;
     };
-
-    for (const reversed of [false, true]) {
+    const measure = (
+      count: number,
+      order: "forward" | "reverse" | "alternating",
+    ): number => {
       const doc = new JsLoroDoc();
       doc.setPeerId(1);
       doc.getText("t").insert(0, "😀".repeat(count));
       doc.commit();
 
-      const changes = makeChanges();
-      if (reversed) changes.reverse();
+      let changes = makeChanges(count);
+      if (order === "reverse") {
+        changes.reverse();
+      } else if (order === "alternating") {
+        const alt: DecodedChange[] = [];
+        let lo = 0;
+        let hi = changes.length - 1;
+        while (lo <= hi) {
+          alt.push(changes[lo]!);
+          lo += 1;
+          if (lo <= hi) {
+            alt.push(changes[hi]!);
+            hi -= 1;
+          }
+        }
+        changes = alt;
+      }
       const blob = makeFastUpdate(changes, []);
 
       let calls = 0;
@@ -1232,9 +1619,16 @@ describe("loro.js review regression specifics", () => {
         spy.mockRestore();
       }
       expect(doc.getText("t").length).toBe(count * 2);
-      // Previously 8,006,000 calls (quadratic); linear + checkpoint lookup is well below 300k.
-      expect(calls).toBeLessThan(reversed ? 300_000 : 40_000);
-    }
+      return calls;
+    };
+
+    expect(measure(4_000, "forward")).toBeLessThan(40_000);
+    expect(measure(4_000, "reverse")).toBeLessThan(100_000);
+    const alt1k = measure(1_000, "alternating");
+    const alt4k = measure(4_000, "alternating");
+    // Previously 4,072,616 calls (quadratic); stride-16 checkpoints stay strictly linear.
+    expect(alt4k).toBeLessThan(100_000);
+    expect(alt4k / alt1k).toBeLessThan(5);
   });
 });
 

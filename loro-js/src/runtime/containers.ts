@@ -2016,14 +2016,20 @@ export class LoroText extends LoroContainer {
   /**
    * Visits visible UTF-16 runs inside `[utf16Start, utf16End)` whose elements
    * belong to `peer` with `counter >= minCounter` (used for reinserted-character
-   * style recovery in `undo-text-styles.ts`).
+   * style recovery in `undo-text-styles.ts`). Adjacent elements are only merged
+   * when they share the same style-membership map reference.
    */
   _visitNewerLocalRuns(
     utf16Start: number,
     utf16End: number,
     peer: bigint,
     minCounter: number,
-    visit: (runStart: number, runEnd: number, firstId: CodecId) => void,
+    visit: (
+      runStart: number,
+      runEnd: number,
+      firstId: CodecId,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ) => void,
   ): void {
     const len = this.length;
     const clampedStart = Math.max(0, Math.min(len, utf16Start));
@@ -2033,22 +2039,26 @@ export class LoroText extends LoroContainer {
     const to = this.#endEntityBeforeTrailingAnchors(
       this.#alignBoundary(clampedEnd, true),
     );
+    const hasStyles = !this._styleIndex.isEmpty;
     let cursor = clampedStart;
     let runStart = -1;
     let runEnd = -1;
     let runFirstId: CodecId | undefined;
+    let runHistories: ReadonlyMap<string, readonly TextStyle[]> | undefined;
     const emit = (s: number, e: number, firstId: CodecId): void => {
       if (s >= e) return;
-      if (runStart >= 0 && runEnd === s) {
+      const histories = hasStyles ? this._styleIndex.membershipAt(firstId) : undefined;
+      if (runStart >= 0 && runEnd === s && runHistories === histories) {
         runEnd = e;
         return;
       }
       if (runStart >= 0 && runFirstId !== undefined) {
-        visit(runStart, runEnd, runFirstId);
+        visit(runStart, runEnd, runFirstId, runHistories);
       }
       runStart = s;
       runEnd = e;
       runFirstId = firstId;
+      runHistories = histories;
     };
     this._sequence.forEachVisibleStorageRange(
       from,
@@ -2085,7 +2095,93 @@ export class LoroText extends LoroContainer {
       },
     );
     if (runStart >= 0 && runFirstId !== undefined) {
-      visit(runStart, runEnd, runFirstId);
+      visit(runStart, runEnd, runFirstId, runHistories);
+    }
+  }
+
+  /**
+   * Bounded O(range) visitor over visible style runs inside `[utf16Start, utf16End)`.
+   * Visits every visible subrange (including unstyled runs with `histories === undefined`),
+   * coalescing only adjacent elements with the same `histories` reference.
+   */
+  _visitStyleRunsInRange(
+    utf16Start: number,
+    utf16End: number,
+    visit: (
+      start: number,
+      end: number,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ) => void,
+  ): void {
+    const len = this.length;
+    const clampedStart = Math.max(0, Math.min(len, utf16Start));
+    const clampedEnd = Math.max(clampedStart, Math.min(len, utf16End));
+    if (clampedStart >= clampedEnd) return;
+    const from = this.#requireBoundary(this.#alignBoundary(clampedStart, false));
+    const to = this.#endEntityBeforeTrailingAnchors(
+      this.#alignBoundary(clampedEnd, true),
+    );
+    const hasStyles = !this._styleIndex.isEmpty;
+    let cursor = clampedStart;
+    let runStart = -1;
+    let runEnd = -1;
+    let runHistories: ReadonlyMap<string, readonly TextStyle[]> | undefined;
+    const emit = (
+      s: number,
+      e: number,
+      histories: ReadonlyMap<string, readonly TextStyle[]> | undefined,
+    ): void => {
+      if (s >= e) return;
+      if (runStart >= 0 && runEnd === s && runHistories === histories) {
+        runEnd = e;
+        return;
+      }
+      if (runStart >= 0) {
+        visit(runStart, runEnd, runHistories);
+      }
+      runStart = s;
+      runEnd = e;
+      runHistories = histories;
+    };
+    this._sequence.forEachVisibleStorageRange(
+      from,
+      to,
+      (span, spanStart, spanEnd) => {
+        if (span instanceof TextSequenceSpan) {
+          for (let offset = spanStart; offset < spanEnd; offset += 1) {
+            const textLen = span.textRange(offset, offset + 1).length;
+            const elStart = cursor;
+            cursor += textLen;
+            const histories = hasStyles
+              ? this._styleIndex.membershipAt(span.idAt(offset))
+              : undefined;
+            emit(elStart, cursor, histories);
+          }
+          return;
+        }
+        for (let offset = spanStart; offset < spanEnd; offset += 1) {
+          const element = span.elementAt(offset);
+          if (element.anchor !== undefined) continue;
+          const elStart = cursor;
+          cursor += element.value.length;
+          const histories = hasStyles
+            ? this._styleIndex.membershipAt(element.id)
+            : undefined;
+          emit(elStart, cursor, histories);
+        }
+      },
+      (element) => {
+        if (element.anchor !== undefined) return;
+        const elStart = cursor;
+        cursor += element.value.length;
+        const histories = hasStyles
+          ? this._styleIndex.membershipAt(element.id)
+          : undefined;
+        emit(elStart, cursor, histories);
+      },
+    );
+    if (runStart >= 0) {
+      visit(runStart, runEnd, runHistories);
     }
   }
 

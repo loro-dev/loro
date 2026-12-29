@@ -16,6 +16,7 @@ import type {
   Value,
 } from "./types";
 import {
+  hasTextMark,
   LocalInverse,
   UndoDiffBatch,
   type InternalUndoEvent,
@@ -33,7 +34,12 @@ import {
   type DecideResult,
   type UndoHostDoc,
 } from "./undo-ownership";
-import { MarkedText } from "./undo-text-styles";
+import {
+  captureImportedMarks,
+  importedMarks,
+  MarkedText,
+  markSources,
+} from "./undo-text-styles";
 
 const MAX_JUDGED_INVERSE_BYTES = 64 * 1024;
 const MAX_REPLY_COMMITS = 4;
@@ -53,6 +59,7 @@ interface StackRow {
 }
 
 interface MissedStretch {
+  readonly row: StackRow;
   readonly from: readonly CodecId[];
   readonly to: readonly CodecId[];
 }
@@ -153,7 +160,7 @@ function estimateItemBytes(item: StackItem): number {
 }
 
 class UndoStack {
-  readonly #rows: StackRow[] = [];
+  readonly #rows: StackRow[] = [{ items: [], remoteDiff: new UndoDiffBatch() }];
   readonly missed: MissedStretch[] = [];
   #size = 0;
   #cachedBytes: number | undefined;
@@ -167,24 +174,49 @@ class UndoStack {
   }
 
   get topItem(): StackItem | undefined {
-    const row = this.#rows.at(-1);
-    return row === undefined ? undefined : row.items.at(-1);
+    for (let r = this.#rows.length - 1; r >= 0; r -= 1) {
+      const items = this.#rows[r]!.items;
+      if (items.length > 0) return items.at(-1);
+    }
+    return undefined;
   }
 
   get firstItem(): StackItem | undefined {
-    const row = this.#rows[0];
-    return row === undefined ? undefined : row.items[0];
+    for (let r = 0; r < this.#rows.length; r += 1) {
+      const items = this.#rows[r]!.items;
+      if (items.length > 0) return items[0];
+    }
+    return undefined;
+  }
+
+  hasTrackedLocalMarks(): boolean {
+    if (this.#rows.at(-1)?.remoteDiff.tracksLocalMarks) return true;
+    return this.missed.some((m) => m.row.remoteDiff.tracksLocalMarks);
   }
 
   clear(): void {
     this.#rows.length = 0;
+    this.#rows.push({ items: [], remoteDiff: new UndoDiffBatch() });
     this.missed.length = 0;
     this.#size = 0;
     this.#cachedBytes = 0;
   }
 
+  invalidateBytes(): void {
+    this.#cachedBytes = undefined;
+  }
+
   #invalidateBytes(): void {
     this.#cachedBytes = undefined;
+  }
+
+  #collapseTrailingEmpty(): void {
+    while (this.#rows.length > 1 && this.#rows.at(-1)!.items.length === 0) {
+      const popped = this.#rows.pop()!;
+      if (!popped.remoteDiff.isEmpty || popped.remoteDiff.tracksLocalMarks) {
+        this.#rows.at(-1)!.remoteDiff.composeStackChanges(popped.remoteDiff);
+      }
+    }
   }
 
   estimatedBytes(): number {
@@ -207,25 +239,42 @@ class UndoStack {
     shouldMerge: boolean,
     mergeGroup: UndoGroup | undefined,
   ): void {
+    const last = this.#rows.at(-1)!;
+    const top = last.items.at(-1);
+    const isDisjointWithMerge =
+      (mergeGroup !== undefined &&
+        [...last.remoteDiff.entries.keys()].every(
+          (cid) => !mergeGroup.affectedCids.has(cid),
+        )) ||
+      (shouldMerge &&
+        top !== undefined &&
+        [...last.remoteDiff.entries.keys()].every(
+          (cid) => !top.cids.has(cid) && !cids.has(cid),
+        ));
+    const shouldStartNewRow = !last.remoteDiff.isEmpty && !isDisjointWithMerge;
     if (
+      !shouldStartNewRow &&
       shouldMerge &&
       this.#tryMergeTop(span, cids, textStyleCids, inverse, mergeGroup)
     ) {
       return;
     }
-    this.#rows.push({
-      items: [
-        {
-          span: { start: span.start, end: span.end },
-          meta,
-          inverse,
-          cids,
-          textStyleCids,
-          markedTexts: undefined,
-        },
-      ],
-      remoteDiff: new UndoDiffBatch(),
-    });
+    const item: StackItem = {
+      span: { start: span.start, end: span.end },
+      meta,
+      inverse,
+      cids,
+      textStyleCids,
+      markedTexts: undefined,
+    };
+    if (shouldStartNewRow) {
+      this.#rows.push({
+        items: [item],
+        remoteDiff: last.remoteDiff.nextStackRow(),
+      });
+    } else {
+      last.items.push(item);
+    }
     this.#size += 1;
     this.#invalidateBytes();
   }
@@ -247,13 +296,12 @@ class UndoStack {
     inverse: LocalInverse | undefined,
     mergeGroup: UndoGroup | undefined,
   ): boolean {
-    const row = this.#rows.at(-1);
-    const top = row?.items.at(-1);
-    if (row === undefined || top === undefined) return false;
+    const row = this.#rows.at(-1)!;
+    const top = row.items.at(-1);
+    if (top === undefined) return false;
     if (top.span.end !== span.start) return false;
 
     if (!row.remoteDiff.isEmpty) {
-      // Allow merge across a disjoint remote diff (both inside groups and mergeInterval).
       for (const cid of row.remoteDiff.entries.keys()) {
         if (top.cids.has(cid) || cids.has(cid) || mergeGroup?.affectedCids.has(cid)) {
           return false;
@@ -275,43 +323,107 @@ class UndoStack {
   pop():
     | { item: StackItem; remoteDiff: UndoDiffBatch; rowRemote: UndoDiffBatch }
     | undefined {
-    const row = this.#rows.at(-1);
-    if (row === undefined || row.items.length === 0) return undefined;
+    this.#collapseTrailingEmpty();
+    const row = this.#rows.at(-1)!;
+    if (row.items.length === 0) {
+      row.remoteDiff.clear();
+      this.missed.length = 0;
+      return undefined;
+    }
     const item = row.items.pop()!;
     this.#size -= 1;
     const rowRemote = row.remoteDiff;
     const remoteCopy = rowRemote.clone();
-    if (row.items.length === 0) {
-      this.#rows.pop();
-      // Fold this row's remote diff into the row below so earlier items stay rebased.
-      const below = this.#rows.at(-1);
-      if (below !== undefined && !rowRemote.isEmpty) {
-        below.remoteDiff.compose(rowRemote);
-      }
-    }
     this.#invalidateBytes();
     return { item, remoteDiff: remoteCopy, rowRemote };
   }
 
-  restorePopped(item: StackItem, remoteDiff: UndoDiffBatch): void {
-    const topRow = this.#rows.at(-1);
-    if (topRow !== undefined && topRow.remoteDiff.isEmpty && remoteDiff.isEmpty) {
-      topRow.items.push(item);
-    } else {
-      this.#rows.push({ items: [item], remoteDiff: remoteDiff.clone() });
-    }
+  restorePopped(item: StackItem): void {
+    const last = this.#rows.at(-1)!;
+    last.items.push(item);
     this.#size += 1;
     this.#invalidateBytes();
   }
 
-  composeRemoteEvent(diff: UndoDiffBatch, originalOnly?: ReadonlySet<ContainerID>): void {
+  sealMissedChanges(from: readonly CodecId[], to: readonly CodecId[]): void {
+    if (this.#size === 0) return;
+    this.#invalidateBytes();
+    const row = this.#rows.at(-1)!;
+    this.missed.push({
+      row,
+      from: from.map((d) => ({ ...d })),
+      to: to.map((d) => ({ ...d })),
+    });
+    this.#rows.push({
+      items: [],
+      remoteDiff: row.remoteDiff.nextStackRow(),
+    });
+  }
+
+  composeRemoteEvent(
+    diff: UndoDiffBatch,
+    source: "ready" | "skipped" | "import" = "ready",
+    context?: {
+      readonly doc: LoroDoc;
+      readonly peer: bigint;
+      readonly stateFrom: readonly CodecId[];
+      readonly to: readonly CodecId[];
+    },
+    originalOnly?: ReadonlySet<ContainerID>,
+  ): void {
     if (this.#size === 0 || diff.isEmpty) return;
-    const topRow = this.#rows.at(-1)!;
-    topRow.remoteDiff.recordChanges(
+    const row = this.#rows.at(-1)!;
+    const hasAnyMark = diff.order.some((cid) => {
+      const d = diff.entries.get(cid);
+      return d !== undefined && hasTextMark(d);
+    });
+    if (source === "skipped") {
+      if (!row.remoteDiff.tracksLocalMarks && hasAnyMark) {
+        row.remoteDiff.trackLocalMarks();
+      }
+      row.remoteDiff.recordChanges(
+        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
+        originalOnly,
+        row.remoteDiff.tracksLocalMarks
+          ? (_cid, d) =>
+              d.type === "text" && hasTextMark(d)
+                ? { type: "text", diff: markSources(d.diff, true) }
+                : d
+          : undefined,
+      );
+      this.#invalidateBytes();
+      return;
+    }
+    if (source === "import" && context !== undefined) {
+      if (!row.remoteDiff.tracksLocalMarks || !hasAnyMark) {
+        row.remoteDiff.recordChanges(
+          diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
+          originalOnly,
+        );
+        this.#invalidateBytes();
+        return;
+      }
+      const now = context.doc._frontiersCodec();
+      if (!sameFrontiers(now, context.to) || context.doc.getPendingTxnLength() > 0) {
+        this.sealMissedChanges(context.stateFrom, context.to);
+        return;
+      }
+      row.remoteDiff.recordChanges(
+        diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
+        originalOnly,
+        (cid, d) => {
+          if (d.type !== "text" || !hasTextMark(d)) return d;
+          const c = context.doc.getContainerById(cid);
+          return importedMarks(d, c instanceof LoroText ? c : undefined, context.peer);
+        },
+      );
+      this.#invalidateBytes();
+      return;
+    }
+    row.remoteDiff.recordChanges(
       diff.order.map((cid) => ({ cid, diff: diff.entries.get(cid)! })),
       originalOnly,
     );
-    if (diff.tracksLocalMarks) topRow.remoteDiff.tracksLocalMarks = true;
     this.#invalidateBytes();
   }
 
@@ -354,12 +466,30 @@ class UndoStack {
   }
 
   dropOldest(): StackItem | undefined {
-    const row = this.#rows[0];
-    if (row === undefined || row.items.length === 0) return undefined;
+    while (this.#rows.length > 1 && this.#rows[0]!.items.length === 0) {
+      const droppedRow = this.#rows.shift()!;
+      for (let i = this.missed.length - 1; i >= 0; i -= 1) {
+        if (this.missed[i]!.row === droppedRow) this.missed.splice(i, 1);
+      }
+    }
+    const row = this.#rows[0]!;
+    if (row.items.length === 0) {
+      row.remoteDiff.clear();
+      this.missed.length = 0;
+      return undefined;
+    }
     const dropped = row.items.shift()!;
     this.#size -= 1;
     if (row.items.length === 0) {
-      this.#rows.shift();
+      if (this.#rows.length > 1) {
+        const droppedRow = this.#rows.shift()!;
+        for (let i = this.missed.length - 1; i >= 0; i -= 1) {
+          if (this.missed[i]!.row === droppedRow) this.missed.splice(i, 1);
+        }
+      } else {
+        row.remoteDiff.clear();
+        this.missed.length = 0;
+      }
     }
     this.#invalidateBytes();
     return dropped;
@@ -370,7 +500,9 @@ class UndoStack {
   ): number {
     let skipped = 0;
     while (this.#size > 0) {
+      this.#collapseTrailingEmpty();
       const row = this.#rows.at(-1)!;
+      if (row.items.length === 0) break;
       const item = row.items.at(-1)!;
       const deadInverse = judge(item, row.remoteDiff);
       if (deadInverse === undefined) break;
@@ -380,10 +512,14 @@ class UndoStack {
         row.remoteDiff.transformRemoteOverStep(deadInverse);
       }
       if (row.items.length === 0) {
-        this.#rows.pop();
-        const below = this.#rows.at(-1);
-        if (below !== undefined && !row.remoteDiff.isEmpty) {
-          below.remoteDiff.compose(row.remoteDiff);
+        if (this.#rows.length > 1) {
+          const popped = this.#rows.pop()!;
+          if (!popped.remoteDiff.isEmpty || popped.remoteDiff.tracksLocalMarks) {
+            this.#rows.at(-1)!.remoteDiff.composeStackChanges(popped.remoteDiff);
+          }
+        } else {
+          row.remoteDiff.clear();
+          this.missed.length = 0;
         }
       }
       this.#invalidateBytes();
@@ -692,12 +828,8 @@ export class UndoManager {
         !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, stateFrom) &&
         this.#doc._isVersionAhead(stateFrom, this.#inSyncWith)
       ) {
-        const stretch: MissedStretch = {
-          from: this.#inSyncWith.map((d) => ({ ...d })),
-          to: stateFrom.map((d) => ({ ...d })),
-        };
-        if (this.#undo.length > 0) this.#undo.missed.push(stretch);
-        if (this.#redo.length > 0) this.#redo.missed.push(stretch);
+        this.#undo.sealMissedChanges(this.#inSyncWith, stateFrom);
+        this.#redo.sealMissedChanges(this.#inSyncWith, stateFrom);
       }
     }
     this.#inSyncWith = stateTo.map((d) => ({ ...d }));
@@ -705,47 +837,78 @@ export class UndoManager {
 
   #catchUp(): void {
     if (this.#doc.getPendingTxnLength() > 0) return;
-    if (this.#undo.missed.length === 0 && this.#redo.missed.length === 0) {
-      const now = this.#doc._frontiersCodec();
-      if (
-        this.#inSyncWith !== undefined &&
-        !sameFrontiers(this.#inSyncWith, now) &&
-        !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, now) &&
-        this.#doc._isVersionAhead(now, this.#inSyncWith)
-      ) {
-        const caught = this.#doc._diffUndoRange(this.#inSyncWith, now, {
-          changesOnly: false,
-        });
-        this.#undo.composeRemoteEvent(caught.diff);
-        this.#redo.composeRemoteEvent(caught.diff);
-        this.#inSyncWith = now;
-      }
-      return;
-    }
-    for (const stack of [this.#undo, this.#redo]) {
-      if (stack.missed.length === 0) continue;
-      for (const stretch of stack.missed) {
-        const caught = this.#doc._diffUndoRange(stretch.from, stretch.to, {
-          changesOnly: false,
-        });
-        stack.composeRemoteEvent(caught.diff);
-      }
-      stack.missed.length = 0;
-    }
+    const isTracked = (): boolean =>
+      this.#undo.hasTrackedLocalMarks() || this.#redo.hasTrackedLocalMarks();
+    const read = (from: readonly CodecId[], to: readonly CodecId[]): UndoDiffBatch => {
+      const tracked = isTracked();
+      const peerBig = BigInt(this.#peer);
+      const caught = this.#doc._diffUndoRange(from, to, {
+        changesOnly: false,
+        ...(tracked
+          ? {
+              onAtTo: (batch) => {
+                captureImportedMarks(this.#doc, batch, peerBig);
+              },
+            }
+          : {}),
+      });
+      return caught.diff;
+    };
     const now = this.#doc._frontiersCodec();
-    if (
+    const nothingChanged =
       this.#inSyncWith !== undefined &&
       !sameFrontiers(this.#inSyncWith, now) &&
-      !this.#doc._movedWithoutVisibleChange(this.#inSyncWith, now) &&
-      this.#doc._isVersionAhead(now, this.#inSyncWith)
-    ) {
-      const caught = this.#doc._diffUndoRange(this.#inSyncWith, now, {
-        changesOnly: false,
-      });
-      this.#undo.composeRemoteEvent(caught.diff);
-      this.#redo.composeRemoteEvent(caught.diff);
+      this.#doc._movedWithoutVisibleChange(this.#inSyncWith, now);
+    const ahead =
+      this.#inSyncWith !== undefined &&
+      !sameFrontiers(this.#inSyncWith, now) &&
+      !nothingChanged &&
+      this.#doc._isVersionAhead(now, this.#inSyncWith);
+
+    const noted = [...this.#undo.missed, ...this.#redo.missed];
+    const stretches: {
+      readonly from: readonly CodecId[];
+      readonly to: readonly CodecId[];
+      readonly diff: UndoDiffBatch;
+    }[] = [];
+    for (const stretch of noted) {
+      if (
+        !stretches.some(
+          (s) => sameFrontiers(s.from, stretch.from) && sameFrontiers(s.to, stretch.to),
+        )
+      ) {
+        stretches.push({
+          from: stretch.from,
+          to: stretch.to,
+          diff: read(stretch.from, stretch.to),
+        });
+      }
     }
-    this.#inSyncWith = now;
+    const newlyMissed = ahead ? read(this.#inSyncWith!, now) : undefined;
+    for (const stretch of noted) {
+      const found = stretches.find(
+        (s) => sameFrontiers(s.from, stretch.from) && sameFrontiers(s.to, stretch.to),
+      )!;
+      stretch.row.remoteDiff.recordChanges(
+        found.diff.order.map((cid) => ({ cid, diff: found.diff.entries.get(cid)! })),
+      );
+    }
+    this.#undo.missed.length = 0;
+    this.#redo.missed.length = 0;
+    this.#undo.invalidateBytes();
+    this.#redo.invalidateBytes();
+    if (newlyMissed !== undefined) {
+      this.#undo.composeRemoteEvent(newlyMissed, "ready");
+      this.#redo.composeRemoteEvent(newlyMissed, "ready");
+    }
+    if (
+      this.#inSyncWith === undefined ||
+      sameFrontiers(this.#inSyncWith, now) ||
+      ahead ||
+      nothingChanged
+    ) {
+      this.#inSyncWith = now;
+    }
   }
 
   #isExcluded(origin: string): boolean {
@@ -780,8 +943,24 @@ export class UndoManager {
     if (event.by === "import") {
       const disjoint = this.#isDisjointWithGroup(event.changesForUndo);
       this.#observe(event.stateFrom, event.to);
-      this.#undo.composeRemoteEvent(event.changesForUndo, event.originalOnlyCids);
-      this.#redo.composeRemoteEvent(event.changesForUndo, event.originalOnlyCids);
+      const importContext = {
+        doc: this.#doc,
+        peer: BigInt(this.#peer),
+        stateFrom: event.stateFrom,
+        to: event.to,
+      };
+      this.#undo.composeRemoteEvent(
+        event.changesForUndo,
+        "import",
+        importContext,
+        event.originalOnlyCids,
+      );
+      this.#redo.composeRemoteEvent(
+        event.changesForUndo,
+        "import",
+        importContext,
+        event.originalOnlyCids,
+      );
       if (!disjoint) {
         this.#group = undefined;
       }
@@ -890,10 +1069,18 @@ export class UndoManager {
   }
 
   #recordExcluded(event: InternalUndoEvent, latestCounter: number): void {
-    const marked = event.changesForUndo.clone();
-    marked.tracksLocalMarks = true;
-    this.#undo.composeRemoteEvent(marked, event.originalOnlyCids);
-    this.#redo.composeRemoteEvent(marked, event.originalOnlyCids);
+    this.#undo.composeRemoteEvent(
+      event.changesForUndo,
+      "skipped",
+      undefined,
+      event.originalOnlyCids,
+    );
+    this.#redo.composeRemoteEvent(
+      event.changesForUndo,
+      "skipped",
+      undefined,
+      event.originalOnlyCids,
+    );
     this.#shrinkToFit();
     this.#nextCounter = Math.max(this.#nextCounter, latestCounter);
   }
@@ -931,7 +1118,7 @@ export class UndoManager {
             moved.upsert(cid, d);
           }
         }
-        this.#stack(step.kind !== "undo").composeRemoteEvent(moved);
+        this.#stack(step.kind !== "undo").composeRemoteEvent(moved, "ready");
         this.#shrinkToFit();
         return;
       }
@@ -1068,6 +1255,16 @@ export class UndoManager {
             if (resolved !== cid) nextAffectedCids.add(resolved);
           }
         }
+        for (const [cid] of decided.styleWrites.visible) nextTextStyleCids.add(cid);
+        for (const cid of decided.styleWrites.deferred.keys()) nextTextStyleCids.add(cid);
+        for (const [cid, d] of decided.diff.entries) {
+          if (
+            d.type === "text" &&
+            d.diff.some((it) => it.retain !== undefined && it.attributes !== undefined)
+          ) {
+            nextTextStyleCids.add(cid);
+          }
+        }
 
         const result = this.#doc._applyUndoStep(
           decided,
@@ -1179,7 +1376,7 @@ export class UndoManager {
           (error.message.includes("Unknown") ||
             error.message.includes("unknown container"));
         if (!isUnknownErr) {
-          source.restorePopped(item, remoteDiff);
+          source.restorePopped(item);
         }
       }
       throw error;
@@ -1324,19 +1521,27 @@ export class UndoManager {
         extraStyleCids.add(cid);
       }
     }
+    const hasAnySkippedMarks =
+      remoteDiff.tracksLocalMarks &&
+      [...extraStyleCids].some((cid) => {
+        const d = remoteDiff.entries.get(cid);
+        return d !== undefined && hasTextMark(d);
+      });
 
     for (let i = 0; i < spans.length; i += 1) {
       const { span, deps } = spans[i]!;
       const from: CodecId[] = [{ peer: peerBig, counter: span.end - 1 }];
       const captureAtStepEnd =
-        mayHaveCopies && i === spans.length - 1
+        (mayHaveCopies || hasAnySkippedMarks) && i === spans.length - 1
           ? () => {
               for (const cid of extraStyleCids) {
                 const c = this.#doc.getContainerById(cid);
                 if (c instanceof LoroText && c._hasAnyStyles()) {
                   const mt = new MarkedText(cid);
-                  mt.capture(c, ownership);
-                  if (mt.originals.size > 0) markedTexts.set(cid, mt);
+                  if (mayHaveCopies || mt.hasSkippedMarks(remoteDiff)) {
+                    mt.capture(c, ownership);
+                    if (mt.originals.size > 0) markedTexts.set(cid, mt);
+                  }
                 }
               }
             }
@@ -1423,14 +1628,8 @@ export class UndoManager {
     const followed = view.rebase(this.#doc, accumulated, remoteDiff, "full");
     if (followed.length > 0) ContainerView.ontoCopies(followed, beforeDiff);
     if (markedTexts.size > 0) {
-      for (const [cid, mt] of markedTexts) {
-        const target = resolveRemap(view.map, cid);
-        const laterDiff = remoteDiff.changesForTarget(target, () =>
-          this.#doc._needsMovableCopy(target),
-        );
-        if (laterDiff?.type === "text") {
-          mt.rebase(laterDiff.diff);
-        }
+      for (const mt of markedTexts.values()) {
+        mt.rebase(this.#doc, remoteDiff, view, accumulated, mayHaveCopies);
       }
     }
 

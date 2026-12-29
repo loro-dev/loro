@@ -1013,6 +1013,30 @@ function estimateSnapshotBytes(snapshot: UndoContainerSnapshot): number {
   }
 }
 
+export function hasTextMark(diff: UndoDiff): boolean {
+  return (
+    diff.type === "text" &&
+    diff.diff.some((it) => it.retain !== undefined && hasAttrs(it.attributes))
+  );
+}
+
+export function priorMarks(diff: UndoDiff): UndoDiff | undefined {
+  if (diff.type !== "text" || !hasTextMark(diff)) return undefined;
+  const next: UndoTextDeltaItem[] = diff.diff.map((item) => {
+    if (item.retain === undefined || !hasAttrs(item.attributes)) return item;
+    const attrs: Record<string, Value> = {};
+    for (const key of Object.keys(item.attributes)) {
+      attrs[key] = null;
+    }
+    return {
+      retain: item.retain,
+      attributes: attrs,
+      ...(item.hasMark ? { hasMark: true } : {}),
+    };
+  });
+  return { type: "text", diff: next };
+}
+
 export class UndoDiffBatch {
   readonly entries = new Map<ContainerID, UndoDiff>();
   order: ContainerID[] = [];
@@ -1085,9 +1109,40 @@ export class UndoDiffBatch {
     );
   }
 
+  nextStackRow(): UndoDiffBatch {
+    const next = new UndoDiffBatch();
+    next.tracksLocalMarks = this.tracksLocalMarks;
+    return next;
+  }
+
+  trackLocalMarks(): void {
+    if (this.tracksLocalMarks) return;
+    this.tracksLocalMarks = true;
+    for (const [cid, diff] of this.entries) {
+      const marked = priorMarks(diff);
+      if (marked !== undefined) this.entries.set(cid, marked);
+    }
+    if (this.beforeHidden !== undefined) {
+      for (const [cid, diff] of this.beforeHidden) {
+        if (diff === undefined) continue;
+        const marked = priorMarks(diff);
+        if (marked !== undefined) this.beforeHidden.set(cid, marked);
+      }
+    }
+  }
+
+  composeStackChanges(other: UndoDiffBatch): void {
+    if (this.tracksLocalMarks || other.tracksLocalMarks) {
+      this.trackLocalMarks();
+      other.trackLocalMarks();
+    }
+    this.compose(other);
+  }
+
   recordChanges(
     items: Iterable<{ readonly cid: ContainerID; readonly diff: UndoDiff }>,
     originalOnly?: ReadonlySet<ContainerID>,
+    transform?: (cid: ContainerID, diff: UndoDiff) => UndoDiff,
   ): void {
     for (const { cid, diff } of items) {
       if (isUndoDiffEmpty(diff)) continue;
@@ -1101,11 +1156,12 @@ export class UndoDiffBatch {
           );
         }
       }
+      const next = transform === undefined ? diff : transform(cid, diff);
       const existing = this.entries.get(cid);
       if (existing === undefined) {
-        this.upsert(cid, cloneUndoDiff(diff));
+        this.upsert(cid, cloneUndoDiff(next));
       } else {
-        this.entries.set(cid, composeUndoDiff(existing, diff));
+        this.entries.set(cid, composeUndoDiff(existing, next));
       }
     }
   }
