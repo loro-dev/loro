@@ -1645,33 +1645,76 @@ fn the_public_barrier_announces_every_commit() {
     });
 }
 
-/// The callback of the last implicit commit runs when the peer id has been changed already.
+fn record_peer_ids(doc: &LoroDoc) -> (loro::Subscription, Arc<Mutex<Vec<loro::ID>>>) {
+    let ids = Arc::new(Mutex::new(vec![]));
+    let ids2 = ids.clone();
+    let sub = doc.subscribe_peer_id_change(Box::new(move |id| {
+        ids2.lock().unwrap().push(*id);
+        true
+    }));
+    (sub, ids)
+}
+
+/// The callback of the last implicit commit runs when the peer id has been changed already. It
+/// can change it again, and write with each.
 #[test]
-fn the_last_peer_id_notification_is_the_current_peer_id() {
+fn peer_ids_are_announced_in_order() {
     must_return("peer id", || {
         for round in [1, 15, 16, 17] {
             let doc = LoroDoc::new();
             doc.set_peer_id(1).unwrap();
-            let ids = Arc::new(Mutex::new(vec![]));
-            let ids2 = ids.clone();
-            let _peer = doc.subscribe_peer_id_change(Box::new(move |id| {
-                ids2.lock().unwrap().push(id.peer);
-                true
-            }));
+            let (_peer, ids) = record_peer_ids(&doc);
             let events = AtomicUsize::new(0);
             let doc2 = doc.clone();
             let _sub = doc.subscribe_root(Arc::new(move |_| {
                 let n = events.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == round {
+                    edit(&doc2, "r");
                     doc2.set_peer_id(3).unwrap();
+                    doc2.set_peer_id(2).unwrap();
                 } else if n < round {
                     doc2.get_text("t").insert(0, "r").unwrap();
                 }
             }));
             doc.get_text("t").insert(0, "a").unwrap();
             doc.set_peer_id(2).unwrap();
-            let last = ids.lock().unwrap().last().copied();
-            assert_eq!(last, Some(doc.peer_id()), "round {round}");
+            let id = |peer, counter| loro::ID::new(peer, counter);
+            // Up to the 15th round the callback runs before the outer change, and writes with 1.
+            let expected = if round < 16 {
+                vec![id(3, 0), id(2, 0), id(2, 0)]
+            } else if round == 16 {
+                vec![id(2, 0), id(3, 0), id(2, 1)]
+            } else {
+                vec![id(2, 0)]
+            };
+            assert_eq!(*ids.lock().unwrap(), expected, "round {round}");
         }
+    });
+}
+
+/// A checkout with detached editing picks a peer id. Its subscriber can write with that and
+/// change it, all before the checkout has announced it.
+#[test]
+fn a_peer_id_that_was_used_is_announced() {
+    must_return("checkout", || {
+        let doc = LoroDoc::new();
+        doc.set_detached_editing(true);
+        edit(&doc, "a");
+        let old = doc.state_frontiers();
+        edit(&doc, "b");
+        let (_peer, ids) = record_peer_ids(&doc);
+        let used = Arc::new(Mutex::new(0));
+        let (doc2, used2) = (doc.clone(), used.clone());
+        let _sub = doc.subscribe_root(Arc::new(move |e| {
+            if e.triggered_by == loro::EventTriggerKind::Checkout {
+                *used2.lock().unwrap() = doc2.peer_id();
+                edit(&doc2, "c");
+                doc2.set_peer_id(3).unwrap();
+            }
+        }));
+        doc.checkout(&old).unwrap();
+        let peers: Vec<_> = ids.lock().unwrap().iter().map(|id| id.peer).collect();
+        assert_eq!(peers, [*used.lock().unwrap(), 3]);
+        assert_eq!(doc.peer_id(), 3);
     });
 }

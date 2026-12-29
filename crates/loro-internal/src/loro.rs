@@ -268,6 +268,7 @@ impl LoroDoc {
                 pre_commit_subs: SubscriberSetWithQueue::new(),
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
                 deferred_notifications: Default::default(),
+                unannounced_peer_ids: Default::default(),
                 held_deliveries: Default::default(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
@@ -424,6 +425,7 @@ impl LoroDoc {
             let turn = self.observer.activity().assign_undo_turn();
             (oplog.next_id(peer), turn)
         };
+        self.unannounced_peer_ids.lock().push_back(change.0);
         self.deferred_notifications.lock().peer_ids.push(change);
     }
 
@@ -1750,10 +1752,14 @@ impl LoroDoc {
             panic.run(|| self.emit_notified_post_commit(post_commit, id_span, hooks));
         }
         panic.run(|| self.observer.emit_notified(notifications.events, hooks));
-        for (id, _) in notifications.peer_ids {
-            // A callback above, or another thread, may have changed it again and announced
-            // that. The last notification must be the current peer id.
-            if id.peer == self.peer_id() {
+        if !notifications.peer_ids.is_empty() {
+            // In the order of the changes. A callback above may have changed the peer id again:
+            // then that change has announced ours before its own.
+            loop {
+                let id = self.unannounced_peer_ids.lock().pop_front();
+                let Some(id) = id else {
+                    break;
+                };
                 panic.run(|| self.peer_id_change_subs.emit(&(), id));
             }
         }

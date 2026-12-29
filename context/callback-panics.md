@@ -120,8 +120,9 @@ What follows for users:
   subscriber sees the document as the operation left it: `set_peer_id` has changed the peer
   id already, and `checkout` may have detached the document, so that an edit fails with
   `AutoCommitNotStarted`.
-- A peer id that has been changed again before its notification is not announced. The last
-  notification is always the current peer id.
+- Changes of the peer id are announced in order, also if a callback changes it again before
+  the first change is announced (`unannounced_peer_ids`). With several peer-id callbacks and
+  several threads, a callback can still get two changes in the other order.
 
 Pre-commit callbacks still run under the transaction lock (see below). Using the document
 there returns an error or panics; it used to hang in release builds. `undo`, `redo`,
