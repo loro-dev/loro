@@ -602,5 +602,151 @@ for (const [name, engine] of getRuntimeCases()) {
       expect(undo.redo()).toBe(true);
       expect(doc.toJSON()).toEqual({ m: { k: [1, 2] } });
     });
+
+    describe.each(["map", "node data"] as const)(
+      "one step sets a key back, imports, and sets it again, in %s",
+      (host) => {
+        type Value = string | false | undefined;
+        const child = { child: ["ours"] };
+        /** `parts` of one step, with commits in them. A peer's edit comes after each. */
+        function step(
+          start: Value,
+          parts: readonly (readonly (Value | typeof child)[])[],
+        ) {
+          const source = makeDoc(3);
+          if (host === "node data") source.getTree("tree").createNode();
+          source.commit();
+          const [a, b] = [makeDoc(1), makeDoc(2)];
+          a.import(source.export({ mode: "snapshot" }));
+          b.import(source.export({ mode: "snapshot" }));
+          const map =
+            host === "map" ? a.getMap("map") : a.getTree("tree").getNodes()[0]!.data;
+          if (start !== undefined) map.set("key", start);
+          a.commit();
+          const undo = track(a);
+          undo.groupStart();
+          for (const [index, part] of parts.entries()) {
+            if (index > 0) {
+              b.getText("other").insert(0, "P");
+              b.commit();
+              send(b, a);
+            }
+            for (const value of part) {
+              if (value === undefined) map.delete("key");
+              else if (typeof value === "object") {
+                map.setContainer("key", new LoroList()).push("ours");
+              } else map.set("key", value);
+              a.commit();
+            }
+          }
+          undo.groupEnd();
+          return { a, b, map, undo };
+        }
+
+        test.each<[string, Value, (Value | typeof child)[][], unknown]>([
+          ["a value", false, [["x", false], ["new"]], "new"],
+          ["a child", false, [["x", false], [child]], ["ours"]],
+          ["a deletion", "old", [["x", "old"], [undefined]], undefined],
+          ["a key that was not there", undefined, [["x", undefined], ["new"]], "new"],
+          ["a new child", undefined, [["x", undefined], [child]], ["ours"]],
+          ["several parts set back", "old", [["x", "old"], ["y", "old"], ["new"]], "new"],
+          [
+            "a change in between",
+            "old",
+            [["x", "old"], ["y"], ["z", "y"], ["new"]],
+            "new",
+          ],
+          ["a part without the key", "old", [["x", "old"], [], ["new"]], "new"],
+          ["deleted and set back", "old", [[undefined, "old"], ["new"]], "new"],
+          ["set back last", "old", [["x"], ["y", "x"], ["old", "new"]], "new"],
+        ])("%s", (_, start, parts, last) => {
+          const { a, b, map, undo } = step(start, parts);
+          const shown = (): unknown => (map.toJSON() as Record<string, unknown>)["key"];
+          for (let round = 0; round < 2; round += 1) {
+            expect(shown()).toEqual(last);
+            expect(undo.undo()).toBe(true);
+            expect(shown()).toEqual(start);
+            expect(undo.canUndo()).toBe(false);
+            expect(undo.redo()).toBe(true);
+          }
+          expect(shown()).toEqual(last);
+          expect(undo.undo()).toBe(true);
+          expect(a.getText("other").length).toBe(parts.length - 1);
+          sync(a, b);
+        });
+      },
+    );
+
+    test("redo after undoing a step that sets a peer's value back", () => {
+      const [a] = loadTwice("snapshot", (doc) => doc.getMap("map").set("key", 1));
+      const map = a.getMap("map");
+      const undo = track(a);
+      undo.groupStart();
+      map.set("other", 1);
+      a.commit();
+      const aside = makeDoc(4);
+      aside.getText("aside").insert(0, "x");
+      aside.commit();
+      send(aside, a);
+      map.set("key", 2);
+      a.commit();
+      map.set("key", 1);
+      a.commit();
+      undo.groupEnd();
+      map.set("key", 3);
+      a.commit();
+      for (let round = 0; round < 2; round += 1) {
+        expect(undo.undo()).toBe(true);
+        expect(map.toJSON()).toEqual({ key: 1, other: 1 });
+        expect(undo.undo()).toBe(true);
+        expect(map.toJSON()).toEqual({ key: 1 });
+        expect(undo.redo()).toBe(true);
+        expect(undo.redo()).toBe(true);
+        expect(map.toJSON()).toEqual({ key: 3, other: 1 });
+      }
+    });
+
+    // The parts of the step must agree on what was there before all of them.
+    test.each(["key", "node"] as const)(
+      "a step with an import in it gives way to a peer's older write to a %s",
+      (target) => {
+        const [a, b] = loadTwice("snapshot", (doc) => {
+          doc.getMap("map").set("other", 0);
+          const [x, y, z] = [0, 1, 2].map(() => doc.getTree("tree").createNode());
+          x!.data.set("name", "x");
+          y!.data.set("name", "y");
+          z!.data.set("name", "z");
+        });
+        const undo = track(a);
+        const map = a.getMap("map");
+        const [node, first, second] = a.getTree("tree").roots();
+        undo.groupStart();
+        // Our lamports are higher than the peer's: we win until the undo.
+        for (let count = 0; count < 5; count += 1) map.set("other", count);
+        if (target === "key") map.set("key", 1);
+        else node!.move(first);
+        a.commit();
+        const aside = makeDoc(4);
+        aside.getText("aside").insert(0, "x");
+        aside.commit();
+        send(aside, a);
+        if (target === "key") map.set("key", 2);
+        else node!.move(second);
+        a.commit();
+        undo.groupEnd();
+        if (target === "key") b.getMap("map").set("key", "peer's");
+        else b.getMap("map").set("elsewhere", "peer's");
+        b.commit();
+        send(b, a);
+        for (let round = 0; round < 2; round += 1) {
+          expect(undo.undo()).toBe(true);
+          expect(map.get(target === "key" ? "key" : "elsewhere")).toBe("peer's");
+          expect(a.getTree("tree").roots()).toHaveLength(3);
+          expect(undo.redo()).toBe(true);
+          expect(node!.parent()?.id).toBe(target === "key" ? undefined : second!.id);
+        }
+        sync(a, b);
+      },
+    );
   });
 }

@@ -47,33 +47,47 @@ first: `abcDEfg`, A deletes `DE`, B inserts `X` after `c`, A undoes: `abcDEXfg`.
 `#containerRecovery` says how a container that is not visible could come back; the most
 restrictive link up to its root decides (Rust's `state::Recovery`):
 
-| Missing link | Comes back as | Edits while hidden |
-| --- | --- | --- |
-| Mergeable map child, tree node | itself | recorded |
-| Movable-list item | itself if a peer's move revives it, a copy if an undo does | recorded, original only |
-| List item, map value | a copy | dropped |
+| Missing link | Comes back as |
+| --- | --- |
+| Mergeable map child, tree node | itself |
+| Movable-list item | itself if a peer's move revives it, a copy if an undo does |
+| List item, map value | a copy |
 
-So a movable-list child can have two histories. `UndoDiffBatch.beforeHidden` keeps what the
-container received before it was hidden: a copy starts from that, the original from
-everything. A return without edits (`returned`) ends the interval.
+**A copy starts from what the hidden original holds now**, not from what it held at the
+step's deps. A deletion of ours hides what a peer writes into the container, but does not
+undo it, so the copy needs it. `#fillCopy` copies the original with the containers in it and
+notes for every copied write which op decided it in the original (`UndoCopyRecorder.log`).
+Later undos take a peer's write in the copy for that peer's.
+
+The step's own edits must then go from the copy. A container that comes back has a
+full-content public diff; `_diffUndoRange` replaces it with the actual change
+(`UndoHistoryRead.kept`), which the step applies to the copy after filling it. A container
+that was empty at the step's deps has no public diff, only that entry. Ownership is judged on
+the original, since the copy does not exist yet. A key that the copy lacks still gives a
+peer's losing write its place back (`keepOwnedMapKeys`), and so does a key that the step set
+and deleted again, if the write that decides it stands for another one
+(`UndoMapEntry.unchanged`, `gaveValueToPeer`). Without that last condition, undoing the step
+writes the key again as the peer's, and the redo of a later step no longer owns it.
+
+Edits of hidden containers are recorded like others (`UndoHistoryRead.hidden`), because the
+positions in the steps have to follow what the copy will hold.
+
+A peer's write that arrives **after** the undo goes to the original and is not shown: the
+copy has no link to it. Rust and 0.4.5 do the same. Undoing again after a redo copies the
+first copy, so it does not bring that write back either.
 
 An undo step edits a mergeable child even when its key shows another container at the
 step's deps (`event_target` in Rust): the key can show the child again, with the state left
 there. Such edits are written before the map entry hides the child (`#orderBeforeHiding`).
+A child that no key shows, before or after, is edited last (`#editsHiddenMergeables`), for
+example one that the step both made and hid. A copy of a map leaves out such children;
+`containerFor` in `_applyUndoStep` makes one there on its first edit. Rust 1.21.4 leaves the
+edits, so our undone text is back once the key is set again.
+
 The same holds for everything below a tree node that the undo deletes again, if it existed
 at the step's deps (`#keepsEditsWhileHidden`): after "delete a node, `revertTo` an older
 version", two undos must show the node as it was before the deletion. Rust 1.21.4 shows
 the older content there.
-
-A container that comes back has a full-content public diff. If an undo step wrote that,
-content would double, so `_diffUndoRange` also reports the actual change (`kept`) and
-`UndoManager.#selectChanges` uses it when the target is present now. A target that only a
-copy can stand for (`_needsCopy`) keeps the full content.
-
-A copy of a container copies its children too. `#recordSnapshotCopies` maps every nested
-original to its copy, and `recordRecreatedListAliases` maps movable-list elements using
-the original list at the step's deps, not its present content. A mergeable child of a copied
-map has another id than the original's child, so it is recorded as a copy too.
 
 **Nodes of a copied tree get new ids.** A `tree-create` op's target is the op's own id, so
 reusing the old one corrupts the history: the next full import throws "Every op id should
@@ -93,12 +107,21 @@ mergeable child) runs after the edits of what it hides, including what still wai
 that can fill a copy below the hidden node. An entry whose container
 is not there yet is deferred in the same way, and dropped if nothing brings it back.
 
-`_captureContainerSnapshot` reads containers that may be unreachable, such as a peer's write
-that lost. Use records and `_ensureHydrated()`, never node handles: `node.isDeleted()` is
-true for every node of an unreachable tree.
+`#fillCopy` reads containers that are unreachable. Use records and
+`_ensureContainerHydrated()`, never node handles: `node.isDeleted()` is true for every node
+of an unreachable tree.
 
 A restored child container's provenance belongs to the op that places it, not to the last
 op that filled it.
+
+## Steps with imports in them
+
+An import between two commits of one step splits it. Each part is inverted at its own deps,
+and `composeInverseUndoDiff` puts the parts together, the older one last. "Before the step"
+then means before the oldest part: `mapDepsWriters` and `treePlacementsAtDeps` keep the
+first entry of each target. Taking the last one made our own earlier write the bound of the
+search for losers, and a peer's losing write did not come back. An `unchanged` entry speaks
+for its part only, so it never replaces the entry of a newer part.
 
 ## Tree moves and deleted parents
 
@@ -181,6 +204,14 @@ or the next undo sees our own op as the winner and overrides the peer:
 and lose in the other. Compare the ops of each step before treating such a difference as an
 undo bug.
 
+**On purpose:** a peer's concurrent writes into a container that we delete are there after our
+undo. `loro-crdt` (1.5.0 to 1.21.4) restores the container as it was before the deletion, and
+the peer's content is lost. The maintainers decided that loro.js keeps it, by the rule that an
+undo affects only our own writes. `undo-peer-writes-fuzz.test.ts` compares every seed with
+Rust in which no peer writes to something that we deleted, and checks the others against what
+the document must hold. In 1,600 further seeds the two differed 35 times: Rust threw, or lost
+content that is nested in what it restored.
+
 In these cases Rust is wrong (checked with 1.21.3 and 1.21.4) and loro.js does not copy it:
 
 - `revertTo` can leave a tree child that the target version does not have (1.21.3 only).
@@ -204,6 +235,10 @@ In these cases Rust is wrong (checked with 1.21.3 and 1.21.4) and loro.js does n
 - One step that edits a tree node's data and also moves or deletes the node: when a peer
   deleted the parent, or moved the node, in between, undo/redo leaves the data out.
   loro.js restores it with the node, as 0.4.5 did.
+- One step sets and deletes a key, a peer deletes it at the same time, and the next step sets
+  it: after undo, redo leaves the key deleted. loro.js does the same; 0.4.5 set it.
+- One step changes a peer's value and, after an import, sets it back; the next step changes
+  it: after both undos, redo leaves out the second change. loro.js does the same.
 - A nested movable list that an undo recreated: undoing an earlier `set` on it can miss the
   item and bring back one that a peer deleted (found once by random comparison).
 
@@ -215,4 +250,11 @@ Tests: `loro-js/tests/undo-regressions.test.ts` and `undo-children.test.ts` run 
 implementations. `undo-children-fuzz.test.ts` needs no reference: without a peer, each undo
 must lead to a state the document had before. Half of its shapes also call `revertTo`,
 `applyDiff`, `detach`, and `checkout` between the steps. That oracle also finds Rust's errors.
-`FUZZ_UNDO_SEEDS=<from>,<count>` runs more seeds.
+`undo-peer-writes.test.ts` has every kind of child in every kind of host, loaded from a
+snapshot, an update, and a shallow snapshot. `undo-peer-writes-fuzz.test.ts` nests them.
+`undo-map-keys-fuzz.test.ts` compares map keys with Rust after every call.
+`FUZZ_UNDO_SEEDS=<from>,<count>` runs more seeds of a fuzz test.
+
+Known failure, since 0.5.0's rewrite: `revertTo` can throw `list diff consumes N items but the
+list has 0` when a child was moved inside a mergeable movable list and the list's key was then
+switched to another type (seeds 7700036 and 7700256 of `undo-children-fuzz.test.ts`).

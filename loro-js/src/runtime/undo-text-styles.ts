@@ -1,5 +1,5 @@
 import type { Id as CodecId } from "../codec/types";
-import { LoroText, type TextStyle } from "./containers";
+import { LoroText, type LoroContainer, type TextStyle } from "./containers";
 import type { SequenceIdRun } from "./sequence-index";
 import type { ContainerID, CounterSpan, PeerID, Value } from "./types";
 import {
@@ -49,23 +49,28 @@ export class DeferredStyles {
   applyBeforeEdit(
     doc: UndoHostDoc & TextStyleApplyHost,
     cid: ContainerID,
+    /** `cid`, or the copy of it that the step made. */
+    text: LoroText,
     restoreLog: RestoreLog,
   ): void {
     const marks = this.#byCid.get(cid);
     if (marks === undefined) return;
     this.#byCid.delete(cid);
-    const container = doc.getContainerById(cid);
-    if (!(container instanceof LoroText)) return;
-    applyMarks(doc, cid, container, marks, restoreLog);
+    applyMarks(doc, text.id, text, marks, restoreLog);
   }
 
-  applyAllAlive(doc: UndoHostDoc & TextStyleApplyHost, restoreLog: RestoreLog): void {
+  applyRest(
+    doc: UndoHostDoc & TextStyleApplyHost,
+    containerFor: (cid: ContainerID) => LoroContainer | undefined,
+    canEdit: (container: LoroContainer) => boolean,
+    restoreLog: RestoreLog,
+  ): void {
     for (const [cid, marks] of [...this.#byCid]) {
-      if (doc._containerPresence(cid) !== "alive") continue;
-      this.#byCid.delete(cid);
-      const container = doc.getContainerById(cid);
+      const container = containerFor(cid);
       if (!(container instanceof LoroText)) continue;
-      applyMarks(doc, cid, container, marks, restoreLog);
+      if (!canEdit(container)) continue;
+      this.#byCid.delete(cid);
+      applyMarks(doc, container.id, container, marks, restoreLog);
     }
   }
 }
@@ -721,7 +726,7 @@ export class MarkedText {
   ): void {
     if (this.originals.size === 0) return;
     const target = resolveRemap(view.map, this.cid);
-    const laterDiff = later.changesForTarget(target, () => doc._needsMovableCopy(target));
+    const laterDiff = later.entries.get(target);
     if (laterDiff?.type !== "text" || laterDiff.diff.length === 0) return;
 
     const keepEntries: KeepEntry[] = [];
@@ -1036,7 +1041,7 @@ export function restyleTextDiffs(
     view.cover(doc, rawCid);
     const cid = resolveRemap(view.map, rawCid);
     const presence = doc._containerPresence(cid);
-    if (presence === "gone") continue;
+    if (presence === "gone" && mode === "dry-run") continue;
     const container = doc.getContainerById(cid);
     if (!(container instanceof LoroText)) continue;
     const markedText = markedTexts.get(rawCid) ?? markedTexts.get(cid);
@@ -1045,9 +1050,7 @@ export function restyleTextDiffs(
     const styled = styledByCid.get(rawCid) ?? [];
     if (!container._hasAnyStyles() && !hasMarkedOriginals) continue;
 
-    const laterDiff = ownership.later?.changesForTarget(cid, () =>
-      doc._needsMovableCopy(cid),
-    );
+    const laterDiff = ownership.later?.entries.get(cid);
     const laterInsertions = computeLaterInsertions(laterDiff);
 
     const candidateStyles: TextStyle[] = [];
@@ -1436,7 +1439,7 @@ export function restyleTextDiffs(
     if (allMarks.length === 0) continue;
     if (mode === "dry-run") {
       writes.visible.push([cid, allMarks]);
-    } else if (presence === "hidden") {
+    } else if (presence !== "alive") {
       writes.deferred.set(cid, allMarks);
     } else {
       writes.visible.push([cid, allMarks]);
