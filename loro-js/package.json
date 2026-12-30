@@ -1,6 +1,6 @@
 {
   "name": "loro.js",
-  "version": "0.4.5",
+  "version": "0.5.0",
   "description": "Pure TypeScript implementation of the Loro CRDT and binary format.",
   "keywords": [
     "crdt",
