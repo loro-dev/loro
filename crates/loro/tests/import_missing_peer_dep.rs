@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use loro::{CommitOptions, ExportMode, JsonSchema, LoroDoc, LoroError, VersionVector, ID};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 fn history() -> JsonSchema {
     let a = LoroDoc::new();
@@ -250,4 +253,217 @@ fn interleaved_multi_peer_batch_and_pending_imports_stay_fast_and_reject_cycles(
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     assert!(doc.oplog_vv().is_empty());
     assert_usable(&doc);
+}
+
+/// A parked change with forged deps is also checked when a snapshot into the empty doc
+/// or a batch brings what it waits for.
+#[test]
+fn forged_parked_change_is_rejected_when_a_snapshot_or_batch_unlocks_it() {
+    let mut json = history();
+    // Peer 2's change no longer includes the first change of peer 1.
+    json.changes
+        .iter_mut()
+        .find(|c| c.id == ID::new(2, 0))
+        .unwrap()
+        .deps
+        .clear();
+    let mut forged = json.clone();
+    forged.changes.retain(|c| c.id == ID::new(1, 1));
+    json.changes.retain(|c| c.id != ID::new(1, 1));
+    let source = LoroDoc::new();
+    source.import_json_updates(json).unwrap();
+    let updates = source.export(ExportMode::all_updates()).unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let shallow = source
+        .export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))
+        .unwrap();
+    let empty = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+
+    for detached in [false, true] {
+        for blobs in [
+            vec![updates.clone()],
+            vec![snapshot.clone()],
+            vec![shallow.clone()],
+            vec![empty.clone(), updates.clone()],
+            vec![empty.clone(), snapshot.clone()],
+        ] {
+            let doc = LoroDoc::new();
+            if detached {
+                doc.detach();
+            }
+            assert!(doc
+                .import_json_updates(forged.clone())
+                .unwrap()
+                .pending
+                .is_some());
+            let result = match &blobs[..] {
+                [blob] => doc.import(blob),
+                blobs => doc.import_batch(blobs),
+            };
+            assert!(result.is_err(), "{result:?}");
+            assert!(!doc.oplog_vv().includes_id(ID::new(1, 1)));
+            assert_usable(&doc);
+        }
+    }
+}
+
+/// Compares imports of random histories, with forged deps among them and delivered in
+/// random order, with a model that knows the whole graph. A change that does not have
+/// its predecessor in its causal past must never be applied, and the import that would
+/// apply it must fail and leave the doc as it was.
+#[test]
+fn random_forged_deps_are_never_applied() {
+    let mut rejected = 0;
+    let mut unlocked = 0;
+    for seed in 0..600 {
+        let (r, u) = check_random_delivery(seed);
+        rejected += r;
+        unlocked += u;
+    }
+    // The cases worth testing do occur.
+    assert!(rejected > 100, "{rejected}");
+    assert!(unlocked > 1000, "{unlocked}");
+}
+
+fn check_random_delivery(seed: u64) -> (usize, usize) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let peers = rng.gen_range(2..5);
+    let docs: Vec<LoroDoc> = (0..peers)
+        .map(|peer| {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(peer).unwrap();
+            doc
+        })
+        .collect();
+    for step in 0..rng.gen_range(6..30) {
+        let doc = docs.choose(&mut rng).unwrap();
+        for other in &docs {
+            if rng.gen_bool(0.6) && !std::ptr::eq(doc, other) {
+                let updates = other.export(ExportMode::updates(&doc.oplog_vv())).unwrap();
+                doc.import(&updates).unwrap();
+            }
+        }
+        doc.get_map("m").insert(&format!("k{step}"), step).unwrap();
+        // A message of its own keeps the change from being merged.
+        doc.commit_with(CommitOptions::new().commit_msg(&step.to_string()));
+    }
+    let all = LoroDoc::new();
+    for doc in &docs {
+        all.import(&doc.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+    }
+    let mut json = all
+        .export_json_updates_without_peer_compression(&VersionVector::default(), &all.oplog_vv())
+        .unwrap();
+
+    let ids: Vec<ID> = json.changes.iter().map(|c| c.id).collect();
+    let mut forged = HashSet::new();
+    for _ in 0..rng.gen_range(0..4) {
+        let change = json.changes.choose_mut(&mut rng).unwrap();
+        forged.insert(change.id);
+        change.deps = ids
+            .choose_multiple(&mut rng, 2)
+            .copied()
+            .filter(|dep| dep.peer != change.id.peer)
+            .collect();
+        if change.deps.len() == 2 && change.deps[0].peer == change.deps[1].peer {
+            change.deps.pop();
+        }
+    }
+
+    // The model: every change is one op, so ids stand for changes.
+    let deps: HashMap<ID, Vec<ID>> = json
+        .changes
+        .iter()
+        .map(|c| (c.id, c.deps.clone()))
+        .collect();
+    let is_bad = |id: ID| {
+        let mut past = HashSet::new();
+        let mut stack = deps[&id].clone();
+        while let Some(dep) = stack.pop() {
+            if past.insert(dep) {
+                stack.extend(&deps[&dep]);
+            }
+        }
+        id.counter > 0 && !past.contains(&id.inc(-1))
+    };
+    let mut applied: Vec<ID> = Vec::new();
+    let mut parked: HashSet<ID> = HashSet::new();
+
+    let mut order: Vec<usize> = (0..ids.len()).collect();
+    if rng.gen_bool(0.3) {
+        order.sort_by_key(|&i| (ids[i].peer, ids[i].counter));
+    } else if rng.gen_bool(0.7) {
+        order.shuffle(&mut rng);
+    }
+    // Deliver everything twice: a rejection can leave a hole that a retry fills.
+    order.extend(order.clone());
+
+    let doc = LoroDoc::new();
+    let (mut rejected, mut unlocked) = (0, 0);
+    let mut rest = &order[..];
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(rng.gen_range(1..4).min(rest.len()));
+        rest = later;
+        let mut blob = json.clone();
+        blob.changes = now.iter().map(|&i| json.changes[i].clone()).collect();
+        blob.changes.sort_by_key(|c| (c.lamport, c.id.peer));
+        blob.changes.dedup_by_key(|c| c.id);
+        let blob_ids: Vec<ID> = blob.changes.iter().map(|c| c.id).collect();
+
+        let mut waiting: HashSet<ID> = parked.clone();
+        waiting.extend(blob_ids.iter().filter(|id| !applied.contains(id)));
+        let mut after = applied.clone();
+        while let Some(&id) = waiting.iter().find(|id| {
+            (id.counter == 0 || after.contains(&id.inc(-1)))
+                && deps[id].iter().all(|dep| after.contains(dep))
+        }) {
+            waiting.remove(&id);
+            after.push(id);
+        }
+        let must_fail = after[applied.len()..].iter().any(|&id| is_bad(id));
+
+        let before = (doc.oplog_vv(), doc.get_deep_value());
+        match doc.import_json_updates(blob) {
+            Ok(_) => {
+                assert!(!must_fail, "seed {seed}: applied a forged change");
+                unlocked += after[applied.len()..]
+                    .iter()
+                    .filter(|id| parked.contains(id))
+                    .count();
+                applied = after;
+                parked = waiting;
+                assert_eq!(doc.len_changes(), applied.len(), "seed {seed}");
+                for id in &applied {
+                    assert!(doc.oplog_vv().includes_id(*id), "seed {seed}: {id}");
+                }
+            }
+            Err(err) => {
+                assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+                // A blob with a forged change of its own may fail before that change
+                // could be applied. Nothing else may.
+                assert!(
+                    must_fail
+                        || blob_ids
+                            .iter()
+                            .any(|&id| forged.contains(&id) || is_bad(id)),
+                    "seed {seed}: rejected valid changes: {err}"
+                );
+                assert_eq!((doc.oplog_vv(), doc.get_deep_value()), before);
+                rejected += 1;
+            }
+        }
+    }
+
+    // What was applied gives the same document as in causal order.
+    let expected = LoroDoc::new();
+    for id in &applied {
+        let mut one = json.clone();
+        one.changes.retain(|c| c.id == *id);
+        expected.import_json_updates(one).unwrap();
+    }
+    let map = |doc: &LoroDoc| doc.get_map("m").get_deep_value();
+    assert_eq!(map(&doc), map(&expected), "seed {seed}");
+    assert_eq!(doc.oplog_frontiers(), expected.oplog_frontiers());
+    (rejected, unlocked)
 }
