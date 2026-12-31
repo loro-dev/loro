@@ -61,10 +61,16 @@ impl InternalMap {
         self.0.len()
     }
 
+    /// The ids in ascending peer order. The order reaches the encoded bytes (the deps of a
+    /// change), so it must not depend on the hasher.
     fn iter(&self) -> impl Iterator<Item = ID> + '_ {
-        self.0
+        let mut ids: Vec<ID> = self
+            .0
             .iter()
             .map(|(&peer, &counter)| ID::new(peer, counter))
+            .collect();
+        ids.sort_unstable_by_key(|id| id.peer);
+        ids.into_iter()
     }
 
     fn contains(&self, id: &ID) -> bool {

@@ -146,9 +146,11 @@ fn init_encode<'s, 'a: 's>(
             diff_changes.push(Either::Left(change));
         }
     }
+    // Concurrent changes can share a lamport; the peer breaks the tie, so the order does not
+    // depend on the iteration order of the version vectors.
     loro_common::compact_sort::sort_by_key(&mut diff_changes, |x| match x {
-        Either::Left(c) => c.lamport,
-        Either::Right(c) => c.lamport,
+        Either::Left(c) => (c.lamport, c.id.peer, c.id.counter),
+        Either::Right(c) => (c.lamport, c.id.peer, c.id.counter),
     });
     diff_changes
 }

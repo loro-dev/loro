@@ -913,13 +913,27 @@ fn serialize_human_readable<S: serde::Serializer>(
             serializer.collect_seq(l.iter().map(JsonSchemaValueRef))
         }
         LoroValue::List(l) => serializer.collect_seq(l.iter()),
-        LoroValue::Map(m) if json_schema => {
-            serializer.collect_map(m.iter().map(|(k, v)| (k, JsonSchemaValueRef(v))))
-        }
-        LoroValue::Map(m) => serializer.collect_map(m.iter()),
+        LoroValue::Map(m) if json_schema => serializer.collect_map(
+            crate::sorted_entries(m.iter())
+                .into_iter()
+                .map(|(k, v)| (k, JsonSchemaValueRef(v))),
+        ),
+        LoroValue::Map(m) => serializer.collect_map(crate::sorted_entries(m.iter())),
         LoroValue::Container(id) => {
             serializer.serialize_str(&format!("{LORO_CONTAINER_ID_PREFIX}{id}"))
         }
+    }
+}
+
+/// A `LoroMapValue` that serializes its entries in key order.
+struct SortedMapRef<'a>(&'a FxHashMap<String, LoroValue>);
+
+impl Serialize for SortedMapRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_map(crate::sorted_entries(self.0.iter()))
     }
 }
 
@@ -983,7 +997,7 @@ impl Serialize for LoroValue {
                     serializer.serialize_newtype_variant("LoroValue", 5, "List", &**l)
                 }
                 LoroValue::Map(m) => {
-                    serializer.serialize_newtype_variant("LoroValue", 6, "Map", &**m)
+                    serializer.serialize_newtype_variant("LoroValue", 6, "Map", &SortedMapRef(m))
                 }
                 LoroValue::Container(id) => {
                     serializer.serialize_newtype_variant("LoroValue", 7, "Container", id)
