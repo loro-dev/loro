@@ -14,7 +14,9 @@ diff calculation and `ContainerWrapper::new`), and event routing
    `register_container_and_parent_link` (`parent.rs`) links every container
    an op creates to the op's container. Local ops do the same
    through `DocState::set_container_parent_by_raw_op`, and a tree `Create` diff
-   through `DocState::register_meta_parents_of_created_tree_nodes`.
+   through `DocState::register_meta_parents_of_created_tree_nodes`. A tree `Move` that
+   enters the op log links its node's metadata if none of these sources knows the parent
+   (see [tree-parent-validation.md](tree-parent-validation.md)).
 2. Registering a mergeable root, whose ID encodes its parent.
 3. The state KV (`parent_resolver`, installed by `InnerStore::decode` when a
    snapshot is loaded): a container's own state entry records its parent.

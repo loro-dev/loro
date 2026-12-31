@@ -1,6 +1,6 @@
 # Tree Parent Validation on Import
 
-Verified against code 2026-12-13 (main `ad878f98` plus this change).
+Verified against code 2026-12-31 (main `e172e5c1` plus this change).
 
 A tree `Create`/`Move` names its parent as a node id. The import fast path applies
 raw ops with the parent check off (`need_check` is false for `DiffMode::Linear` in
@@ -130,13 +130,13 @@ exists, so a replayed self-parent op from an older build is never effective.
   by op (see `movable-list-op-validation.md`). The tree state in a snapshot cannot hold
   an orphan (its parents are encoded as indices into the node list), but the history
   of a snapshot written by a build without this check can.
-- A `Move` of a target with no op in history is accepted (see (2): it is how old
-  builds encoded a re-created node). With a subscriber its event still panics on
-  main, independently of this check: the node's metadata container has no known
-  parent (`ContainerWrapper::new`, "a container gets state only once its parent is
-  known"), since the arena only links metadata containers created by `Create` ops
-  (`InnerContent::visit_created_children`) or by the op with the container's id
-  (`creator_resolver`). Linking them for such `Move`s is a follow-up.
+- If trees in two containers get the same uncreated node, the first `Move` imported decides
+  which one holds its metadata. If ops on that metadata are imported before the `Move`, the
+  live state misses them until it is rebuilt. Real history should have neither: a node belongs to
+  one tree, and a write to its metadata depends on the op that brought the node in.
+- A snapshot written before the change of 2026-12-31 (see the next section) can lack the
+  metadata entry of a node that only a `Move` brought in. A doc loaded from it does not
+  know that map's parent until another `Move` of the node is imported.
 
 - A target's `Create` need not be the first op on it in replay order: such a `Move`
   is accepted, and a `Create` of the same node can come later in the same history.
@@ -144,9 +144,34 @@ exists, so a replayed self-parent op from an older build is never effective.
   had before a retreated `Create`
   (`crates/loro/tests/tree_move_before_create.rs`).
 
+## A node that only a `Move` brings in
+
+A `Move` of a target with no op in history is accepted (see (2) above: it is how old
+builds encoded a re-created node). The node is alive, so its metadata map needs a parent
+link before the diff is calculated: a container without one has no depth, so its diff is
+skipped, and an event that revives it panics in `ContainerWrapper::new`
+(loro-dev/loro#1487).
+
+- `parent::link_meta_of_moved_tree_nodes` links the map to the tree of the `Move` when the
+  change enters the op log, but only if `SharedArena::get_parent` finds no other parent. A
+  `Create`, even in a block that is not parsed yet, wins. Lazily parsed blocks do not link
+  it: this lookup cannot run under the change store's lock.
+- No resolver finds such a link in the op log, so `ArenaContainers::uncreated_meta_parents`
+  remembers it. A failed import's rollback resets these links to its checkpoint.
+- `DocState::ensure_containers_created_by_internal_diff` creates the map's state entry, so
+  a snapshot records the parent for docs that load the history lazily.
+- `parent::validate_parent_links_no_cycle` counts the same edges, so an update is rejected
+  if the tree is inside the metadata of the node its `Move` brings in. Changes that an
+  import unparks can get past that check. Then the link that an op's creation gives wins,
+  and `link_uncreated_meta` or `set_parent` leaves the metadata without a parent.
+
+A metadata map of a node that is in no tree has no path. Like any other container that no op
+creates, it stays out of the value, and importing ops on it is not an error.
+
 ## Tests
 
 - `crates/loro/tests/tree_parent_invalid_ops.rs` (the same-change reparent and cycle
   pair, concurrent opposing moves, the live-state and history-cache paths).
 - `oplog.rs` `tree_edge_tests`: one proposed edge checked at two positions in one change.
 - `crates/loro-wasm/tests/tree_parent_invalid_ops.test.ts`.
+- `crates/loro/tests/tree_move_unknown_target.rs`: nodes that only a `Move` brings in.
