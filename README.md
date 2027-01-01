@@ -155,6 +155,8 @@ You can find bindings for other programming languages in [loro-ffi](https://gith
 
 [![Sponsors](./sponsorkit/sponsors.svg)](https://github.com/sponsors/loro-dev)
 
+**Special Sponsor & Built by the Loro Team:** [**Lody**](https://lody.ai) ([GitHub](https://github.com/LodyAI/Lody)) — Open-source, local-first workspace for AI coding agents powered by Loro CRDTs and E2EE sync.
+
 # Credits
 
 Loro draws inspiration from the innovative work of the following projects and individuals:
