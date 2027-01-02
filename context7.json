@@ -1,0 +1,37 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/loro-dev/loro",
+  "projectTitle": "Loro",
+  "description": "High-performance open-source CRDT library in Rust, TypeScript/JavaScript (WASM), and Swift for building local-first, real-time collaborative applications with rich text, movable trees, version control, and time travel.",
+  "folders": [
+    "skills/loro",
+    "docs"
+  ],
+  "excludeFolders": [
+    "crates",
+    "loro-js",
+    "packages",
+    "examples",
+    "context",
+    "plans",
+    "scripts",
+    "sponsorkit",
+    "supply-chain",
+    ".changeset",
+    ".github",
+    ".devcontainer"
+  ],
+  "excludeFiles": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "cliff.toml",
+    "deny.toml"
+  ],
+  "rules": [
+    "Use the `loro-crdt` npm package for TypeScript/JavaScript (WASM) and the `loro` crate for Rust; call `doc.commit()` when finalizing transactions so events fire and updates can be exported.",
+    "Distinguish `doc.export({ mode: 'snapshot' })` (full state + history) from `doc.export({ mode: 'update', from: version })` (incremental delta) and `doc.export({ mode: 'shallow-snapshot', frontiers })` (truncated history).",
+    "Never reuse the same numeric PeerID concurrently across two active peers; keep PeerIDs unique per active writer to avoid CRDT ID collisions.",
+    "Reference the official documentation at https://loro.dev/docs and the full LLM context at https://loro.dev/llms-full.txt."
+  ]
+}
