@@ -1,6 +1,5 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
-  "url": "https://context7.com/loro-dev/loro",
   "projectTitle": "Loro",
   "description": "High-performance open-source CRDT library in Rust, TypeScript/JavaScript (WASM), and Swift for building local-first, real-time collaborative applications with rich text, movable trees, version control, and time travel.",
   "folders": [
