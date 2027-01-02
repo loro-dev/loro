@@ -2050,15 +2050,7 @@ impl SsTable {
     #[allow(unused)]
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         let idx = self.find_block_for_key(key)?;
-        let block = self.read_block_cached(idx);
-        let block_iter = BlockIter::new_seek_to_key(block, key);
-        block_iter.peek_next_curr_key().and_then(|k| {
-            if k == key {
-                block_iter.peek_next_curr_value()
-            } else {
-                None
-            }
-        })
+        self.read_block_cached(idx).get_value(key)
     }
 
     /// Bounded point lookup that avoids loading or caching oversized single-key
