@@ -56,6 +56,18 @@ pub use std::collections::{
     BTreeMap as OrderedMap, BTreeSet as OrderedSet,
 };
 
+/// The entries of `map` in ascending key order (bytes for `String` and `&str`).
+///
+/// Every encoder that writes a hash map goes through this, so the written bytes do not depend on
+/// the hasher, the pointer width or the insertion order.
+pub fn sorted_entries<'a, K: Ord, V>(
+    entries: impl IntoIterator<Item = (&'a K, &'a V)>,
+) -> Vec<(&'a K, &'a V)> {
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
 /// Shrink `map` when its capacity exceeds `min_cap` and fewer than a quarter of slots are occupied.
 #[inline]
 pub fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, min_cap: usize) {

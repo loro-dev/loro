@@ -711,6 +711,8 @@ impl ChangeStore {
         }
 
         let mut layers: Vec<Vec<IdSpan>> = Vec::new();
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_unstable_by_key(|(peer, _)| *peer);
         for (peer, mut peer_ranges) in ranges {
             loro_common::compact_sort::sort_unstable(&mut peer_ranges);
             let mut merged: Vec<(Counter, Counter)> = Vec::with_capacity(peer_ranges.len());

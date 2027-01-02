@@ -1283,7 +1283,7 @@ impl ValueWriter {
                 LoroValue::Map(map) => {
                     self.write_usize(map.len());
                     let start = pending.len();
-                    for (key, value) in map.iter() {
+                    for (key, value) in loro_common::sorted_entries(map.iter()) {
                         pending.push(Task::Key(key));
                         pending.push(Task::Value(value, true));
                     }

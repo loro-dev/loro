@@ -1740,8 +1740,8 @@ fn test_travel_change_ancestors() {
         message: None,
         deps: Frontiers(
             [
-                6@2,
                 11@1,
+                6@2,
             ],
         ),
         len: 1,
@@ -1766,8 +1766,8 @@ fn test_travel_change_ancestors() {
         message: None,
         deps: Frontiers(
             [
-                5@2,
                 10@1,
+                5@2,
             ],
         ),
         len: 1,

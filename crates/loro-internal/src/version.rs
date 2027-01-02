@@ -30,8 +30,18 @@ use std::{
 // NOTE: though normally it doesn't make sense to have an entry with counter = 0, but it can be 0 in certain cases.
 // Like, when using start_vv and end_vv to mark the version range, start_vv may have an entry with counter = 0.
 #[repr(transparent)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct VersionVector(FxHashMap<PeerID, Counter>);
+
+impl Serialize for VersionVector {
+    /// Entries are written in ascending peer order, so the bytes do not depend on the hasher.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_map(loro_common::sorted_entries(self.0.iter()))
+    }
+}
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -518,7 +528,9 @@ impl Serialize for ImVersionVector {
     {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (k, v) in self.iter() {
+        let mut entries: Vec<_> = self.iter().collect();
+        entries.sort_unstable_by_key(|(k, _)| **k);
+        for (k, v) in entries {
             map.serialize_entry(k, v)?;
         }
         map.end()

@@ -145,7 +145,7 @@ pub(super) fn encode_map<W: std::io::Write>(
     mut writer: W,
 ) -> postcard::Result<()> {
     postcard::to_io(&map.len(), &mut writer)?;
-    for (key, value) in map {
+    for (key, value) in loro_common::sorted_entries(map) {
         postcard::to_io(key.as_str(), &mut writer)?;
         encode_value(value, &mut writer)?;
     }
@@ -209,7 +209,7 @@ pub(super) fn encode_value<W: std::io::Write>(
             LoroValue::Map(v) => {
                 postcard::to_io(&v.len(), &mut writer)?;
                 let start = pending.len();
-                for (key, value) in v.iter() {
+                for (key, value) in loro_common::sorted_entries(v.iter()) {
                     pending.push(Task::Key(key));
                     pending.push(Task::Value(value));
                 }
@@ -600,7 +600,9 @@ mod tests {
             .enumerate()
             .map(|(i, value)| (i.to_string(), value))
             .collect();
-        let bytes = postcard::to_stdvec(&map).unwrap();
+        // The writer puts the entries in key order, whatever the order of the hash map.
+        let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+        let bytes = postcard::to_stdvec(&sorted).unwrap();
         let mut encoded = Vec::new();
         encode_map(&map, &mut encoded).unwrap();
         assert_eq!(encoded, bytes);
