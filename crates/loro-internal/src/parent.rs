@@ -10,8 +10,8 @@ use smallvec::SmallVec;
 use crate::{
     arena::SharedArena,
     change::Change,
-    container::{idx::ContainerIdx, list::list_op::ListOp, map::MapSet},
-    op::{ListSlice, Op, RawOp, RawOpContent},
+    container::{idx::ContainerIdx, list::list_op::ListOp, map::MapSet, tree::tree_op::TreeOp},
+    op::{InnerContent, ListSlice, Op, RawOp, RawOpContent},
     DocState, OpLog,
 };
 
@@ -23,6 +23,33 @@ impl OpLog {
     pub(super) fn register_container_and_parent_link(&self, change: &Change) {
         let arena = &self.arena;
         register_container_and_parent_link(arena, change);
+        link_meta_of_moved_tree_nodes(arena, change);
+    }
+}
+
+/// Link the metadata of the nodes that only a `Move` brings into a tree.
+///
+/// Usually a node's `Create` links it. History from before loro-dev/loro#468 can hold a node
+/// that has none, see `context/tree-parent-validation.md`.
+fn link_meta_of_moved_tree_nodes(arena: &SharedArena, change: &Change) {
+    for op in change.ops.iter() {
+        let Some(meta) = meta_of_moved_tree_node(op) else {
+            continue;
+        };
+        let meta = arena.register_container(&meta);
+        if arena.get_parent(meta).is_none() {
+            arena.link_uncreated_meta(meta, op.container);
+        }
+    }
+}
+
+fn meta_of_moved_tree_node(op: &Op) -> Option<ContainerID> {
+    let InnerContent::Tree(tree_op) = &op.content else {
+        return None;
+    };
+    match tree_op.as_ref() {
+        TreeOp::Move { target, .. } => Some(target.associated_meta_container()),
+        TreeOp::Create { .. } | TreeOp::Delete { .. } => None,
     }
 }
 
@@ -45,6 +72,8 @@ pub(super) fn validate_parent_links_no_cycle(
     // The op targets have indices, but a child may only acquire one later,
     // when a cold ancestor is resolved. Match by id without registering leaves.
     let mut new_edges: FxHashMap<ContainerID, ContainerIdx> = FxHashMap::default();
+    // These only apply to a child that nothing else gives a parent.
+    let mut moved_metas: FxHashMap<ContainerID, ContainerIdx> = FxHashMap::default();
     for change in changes {
         for op in change.ops.iter() {
             let parent = op.container;
@@ -54,16 +83,24 @@ pub(super) fn validate_parent_links_no_cycle(
                     new_edges.insert(c.clone(), parent);
                 }
             });
+            if let Some(meta) = meta_of_moved_tree_node(op) {
+                if !arena.is_top_level_root(parent) {
+                    moved_metas.insert(meta, parent);
+                }
+            }
         }
     }
-    if new_edges.is_empty() {
+    if new_edges.is_empty() && moved_metas.is_empty() {
         return Ok(());
     }
 
     // Appending to a deep, fully linked chain should not walk the whole
     // chain again. Every ancestor of a node with cached depth has a depth
-    // too. Only skip the walk if no incoming edge can change such a path.
-    if new_edges.values().all(|&p| arena.cached_depth(p).is_some())
+    // too. Only skip the walk if no incoming edge can change such a path. A parked change can
+    // too: it can create a container that a tree `Move` linked, under another parent.
+    let parents = || new_edges.values().chain(moved_metas.values()).copied();
+    if oplog.pending_changes.is_empty()
+        && parents().all(|p| arena.cached_depth(p).is_some())
         && new_edges.keys().all(|id| {
             arena
                 .id_to_idx(id)
@@ -78,7 +115,7 @@ pub(super) fn validate_parent_links_no_cycle(
     // through the parent of an incoming edge, even for a cold child.
     let mut state: FxHashMap<ContainerIdx, u8> = FxHashMap::default();
     let mut path: Vec<ContainerIdx> = Vec::new();
-    for &start in new_edges.values() {
+    for start in parents() {
         if state.get(&start) == Some(&2) {
             continue;
         }
@@ -97,7 +134,7 @@ pub(super) fn validate_parent_links_no_cycle(
                 _ => {
                     state.insert(cur, 1);
                     path.push(cur);
-                    match preflight_parent(oplog, &new_edges, cur)? {
+                    match preflight_parent(oplog, &new_edges, &moved_metas, cur)? {
                         Some(p) => cur = p,
                         None => break,
                     }
@@ -114,6 +151,7 @@ pub(super) fn validate_parent_links_no_cycle(
 fn preflight_parent(
     oplog: &OpLog,
     incoming: &FxHashMap<ContainerID, ContainerIdx>,
+    moved_metas: &FxHashMap<ContainerID, ContainerIdx>,
     child: ContainerIdx,
 ) -> Result<Option<ContainerIdx>, LoroError> {
     let arena = &oplog.arena;
@@ -121,15 +159,22 @@ fn preflight_parent(
     if let Some(&parent) = incoming.get(&id) {
         return Ok(Some(parent));
     }
+    let mut applied = true;
+    if let ContainerID::Normal { peer, counter, .. } = id {
+        applied = oplog.vv().includes_id(ID::new(peer, counter));
+        if !applied {
+            // Before the registered parent, which can come from a tree `Move`.
+            if let Some(parent) = oplog.pending_changes.parent_of(&id) {
+                return Ok(Some(parent));
+            }
+        }
+    }
     if let Some(parent) = arena.get_registered_parent(child) {
         return Ok(parent);
     }
-
-    if let ContainerID::Normal { peer, counter, .. } = id {
-        if !oplog.vv().includes_id(ID::new(peer, counter)) {
-            // Do not look up unapplied creations in the stores or publish them.
-            return Ok(oplog.pending_changes.parent_of(&id));
-        }
+    if !applied {
+        // Do not look up unapplied creations in the stores or publish them.
+        return Ok(moved_metas.get(&id).copied());
     }
 
     // Snapshot and fork history can be cold. get_parent consults the state
@@ -137,7 +182,7 @@ fn preflight_parent(
     // block read looks like a missing parent to infallible callers.
     let parent = arena.get_parent(child);
     oplog.check_history_parsable()?;
-    Ok(parent)
+    Ok(parent.or_else(|| moved_metas.get(&id).copied()))
 }
 
 /// A transaction registers the parent of every container its ops create when it applies them

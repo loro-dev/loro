@@ -87,6 +87,9 @@ struct ArenaContainers {
     container_id_to_idx: FxHashMap<ContainerID, ContainerIdx>,
     /// The parent of each container.
     parents: FxHashMap<ContainerIdx, Option<ContainerIdx>>,
+    /// The links in `parents` that come from a tree `Move` because no op creates the child
+    /// (`link_uncreated_meta`). No resolver finds them again, so a rollback restores them.
+    uncreated_meta_parents: Arc<FxHashMap<ContainerIdx, ContainerIdx>>,
     /// All retention roots: top-level user roots **and** mergeable cids. Used by
     /// alive-container / shallow-snapshot retention walks that must see both.
     root_c_idx: Vec<ContainerIdx>,
@@ -183,6 +186,7 @@ pub struct SharedArena {
 pub(crate) struct SharedArenaRollback {
     container_len: usize,
     parent_len: usize,
+    uncreated_meta_parents: Arc<FxHashMap<ContainerIdx, ContainerIdx>>,
     str: StrArenaCheckpoint,
 }
 
@@ -332,6 +336,9 @@ impl ArenaContainers {
     }
 
     fn set_parent(&mut self, child: ContainerIdx, parent: Option<ContainerIdx>) {
+        if !self.uncreated_meta_parents.is_empty() {
+            self.unlink_uncreated_metas_in_conflict(child, parent);
+        }
         self.parents.insert(child, parent);
 
         match parent {
@@ -352,6 +359,54 @@ impl ArenaContainers {
             None => {
                 self.depth[child.to_index() as usize] = NonZeroU32::new(1);
             }
+        }
+    }
+
+    /// Link the metadata of a tree node that no op creates to the tree a `Move` puts the node
+    /// into, unless `tree` is inside that metadata.
+    fn link_uncreated_meta(&mut self, meta: ContainerIdx, tree: ContainerIdx) {
+        let mut ancestor = Some(tree);
+        while let Some(c) = ancestor {
+            if c == meta {
+                return;
+            }
+            ancestor = self.parents.get(&c).copied().flatten();
+        }
+        self.set_parent(meta, Some(tree));
+        Arc::make_mut(&mut self.uncreated_meta_parents).insert(meta, tree);
+    }
+
+    /// The link of a container that an op creates wins over `uncreated_meta_parents`: drop the
+    /// one of `child`, and the one that would close a cycle with `child -> parent`.
+    fn unlink_uncreated_metas_in_conflict(
+        &mut self,
+        child: ContainerIdx,
+        parent: Option<ContainerIdx>,
+    ) {
+        if self.parents.get(&child) == Some(&parent) {
+            return;
+        }
+        let relinked = self.uncreated_meta_parents.contains_key(&child);
+        if relinked {
+            Arc::make_mut(&mut self.uncreated_meta_parents).remove(&child);
+            self.depth.fill(None);
+        }
+        // A parent with a depth reaches a root, so it is not below `child`.
+        let mut ancestor = parent.filter(|p| self.depth[p.to_index() as usize].is_none());
+        let mut uncreated = None;
+        while let Some(c) = ancestor {
+            if c == child {
+                if let Some(meta) = uncreated {
+                    Arc::make_mut(&mut self.uncreated_meta_parents).remove(&meta);
+                    self.parents.remove(&meta);
+                    self.depth.fill(None);
+                }
+                return;
+            }
+            if self.uncreated_meta_parents.contains_key(&c) {
+                uncreated = Some(c);
+            }
+            ancestor = self.parents.get(&c).copied().flatten();
         }
     }
 
@@ -443,6 +498,7 @@ impl SharedArena {
                         depth: containers.depth.clone(),
                         container_id_to_idx: containers.container_id_to_idx.clone(),
                         parents: containers.parents.clone(),
+                        uncreated_meta_parents: containers.uncreated_meta_parents.clone(),
                         root_c_idx: containers.root_c_idx.clone(),
                         top_level_root_c_idx: containers.top_level_root_c_idx.clone(),
                         top_level_roots_by_name: containers.top_level_roots_by_name.clone(),
@@ -495,11 +551,13 @@ impl SharedArena {
         let containers = self.inner.containers.read();
         let container_len = containers.container_idx_to_id.len();
         let parent_len = containers.parents.len();
+        let uncreated_meta_parents = containers.uncreated_meta_parents.clone();
         drop(containers);
         let str = self.inner.str.lock().checkpoint();
         SharedArenaRollback {
             container_len,
             parent_len,
+            uncreated_meta_parents,
             str,
         }
     }
@@ -515,7 +573,8 @@ impl SharedArena {
     /// parent links of normal containers registered since the checkpoint, and links to them.
     /// If history moved, `kept_vv` also excludes links created between old indices
     /// when a pending change applied and was then rolled back.
-    /// The resolvers find the links again from the kept history or the state. Roots keep their
+    /// The resolvers find the links again from the kept history or the state. They do not find
+    /// `uncreated_meta_parents`, so those are reset to the checkpoint. Roots keep their
     /// links, which their IDs determine. Text is truncated; only parsed changes refer to it. See `context/failed-import-arena-indices.md`.
     pub(crate) fn rollback(
         &self,
@@ -526,7 +585,18 @@ impl SharedArena {
             let mut guard = self.containers_write();
             let containers = &mut *guard;
             let container_len = checkpoint.container_len;
-            if containers.container_idx_to_id.len() > container_len
+            let uncreated_changed = !Arc::ptr_eq(
+                &containers.uncreated_meta_parents,
+                &checkpoint.uncreated_meta_parents,
+            );
+            if uncreated_changed {
+                for meta in containers.uncreated_meta_parents.keys() {
+                    containers.parents.remove(meta);
+                }
+                containers.uncreated_meta_parents = checkpoint.uncreated_meta_parents;
+            }
+            if uncreated_changed
+                || containers.container_idx_to_id.len() > container_len
                 || (kept_vv.is_some() && containers.parents.len() > checkpoint.parent_len)
             {
                 let ids = &containers.container_idx_to_id;
@@ -539,6 +609,9 @@ impl SharedArena {
                         && parent.is_none_or(|p| (p.to_index() as usize) < container_len)
                         && kept_vv.is_none_or(|vv| vv.includes_id(ID::new(peer, counter)))
                 });
+                for (&meta, &tree) in containers.uncreated_meta_parents.iter() {
+                    containers.parents.insert(meta, Some(tree));
+                }
                 // A cached depth may have been computed through a dropped link, also for the
                 // descendants of a container registered before the checkpoint. Roots and
                 // links that are kept give the same depth again.
@@ -678,6 +751,11 @@ impl SharedArena {
         self.containers_write().set_parent(child, parent);
     }
 
+    /// See `ArenaContainers::link_uncreated_meta`. `meta` must have no parent.
+    pub(crate) fn link_uncreated_meta(&self, meta: ContainerIdx, tree: ContainerIdx) {
+        self.containers_write().link_uncreated_meta(meta, tree);
+    }
+
     /// Forget the parent links of the normal containers whose creating op is `peer`'s op at
     /// `start_counter` or later, after such ops were discarded (a rolled back local
     /// transaction). The next op at that id may create the container under another parent,
@@ -695,6 +773,7 @@ impl SharedArena {
                     if *p == peer && *counter >= start_counter)
             })
             .map(|(i, id)| ContainerIdx::from_index_and_type(i as u32, id.container_type()))
+            .filter(|idx| !containers.uncreated_meta_parents.contains_key(idx))
             .collect();
         if !discarded.is_empty() {
             for idx in discarded {
@@ -1102,6 +1181,11 @@ impl SharedArena {
             ))
             .saturating_add(
                 c.parents
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ContainerIdx>() * 2 + 8),
+            )
+            .saturating_add(
+                c.uncreated_meta_parents
                     .capacity()
                     .saturating_mul(std::mem::size_of::<ContainerIdx>() * 2 + 8),
             )

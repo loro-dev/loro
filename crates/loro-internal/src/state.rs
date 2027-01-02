@@ -1646,8 +1646,24 @@ impl DocState {
             }
             InternalDiff::Tree(delta) => {
                 for item in delta.diff.iter() {
-                    if matches!(item.action, crate::delta::TreeInternalDiff::Create { .. }) {
-                        to_ensure.push(item.target.associated_meta_container());
+                    match item.action {
+                        crate::delta::TreeInternalDiff::Create { .. } => {
+                            to_ensure.push(item.target.associated_meta_container());
+                        }
+                        // It can be the first op on its node, see
+                        // `context/tree-parent-validation.md`.
+                        crate::delta::TreeInternalDiff::Move { .. } => {
+                            let meta = item.target.associated_meta_container();
+                            if !self.store.contains_id(&meta)
+                                && self
+                                    .arena
+                                    .id_to_idx(&meta)
+                                    .is_some_and(|idx| self.arena.get_depth(idx).is_some())
+                            {
+                                to_ensure.push(meta);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
