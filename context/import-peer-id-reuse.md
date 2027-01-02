@@ -1,6 +1,6 @@
 # Imports That Reuse Local Op Ids
 
-Verified against code 2026-12-18.
+Verified against code 2026-12-29.
 
 An import skips the part of each change the doc already has by version vector and
 applies the rest on top of the local history. When two clients shared a peer id
@@ -47,13 +47,18 @@ path, which rolls back only the arena (decode may have registered containers).
    sufficient (loro-dev/loro#1239). `check_changes_include_predecessors` requires
    it in the causal history of the change's deps. A direct predecessor dep takes
    the fast path; cross-peer deps may cover it transitively through local history,
-   the current import, or pending history. The check walks unresolved history
-   iteratively, and uses the DAG's version vectors for already applied deps.
-   Missing edges defer the decision, preserving out-of-order delivery. Arriving
-   changes also visit pending changes through the missing-dep slot index (and
-   their dependents), so a later unlock cannot bypass the check. A provably bad
-   pending change rejects that import before mutation; the prior pending entry
-   stays parked. This does not repair documents already poisoned by older versions.
+   the current import, or pending history that the import unlocks. The check walks
+   unapplied history iteratively, and uses the DAG's version vectors for already
+   applied deps. Missing edges defer the decision, preserving out-of-order delivery.
+   A parked change is checked by the import that would apply it:
+   `OpLog::replay_unlocking` replays the unlocking on counter ends, asking
+   `change_apply_state` like the real pass, so a later unlock cannot bypass the
+   check. A bad pending change rejects that import before mutation; the prior
+   pending entry stays parked. Parked changes that stay blocked are neither checked
+   nor walked: they count as a missing edge. So a dependency cycle is rejected when
+   one import brings all of it. Closed through parked changes, it stays parked and
+   is never applied. This does not repair documents already poisoned by older
+   versions.
    Existing pre-shallow-root handling runs first; retained boundary deps resolve
    through the DAG, and known-prefix trimming still supplies implicit predecessors.
 
@@ -437,6 +442,22 @@ come from a code path of this check.
 in `pending_repeat`, `ooo`, `batch`, `batch_rev`, `local_commits` and `text_stream` with
 `SEEDSYNC=1` (5 interleaved process runs each).
 
+### Predecessors of parked changes
+
+`check_changes_include_predecessors` looks at the changes of the import and at the
+parked changes whose slot it reaches. Within an import, each of those is read a fixed
+number of times: a change that is still blocked waits for all of its missing deps at
+once, and is ready when the last one is there. Going back to its first dep for each one
+that arrives would cost the square of its deps. Across imports, each visit ends with the
+change out of parking or in the slot of its next missing dep, as in the real pass
+(`predecessor_check_cost` counts the changes and deps looked at). It used to follow the
+slots of the arriving change's peer from the start, and the dependents of changes that
+stayed blocked, on every import that found an unresolved predecessor in parking. Two
+authors taking turns in one text, delivered one author after the other, made that
+quadratic.
+
+### Repeated parking
+
 `pending_repeat` is quadratic with or without claims, which is why it stops at 4,000:
 4x the changes cost 16x. `try_apply_pending` is called with the ids of parked
 changes too, and for each one lifts and re-parks every slot below it. That predates
@@ -458,7 +479,13 @@ this check. The first version of `claim` ran on every re-park and cost 1.6x here
   (attached/detached and batch), JSON empty/unrelated deps with an existing
   predecessor, valid transitive dependencies in the import/local/shallow history,
   and one-/two-hop pending unlocks with both arrival orders. Rejections preserve
-  the version and allow subsequent writes and update/snapshot relays.
+  the version and allow subsequent writes and update/snapshot relays. Random
+  histories with forged deps, delivered in random order, are compared with a model
+  that knows the whole graph: no change without its predecessor is applied, and
+  valid changes are not rejected.
+- `oplog::known_history::predecessor_check_cost`: the number of changes and deps
+  that the predecessor check looks at stays linear for out-of-order deliveries, and for
+  parked changes with many deps that arrive in one import.
 - `crates/loro/tests/import_own_peer_deps.rs`: deps on an older op of the own
   peer (attached, detached, next to another peer's dep), on the own counter or a
   later one, and on the own peer from a first change. The doc keeps its version

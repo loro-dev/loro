@@ -975,7 +975,7 @@ impl OpLog {
     }
 }
 
-enum ChangeState {
+pub(super) enum ChangeState {
     Applied,
     CanApplyDirectly,
     // The id of first missing dep
@@ -988,9 +988,23 @@ fn remote_change_apply_state(
     shallow_vv: &ImVersionVector,
     change: &Change,
 ) -> ChangeState {
+    change_apply_state(
+        |peer| vv.get(&peer).copied().unwrap_or(0),
+        shallow_vv,
+        change,
+    )
+}
+
+/// What an import does with `change` once each peer is known up to `end_of(peer)`.
+/// `OpLog::replay_unlocking` asks this about ends that the op log has not reached yet.
+pub(super) fn change_apply_state(
+    end_of: impl Fn(PeerID) -> Counter,
+    shallow_vv: &ImVersionVector,
+    change: &Change,
+) -> ChangeState {
     let peer = change.id.peer;
     let CounterSpan { start, end } = change.ctr_span();
-    let vv_latest_ctr = vv.get(&peer).copied().unwrap_or(0);
+    let vv_latest_ctr = end_of(peer);
     if vv_latest_ctr >= end {
         return ChangeState::Applied;
     }
@@ -1017,7 +1031,7 @@ fn remote_change_apply_state(
     }
 
     for dep in deps.iter() {
-        let dep_vv_latest_ctr = vv.get(&dep.peer).copied().unwrap_or(0);
+        let dep_vv_latest_ctr = end_of(dep.peer);
         if dep_vv_latest_ctr - 1 < dep.counter {
             return ChangeState::AwaitingMissingDependency(dep);
         }
