@@ -19,7 +19,9 @@ If an agent asks "how do mergeable containers work?", start here:
   `MapHandler::ensure_mergeable_container` and public
   `ensure_mergeable_*` helpers.
 - [crates/loro-internal/src/state/mergeable.rs](../crates/loro-internal/src/state/mergeable.rs):
-  logical child edge resolution from deterministic cid plus parent marker.
+  logical child edge resolution from deterministic cid plus parent marker, with
+  the per-container `MergeableEdge` cache
+  ([dead-container-cache.md](dead-container-cache.md)).
 - [crates/loro-internal/src/state/map_state.rs](../crates/loro-internal/src/state/map_state.rs)
   and [crates/loro-internal/src/txn.rs](../crates/loro-internal/src/txn.rs):
   marker-to-container translation at read, diff, and event boundaries.

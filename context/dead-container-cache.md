@@ -1,6 +1,6 @@
 # Dead Container Cache
 
-Verified against code 2026-12-18; `presence` and `is_deleted_uncached` 2026-12-04.
+Verified against code 2026-12-19; `presence` and `is_deleted_uncached` 2026-12-04.
 
 `DocState::is_deleted` (`crates/loro-internal/src/state/dead_containers_cache.rs`)
 answers whether a container is unreachable from a root: it walks the arena
@@ -31,6 +31,17 @@ container below it on the walked chain, in one of two sets:
 Not cached: children behind a mergeable edge (the parent map's marker can come
 back) and containers without a parent in the arena (a later op can still
 attach them).
+
+The walk does cache what a mergeable container's ID says about its edge
+(`DocState::mergeable_edges`, `MergeableEdge` in `state/mergeable.rs`): the
+parent map, the key and the marker that activates it, worked out the first
+time the container is walked. Each later walk reads the parent map's value at
+that key and compares it with the marker, instead of parsing the ID and
+computing the marker digest again at every level of every op. An entry depends
+only on the ID, and an index always stands for the same ID
+([failed-import-arena-indices.md](failed-import-arena-indices.md)), so it needs
+no invalidation; `reclaim_auxiliary_caches` drops the table. Debug builds
+compare every answer with the uncached resolution.
 
 Release builds return a cached `true` without walking; debug builds always
 walk and assert that no cached entry on the chain contradicts the result.

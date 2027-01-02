@@ -97,11 +97,12 @@ impl DocState {
                 visited.push(idx);
             }
             let id = self.arena.idx_to_id(idx).unwrap();
-            passes_mergeable |= id.is_mergeable();
+            let is_mergeable = self.is_mergeable_container(idx, &id);
+            passes_mergeable |= is_mergeable;
             let Some(parent) = self.arena.get_parent(idx) else {
                 // A top-level root is always there. Anything else (including a mergeable
                 // Root whose parent edge was never wired) may still be attached by a later op.
-                let outcome = if id.is_root() && !id.is_mergeable() {
+                let outcome = if id.is_root() && !is_mergeable {
                     ParentChainOutcome::TopLevelRoot
                 } else {
                     ParentChainOutcome::Detached
@@ -111,7 +112,9 @@ impl DocState {
                     passes_mergeable,
                 };
             };
-            if !self.contains_logical_child(parent, &id) && stop_on_broken(&id, parent.get_type()) {
+            if !self.contains_logical_child(parent, idx, &id)
+                && stop_on_broken(&id, parent.get_type())
+            {
                 return ParentChainWalk {
                     outcome: ParentChainOutcome::BrokenAt(parent),
                     passes_mergeable,
