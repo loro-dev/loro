@@ -927,18 +927,20 @@ fn find_unapplied_source<'a>(
     imported: &'a FxHashMap<PeerID, ClaimedSpans<&'a Change>>,
     dep: ID,
 ) -> Option<&'a Change> {
+    // No change holds the greatest counter, as its end would not fit.
+    let end = dep.counter.checked_add(1)?;
     imported
         .get(&dep.peer)
         .and_then(|spans| {
             spans
-                .overlapping(dep.counter, dep.counter + 1)
+                .overlapping(dep.counter, end)
                 .next()
                 .map(|(_, _, c)| c)
         })
         .or_else(|| {
             oplog
                 .pending_changes
-                .claims_in(dep.peer, dep.counter, dep.counter + 1)
+                .claims_in(dep.peer, dep.counter, end)
                 .next()
                 .map(|(_, _, c)| c)
         })
