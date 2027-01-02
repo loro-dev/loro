@@ -670,23 +670,21 @@ pub mod wasm {
                 let target = TreeID::try_from(get_prop(&obj, "target")?)
                     .map_err(|e| format!("Failed to parse target: {e}"))?;
                 let action = get_string(&obj, "action")?;
+                let get_position = |obj: &js_sys::Object| {
+                    FractionalIndex::try_from_hex_string(get_string(obj, "fractionalIndex")?)
+                        .ok_or_else(|| "Invalid fractionalIndex hex string".to_string())
+                };
 
                 let action = match action.as_str() {
                     "create" => TreeExternalDiff::Create {
                         parent: get_parent(&obj, "parent")?,
                         index: get_usize(&obj, "index")?,
-                        position: FractionalIndex::from_hex_string(get_string(
-                            &obj,
-                            "fractionalIndex",
-                        )?),
+                        position: get_position(&obj)?,
                     },
                     "move" => TreeExternalDiff::Move {
                         parent: get_parent(&obj, "parent")?,
                         index: get_usize(&obj, "index")?,
-                        position: FractionalIndex::from_hex_string(get_string(
-                            &obj,
-                            "fractionalIndex",
-                        )?),
+                        position: get_position(&obj)?,
                         old_parent: get_parent(&obj, "oldParent")?,
                         old_index: get_usize(&obj, "oldIndex")?,
                     },

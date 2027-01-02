@@ -33,13 +33,20 @@ impl FractionalIndex {
     }
 
     pub fn from_hex_string<T: AsRef<str>>(str: T) -> Self {
+        Self::try_from_hex_string(str).expect("invalid hex string")
+    }
+
+    /// Like [`Self::from_hex_string`], but returns `None` instead of
+    /// panicking when the string is not valid hex. Use this for strings
+    /// that come from untrusted input.
+    pub fn try_from_hex_string<T: AsRef<str>>(str: T) -> Option<Self> {
         let s = str.as_ref();
         let mut bytes = Vec::with_capacity(s.len() / 2);
         for i in 0..s.len() / 2 {
-            let byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+            let byte = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
             bytes.push(byte);
         }
-        FractionalIndex::from_bytes(bytes)
+        Some(FractionalIndex::from_bytes(bytes))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -232,6 +239,23 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::FractionalIndex;
+
+    #[test]
+    fn try_from_hex_string_rejects_invalid_hex() {
+        // Valid hex keeps working, including the odd-length truncation
+        // `from_hex_string` has always done.
+        assert_eq!(
+            FractionalIndex::try_from_hex_string("80ffA")
+                .unwrap()
+                .to_string(),
+            "80FF"
+        );
+        // Invalid hex must be an error, not a panic: this parses strings
+        // that arrive from JS in `TreeDiff` deserialization.
+        assert!(FractionalIndex::try_from_hex_string("zz").is_none());
+        assert!(FractionalIndex::try_from_hex_string("8g").is_none());
+        assert!(FractionalIndex::try_from_hex_string("éé").is_none());
+    }
 
     #[test]
     fn new_between_handles_zero_shared_prefix() {
