@@ -1,12 +1,12 @@
 # StyleRangeMap Level A + Level B Architecture
 
-Verified against code 2026-12-04.
+Verified against code 2026-12-29.
 
 `crates/loro-internal/src/container/richtext/style_range_map.rs` maintains the
 active rich-text styles across entity indices without storing O(S) style history
 per text leaf. All internal tables (`tree`, `active_by_key`, `active_count`,
 `unclosed_starts`, `detached`) and helper types (`StylePriority`, `StartAnchor`,
-`ActiveStyle`, `DetachedGroupId`, `DetachedStarts`) are private to
+`ActiveStyle`, `Beneath`, `DetachedGroupId`, `DetachedStarts`) are private to
 `style_range_map.rs`; `RichtextState` interacts with it through the narrow
 `pub(super) trait EntityTree` interface (`BTree<RichtextTreeTrait>`).
 
@@ -17,6 +17,10 @@ Each `StyleRangeMap` B-tree leaf (`Elem`) stores at most **one winning
 range), rather than the full `BTreeSet<Arc<StyleOp>>` of every overlapping
 mark. Adjacent leaves with identical winning maps merge via
 `generic_btree::BTree::update_and_merge` and `merge_with_prev_if_possible`.
+
+Next to the winner, `StyleValue::beneath` names up to `Beneath::MAX` styles that
+may lie under it, and becomes `Beneath::Many` past that. It is not part of `==`,
+so it never keeps leaves from merging.
 
 Consequences:
 - Repeated overlapping marks on the same range keep leaf width O(K) in distinct
@@ -51,11 +55,15 @@ Key operations:
 - **Insert intersection**: When a new mark closes at `[start, end)` (`annotate`),
   Level B records the active style and Level A writes the winning style across
   only the affected span. Text insertion between differently-styled leaves
-  (`compute_insert_styles`) resolves buried winners via Level B.
+  (`compute_insert_styles`) resolves buried winners via Level B. It checks only the
+  styles named by both leaves, and walks all active styles of the key only when
+  both are `Beneath::Many`. Without this, a checkout that puts N lines back between
+  marked lines (undo of a replaced text) is O(N²).
 - **Atomic drain & anchor reconciliation (`apply_drain`)**: Called after
   `RichtextState::drain_by_entity_index` drains the content tree so both trees
   share exact post-drain entity coordinates. Affected keys are collected once
-  and repainted in descending priority order (`recompute_key_after_removal`), or
+  and repainted in descending priority order (`recompute_key_after_removal`; from
+  the leaf's own `beneath` unless it is `Many`), or
   Level A is cleared directly via `reset_to_empty()` when `active_count` drops
   to `0` (preserving `unclosed_starts`).
 - **Snapshot bulk load (`from_content_tree`)**: `RichtextStateLoader::into_state`
@@ -89,3 +97,8 @@ Key operations:
    matching `End` anchor is drained later in the same diff). Debug builds call
    `verify_against_tree` on `check()`, asserting `detached.is_empty()` and exact
    Level A == Level B == full-tree-sweep equivalence.
+5. **`beneath` is a superset**: every active style covering any part of a leaf is
+   its winner or is named by `beneath`, unless that is `Many`. Names may be stale
+   (removed styles, or styles covering only a part of a merged leaf), so callers
+   check the span of each. `verify_against_tree` asserts this in the tests of
+   `loro-internal`.
