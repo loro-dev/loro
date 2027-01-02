@@ -916,26 +916,22 @@ fn id_slice_to_js_strings<'a>(ids: impl Iterator<Item = &'a ID>) -> Array {
     arr
 }
 
-fn json_values_to_js_array(vals: &[LoroValue], missing_as_null: bool) -> JsResult<Array> {
+fn json_values_to_js_array(vals: &[LoroValue]) -> JsResult<Array> {
     let arr = Array::new_with_length(vals.len() as u32);
     for (i, v) in vals.iter().enumerate() {
         arr.set(
             i as u32,
-            loro_value_to_serde_js(v, true, true, false, missing_as_null)?,
+            loro_value_to_serde_js(v, true, true, false, true)?,
         );
     }
     Ok(arr)
 }
 
-fn json_list_insert_to_js(
-    pos: u32,
-    value: &[LoroValue],
-    missing_as_null: bool,
-) -> JsResult<Object> {
+fn json_list_insert_to_js(pos: u32, value: &[LoroValue]) -> JsResult<Object> {
     Ok(js_obj! {
         "type" => "insert",
         "pos" => pos,
-        "value" => json_values_to_js_array(value, missing_as_null)?,
+        "value" => json_values_to_js_array(value)?,
     })
 }
 
@@ -963,6 +959,9 @@ fn json_tree_move_to_js(
     })
 }
 
+/// `missing_as_null` is only about fields without a value, like the parent of a root tree
+/// node. A `LoroValue::Null` is data of the op, so it is always `null`: `JSON.stringify` drops
+/// the keys of an object that are `undefined`.
 fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsResult<JsValue> {
     let missing_js = if missing_as_null {
         JsValue::NULL
@@ -971,15 +970,11 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
     };
     let obj = match content {
         JsonOpContent::List(list_op) => match list_op {
-            JsonListOp::Insert { pos, value } => {
-                json_list_insert_to_js(*pos, value, missing_as_null)?
-            }
+            JsonListOp::Insert { pos, value } => json_list_insert_to_js(*pos, value)?,
             JsonListOp::Delete { pos, len, start_id } => json_delete_to_js(*pos, *len, *start_id)?,
         },
         JsonOpContent::MovableList(ml_op) => match ml_op {
-            JsonMovableListOp::Insert { pos, value } => {
-                json_list_insert_to_js(*pos, value, missing_as_null)?
-            }
+            JsonMovableListOp::Insert { pos, value } => json_list_insert_to_js(*pos, value)?,
             JsonMovableListOp::Delete { pos, len, start_id } => {
                 json_delete_to_js(*pos, *len, *start_id)?
             }
@@ -992,14 +987,14 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
             JsonMovableListOp::Set { elem_id, value } => js_obj! {
                 "type" => "set",
                 "elem_id" => elem_id.to_string(),
-                "value" => loro_value_to_serde_js(value, true, true, false, missing_as_null)?,
+                "value" => loro_value_to_serde_js(value, true, true, false, true)?,
             },
         },
         JsonOpContent::Map(map_op) => match map_op {
             JsonMapOp::Insert { key, value } => js_obj! {
                 "type" => "insert",
                 "key" => key.as_str(),
-                "value" => loro_value_to_serde_js(value, true, true, false, missing_as_null)?,
+                "value" => loro_value_to_serde_js(value, true, true, false, true)?,
             },
             JsonMapOp::Delete { key } => js_obj! {
                 "type" => "delete",
@@ -1024,7 +1019,7 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
                 "start" => *start,
                 "end" => *end,
                 "style_key" => style_key.as_str(),
-                "style_value" => loro_value_to_serde_js(style_value, true, true, false, missing_as_null)?,
+                "style_value" => loro_value_to_serde_js(style_value, true, true, false, true)?,
                 "info" => *info as f64,
             },
             JsonTextOp::MarkEnd => js_obj! {
@@ -1066,7 +1061,7 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
                 FutureOp::Unknown(v) => ("unknown", v),
             };
             crate::js_set(&obj, "type", &JsValue::from_str(ty))?;
-            write_owned_value_fields(&obj, owned, true, false, missing_as_null)?;
+            write_owned_value_fields(&obj, owned, true, false, true)?;
             crate::js_set(&obj, "prop", &JsValue::from_f64(wrapper.prop as f64))?;
             obj
         }

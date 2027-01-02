@@ -1103,6 +1103,50 @@ describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
     doc.free();
   });
 
+  it("keeps null values in exportJsonInIdSpan", () => {
+    const doc = makeStyledDoc({ bold: { expand: "after" } }, "1");
+    doc.getMap("m").set("k", null);
+    doc.getMap("m").set("nested", { status: null, list: [null] });
+    doc.getList("l").push(null);
+    const ml = doc.getMovableList("ml");
+    ml.push(1);
+    ml.set(0, null);
+    const text = doc.getText("t");
+    text.insert(0, "Hi");
+    text.mark({ start: 0, end: 2 }, "bold", true);
+    text.unmark({ start: 0, end: 2 }, "bold");
+    doc.commit();
+
+    const [change] = doc.exportJsonInIdSpan({
+      peer: "1",
+      counter: 0,
+      length: doc.opCount(),
+    });
+    const full = doc.exportJsonUpdates(undefined, undefined, false);
+    expect(change.ops).toStrictEqual(full.changes[0].ops);
+    expect(change.msg).toBeUndefined();
+
+    const copy = new LoroDoc();
+    copy.importJsonUpdates(JSON.stringify({ ...full, changes: [change] }));
+    expect(copy.toJSON()).toStrictEqual(doc.toJSON());
+    copy.free();
+    doc.free();
+  });
+
+  it("exports different JSON in exportJsonInIdSpan for { a: null } and {}", () => {
+    const spanJson = (value: Value) => {
+      const doc = makeDoc("1");
+      doc.getMap("m").set("k", value);
+      const json = JSON.stringify(
+        doc.exportJsonInIdSpan({ peer: "1", counter: 0, length: 1 }),
+      );
+      doc.free();
+      return json;
+    };
+    expect(spanJson({ a: null })).not.toBe(spanJson({}));
+    expect(spanJson({ a: null })).not.toBe(spanJson({ b: null }));
+  });
+
   it("preserves getOpsInChange Future/Unknown shapes and accepts Uint8Array in UnknownOp.data", () => {
     const schema = makeJsonUpdateSchema([
       {
